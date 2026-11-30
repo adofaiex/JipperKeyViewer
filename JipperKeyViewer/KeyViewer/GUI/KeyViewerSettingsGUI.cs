@@ -202,6 +202,23 @@ namespace JipperKeyViewer.KeyViewer
                 state = state == itemIndex ? -1 : itemIndex;
         }
 
+        private void DrawProfileMigrationRecovery()
+        {
+            if (pendingMigrationProfile == null) return;
+            GUILayout.BeginVertical("box");
+            GUILayout.Label(string.Format(I18n.Tr("profile_migration_choice"), pendingMigrationProfile));
+            bool foot = GUILayout.Toggle((migrationCopyChoice & ProfileMigrationChoice.LegacyFootSlots) != 0,
+                I18n.Tr("profile_migration_foot"));
+            bool panelY = GUILayout.Toggle((migrationCopyChoice & ProfileMigrationChoice.LegacyPanelY) != 0,
+                I18n.Tr("profile_migration_y"));
+            migrationCopyChoice = (foot ? ProfileMigrationChoice.LegacyFootSlots : ProfileMigrationChoice.KeepExisting)
+                | (panelY ? ProfileMigrationChoice.LegacyPanelY : ProfileMigrationChoice.KeepExisting);
+            if (GUILayout.Button(I18n.Tr("profile_migration_create"))) ResolveProfileMigration(migrationCopyChoice);
+            // Dismissal leaves startup write protection in place; reselecting the file reopens it.
+            if (GUILayout.Button(I18n.Tr("profile_migration_dismiss"))) DismissProfileMigrationChoice();
+            GUILayout.EndVertical();
+        }
+
         private void DrawProfileSection()
         {
             GUILayout.BeginVertical("box");
@@ -249,7 +266,7 @@ namespace JipperKeyViewer.KeyViewer
                 bool selected = p == Settings.CurrentProfile;
                 if (GUILayout.Button((selected ? "✓ " : "  ") + p, GUILayout.MinWidth(200)))
                 {
-                    if (!selected) SwitchProfile(p);
+                    if (!selected || profileLoadError != null) SwitchProfile(p);
                     profileExpanded = false;
                 }
             }
@@ -331,40 +348,9 @@ namespace JipperKeyViewer.KeyViewer
                     ShowProfileSaveAsNotice("profile_save_as_exists");
                     return;
                 }
-                // Snapshot before committing, and roll back on failure. Every other lifecycle entry
-                // point already does this — DeleteProfile captures previousNames, RenameProfile
-                // captures both previousNames and previousCurrent, and both importers capture
-                // previousData too. Save-As was the only one that mutated the identity first and had
-                // no way back, so with a read-only / full profile folder the session was left
-                // editing a profile that had no file, the old profile silently reverted to whatever
-                // it last held on disk, and the UI reported success (the buffer cleared and the
-                // foldout closed regardless of whether the write happened).
-                // 提交前先快照，失败时回滚。生命周期上其它每个入口都已这样做——DeleteProfile 快照
-                // previousNames，RenameProfile 快照 previousNames 与 previousCurrent，两个导入器还
-                // 快照 previousData。唯独另存为先改身份且无路可退，故目录只读/磁盘满时会话会停在
-                // 「正在编辑一个并不存在的文件」的状态，旧配置静默回退到磁盘上最后的内容，而界面
-                // 报告成功（缓冲区照清、折叠照关，完全不管写盘是否发生）。
-                string[] previousNames = Settings.ProfileNames;
-                string previousCurrent = Settings.CurrentProfile;
-                var list = new List<string>(Settings.ProfileNames ?? new string[0]) { name };
-                Settings.ProfileNames = list.ToArray();
-                Settings.CurrentProfile = name;
-                // Guarded: both writes below throw on a full disk / read-only profile folder, and
-                // an exception escaping this GUILayout callback permanently corrupts the window's
-                // layout. GuardedSave also shows the red banner the plain calls never reached.
-                // 加保护：下面两次写盘在磁盘满/目录只读时会抛，而从 GUILayout 回调抛出会**永久**
-                // 破坏窗口布局；GuardedSave 还会显示此前根本到不了的红色横幅。
-                bool wroteNewProfile = false;
-                GuardedSave("the new profile",
-                    () => { SaveCurrentProfile(); SaveMetaOnly(); wroteNewProfile = true; },
-                    () =>
-                    {
-                        Settings.ProfileNames = previousNames;
-                        Settings.CurrentProfile = previousCurrent;
-                    });
                 // Only report the new profile as created when it actually reached the disk.
                 // 只有真的落到磁盘上才把新配置当作已创建。
-                if (!wroteNewProfile) return;
+                if (!SaveAsProfile(name)) return;
                 profileSaveAsBuffer = "";
                 profileExpanded = false;
             }
@@ -434,13 +420,8 @@ namespace JipperKeyViewer.KeyViewer
             GUILayout.BeginVertical("box");
             GUILayout.Label(I18n.Tr("pkg_section"));
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button(I18n.Tr("pkg_export"), GUILayout.MinWidth(110f)))
-            {
-                string path = ExportProfilePackage(Settings.CurrentProfile);
-                packageMessage = path != null
-                    ? string.Format(I18n.Tr("pkg_exported"), Path.GetFileName(path))
-                    : I18n.Tr("pkg_err_export");
-            }
+            if (GUILayout.Button(I18n.Tr("pkg_export"), GUILayout.MinWidth(110f)) && !IsPackageBusy)
+                BeginPackageExport(Settings.CurrentProfile);
             if (GUILayout.Button(I18n.Tr("pkg_import"), GUILayout.MinWidth(110f)))
             {
                 // Refresh on open, not per event: IMGUI fires Layout+Repaint per frame and this is a
@@ -489,16 +470,26 @@ namespace JipperKeyViewer.KeyViewer
                 {
                     foreach (string pkg in packages)
                     {
-                        if (!GUILayout.Button(pkg, GUILayout.MinWidth(200f))) continue;
-                        if (ImportProfilePackage(pkg, out string msg)) packageMessage = msg;
-                        else packageMessage = msg ?? I18n.Tr("pkg_err_failed_generic");
+                        if (!GUILayout.Button(pkg, GUILayout.MinWidth(200f)) || IsPackageBusy) continue;
+                        BeginPackageImport(pkg);
                         packageListExpanded = false;
                         packageCache = null;
                     }
                 }
             }
 
-            if (!string.IsNullOrEmpty(packageMessage))
+            if (IsPackageBusy)
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label(I18n.Tr("pkg_working"));
+                if (packageJob != null && GUILayout.Button(I18n.Tr("pkg_cancel")))
+                {
+                    CancelPackageJob();
+                    packageMessage = I18n.Tr("pkg_cancelled");
+                }
+                GUILayout.EndHorizontal();
+            }
+            else if (!string.IsNullOrEmpty(packageMessage))
                 GUILayout.Label(packageMessage);
             GUILayout.Label(I18n.Tr("pkg_hint"));
 
@@ -686,14 +677,16 @@ namespace JipperKeyViewer.KeyViewer
             {
                 if (fontList.Count > 0)
                 {
-                    int newIdx = Settings.Data.FontIndex;
+                    int newIdx = -1;
                     for (int i = 0; i < fontList.Count; i++)
                     {
-                        bool selected = i == Settings.Data.FontIndex;
+                        bool selected = ReferenceEquals(fontList[i], curEntry);
                         if (GUILayout.Button((selected ? "✓ " : "  ") + fontList[i].name, GUILayout.MinWidth(200)))
                             newIdx = i;
                     }
-                    if (newIdx != Settings.Data.FontIndex)
+                    // Commit an explicit click even on the fallback's current slot: the requested
+                    // name may still identify a temporarily missing font, not this entry.
+                    if (newIdx >= 0)
                     {
                         Settings.Data.FontIndex = newIdx;
                         Settings.Data.FontName = fontList[newIdx].name;

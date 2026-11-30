@@ -1,14 +1,9 @@
 // Merged rain rendering / 雨滴合并渲染
-// RainLayer draws every normal drop into one mesh, normally using the white texture for gradient
-// quads but switching to a drop's cached image when the rain sprite list supplies one. It also
-// draws ghost shadow/outline quads; GhostRainLayer draws the ghost sprite bodies, sharing the
-// per-key press scales owned by RainLayer. Both read the RawRain state maintained by RainSystem,
-// replacing the per-key RainLine canvases and the pooled Rain GameObjects — no per-drop
-// RectTransform writes, no SetSiblingIndex, one rebuild per layer per frame while raining.
-// RainLayer 把普通雨滴画进一个 Mesh：默认用白色贴图画渐变矩形，但雨滴贴图列表提供贴图时改用
-// 该雨滴的缓存图片；同时绘制鬼雨阴影/描边。GhostRainLayer 画鬼雨贴图本体，与 RainLayer 共享
-// 每键按压缩放。两者读取 RainSystem 维护的 RawRain 状态，取代每键 RainLine 画布与 Rain 对象池
-// ——无逐雨滴 RectTransform 写入、无 SetSiblingIndex，下雨期间每层每帧只重建一次。
+// Solid rain keeps the single white-texture mesh. Sprite rain uses reusable contiguous texture
+// runs so each renderer binds its own image without reordering transparent drops or effects.
+// GhostRainLayer still draws ghost bodies separately; both paths share rain state and press scales.
+// 纯色雨滴保留单一白贴图 Mesh；贴图雨滴按连续纹理段复用渲染器，正确绑定图片且保持透明叠放顺序。
+// 鬼雨本体仍独立绘制，两条路径共用状态与按压缩放。
 
 using System.Collections.Generic;
 using UnityEngine;
@@ -31,12 +26,71 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         private float[] rainScales;
 
         private GhostRainLayer ghostLayer;
-        /// <summary>The texture bound to the current mesh. Because a mesh can mix the white
-        /// quad texture with per-drop image textures, this is assigned between sprite quads and
-        /// cleared after each mesh. / 当前 Mesh 绑定的贴图。Mesh 可能混合白色矩形与逐滴贴图，
-        /// 因此在精灵四边形前赋值，并在每次 Mesh 结束后清空。</summary>
-        private Texture currentSpriteTexture;
-        public override Texture mainTexture => currentSpriteTexture != null ? currentSpriteTexture : base.mainTexture;
+        private readonly RainBatchPlan batchPlan = new RainBatchPlan();
+        private readonly List<RainBatchGraphic> batchGraphics = new List<RainBatchGraphic>();
+        private int activeBatchGraphics;
+        private bool usingBatches;
+        private bool batchUpdatePending;
+        private bool warnedVertexBudget;
+        private bool warnedBatchBudget;
+
+        internal void WarnVertexBudget()
+        {
+            if (warnedVertexBudget) return;
+            warnedVertexBudget = true;
+            Loader.Warning("KeyViewer: rain mesh reached its vertex budget; trailing geometry was omitted.");
+        }
+
+        private void ReleaseBatches()
+        {
+            for (int i = 0; i < activeBatchGraphics; i++) batchGraphics[i].ReleaseBatch();
+            activeBatchGraphics = 0;
+            batchPlan.Reset();
+            usingBatches = false;
+            batchUpdatePending = false;
+        }
+
+        protected override void OnDisable()
+        {
+            ReleaseBatches();
+            base.OnDisable();
+        }
+
+        protected override void OnEnable()
+        {
+            base.OnEnable();
+            MarkDirty();
+        }
+
+        private void PrepareBatches()
+        {
+            batchPlan.Reset();
+            VisitDrops(null, true);
+            if (batchPlan.Truncated && !warnedBatchBudget)
+            {
+                warnedBatchBudget = true;
+                Loader.Warning("KeyViewer: rain exceeded 128 contiguous texture runs; trailing drops were omitted.");
+            }
+            for (int i = 0; i < batchPlan.Count; i++)
+            {
+                if (i == batchGraphics.Count)
+                {
+                    var go = new GameObject("RainTextureRun", typeof(RectTransform), typeof(CanvasRenderer));
+                    var rt = go.GetComponent<RectTransform>();
+                    rt.SetParent(transform, false);
+                    rt.anchorMin = Vector2.zero;
+                    rt.anchorMax = Vector2.one;
+                    rt.pivot = rectTransform.pivot;
+                    rt.offsetMin = rt.offsetMax = Vector2.zero;
+                    batchGraphics.Add(go.AddComponent<RainBatchGraphic>());
+                }
+                RainBatchGraphic graphic = batchGraphics[i];
+                graphic.Configure(this, batchPlan.Batches[i]);
+                if (!graphic.gameObject.activeSelf) graphic.gameObject.SetActive(true);
+            }
+            for (int i = batchPlan.Count; i < activeBatchGraphics; i++) batchGraphics[i].ReleaseBatch();
+            activeBatchGraphics = batchPlan.Count;
+        }
         public RainLayer()
         {
             raycastTarget = false;
@@ -125,9 +179,25 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         public float GetKeyScale(int keyIndex)
             => rainScales != null && keyIndex >= 0 && keyIndex < rainScales.Length ? rainScales[keyIndex] : 1f;
 
+        private void LateUpdate()
+        {
+            if (!batchUpdatePending) return;
+            batchUpdatePending = false;
+            bool hadBatches = usingBatches;
+            usingBatches = System != null && System.HasLiveSpriteDrops;
+            if (usingBatches) PrepareBatches();
+            else if (hadBatches) ReleaseBatches();
+            // Clear the parent when entering batches; repopulate it when returning to solid rain.
+            if (hadBatches != usingBatches) SetVerticesDirty();
+        }
+
         public void MarkDirty()
         {
-            SetVerticesDirty();
+            // Multiple press animations can dirty rain in one frame. Prepare runs only once,
+            // before Canvas rebuilds, rather than rescan every drop for each animation callback.
+            if (usingBatches || (System != null && System.HasLiveSpriteDrops))
+                batchUpdatePending = true;
+            else SetVerticesDirty();
             // The ghost layer was dirtied on EVERY rain rebuild, for the whole session, even when
             // the document has no ghost binding at all and its mesh is therefore empty both before
             // and after the rebuild. A paired in-game measurement put that at 1.29 ms/frame — the
@@ -153,56 +223,75 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         protected override void OnPopulateMesh(VertexHelper vh)
         {
             vh.Clear();
+            if (!usingBatches) VisitDrops(vh, false);
+        }
+
+        // One traversal defines the transparent order for both solid and textured rendering.
+        private void VisitDrops(VertexHelper vh, bool buildPlan)
+        {
             RainSystem rainSystem = System;
             Key[] keys = rainSystem != null ? rainSystem.Keys : null;
-            try
+            if (keys == null) return;
+            List<int> activeKeys = rainSystem.ActiveKeys;
+            // Ghost bodies normally render in GhostRainLayer; if the ghost sprite failed to load
+            // (missing asset / PNG), fall back to solid ghost-colored quads here (the old
+            // no-sprite path drew opaque white — ghost color is the deliberate improvement).
+            // 鬼雨本体通常画在 GhostRainLayer；鬼雨贴图加载失败（资源 / PNG 缺失）时
+            // 在此退化为鬼雨色纯色四边形（旧版无贴图路径画不透明白色——用鬼雨色是有意改进）。
+            bool ghostFallback = ghostLayer == null || ghostLayer.Sprite == null;
+            for (int a = 0; a < activeKeys.Count; a++)
             {
-                if (keys == null) return;
-                List<int> activeKeys = rainSystem.ActiveKeys;
-                // Ghost bodies normally render in GhostRainLayer; if the ghost sprite failed to load
-                // (missing bundle asset / PNG), fall back to solid ghost-colored quads here (the old
-                // no-sprite path drew opaque white — ghost color is the deliberate improvement).
-                // 鬼雨本体通常画在 GhostRainLayer；鬼雨贴图加载失败（bundle 缺资源 / PNG 缺失）时
-                // 在此退化为鬼雨色纯色四边形（旧版无贴图路径画不透明白色——用鬼雨色是有意改进）。
-                bool ghostFallback = ghostLayer == null || ghostLayer.Sprite == null;
-                for (int a = 0; a < activeKeys.Count; a++)
+                int keyIndex = activeKeys[a];
+                if ((uint)keyIndex >= (uint)keys.Length) continue;
+                Key key = keys[keyIndex];
+                if (key == null || key.rainList.Count == 0) continue;
+                // Old per-key stacking: normals below, ghost quads above (SetSiblingIndex reserved
+                // the +1 slot for ghosts) — two passes reproduce that exactly.
+                // 旧版每键内普通雨在下、鬼雨（含阴影/描边）在上（SetSiblingIndex 为鬼雨保留 +1
+                // 槽位）——两趟绘制精确复现。
+                // One pass for bodies, remembering whether this key even has ghost drops: the
+                // second pass only matters for a key that actually owns ghost rain, and a normal-rain
+                // key otherwise paid a second full rainList walk every rebuild.
+                // 一趟画本体并记录该键是否真的有鬼雨：第二趟只对拥有鬼雨的键有意义，普通雨滴的键
+                // 否则每次重建都要再走一遍完整 rainList。
+                bool hasGhost = false;
+                for (int d = 0; d < key.rainList.Count; d++)
                 {
-                    int keyIndex = activeKeys[a];
-                    if ((uint)keyIndex >= (uint)keys.Length) continue;
-                    Key key = keys[keyIndex];
-                    if (key == null || key.rainList.Count == 0) continue;
-                    // Old per-key stacking: normals below, ghost quads above (SetSiblingIndex reserved
-                    // the +1 slot for ghosts) — two passes reproduce that exactly.
-                    // 旧版每键内普通雨在下、鬼雨（含阴影/描边）在上（SetSiblingIndex 为鬼雨保留 +1
-                    // 槽位）——两趟绘制精确复现。
-                    // One pass for bodies, remembering whether this key even has ghost drops: the
-                    // second pass only matters for a key that actually owns ghost rain, and a normal-rain
-                    // key otherwise paid a second full rainList walk every rebuild.
-                    // 一趟画本体并记录该键是否真的有鬼雨：第二趟只对拥有鬼雨的键有意义，普通雨滴的键
-                    // 否则每次重建都要再走一遍完整 rainList。
-                    bool hasGhost = false;
-                    for (int d = 0; d < key.rainList.Count; d++)
-                    {
-                        RawRain rain = key.rainList[d];
-                        if (rain.removed) continue;
-                        if (rain.isGhost) { hasGhost = true; continue; }
-                        DrawDrop(vh, rain, drawMain: true);
-                    }
-                    if (!hasGhost) continue;
-                    for (int d = 0; d < key.rainList.Count; d++)
-                    {
-                        RawRain rain = key.rainList[d];
-                        if (rain.removed || !rain.isGhost) continue;
-                        if (!ghostFallback && !rain.shadowEnabled && !rain.outlineEnabled) continue;
-                        DrawDrop(vh, rain, drawMain: ghostFallback);
-                    }
+                    RawRain rain = key.rainList[d];
+                    if (rain.removed) continue;
+                    if (rain.isGhost) { hasGhost = true; continue; }
+                    if (!EmitDrop(vh, rain, true, buildPlan)) return;
+                }
+                if (!hasGhost) continue;
+                for (int d = 0; d < key.rainList.Count; d++)
+                {
+                    RawRain rain = key.rainList[d];
+                    if (rain.removed || !rain.isGhost) continue;
+                    if (!ghostFallback && !rain.shadowEnabled && !rain.outlineEnabled) continue;
+                    if (!EmitDrop(vh, rain, ghostFallback, buildPlan)) return;
                 }
             }
-            finally
-            {
-                currentSpriteTexture = null;
-            }
         }
+
+        private bool EmitDrop(VertexHelper vh, RawRain rain, bool drawMain, bool buildPlan)
+        {
+            if (buildPlan)
+            {
+                bool spriteBody = drawMain && rain.sprite != null && !(rain.dotted && rain.dotLength > 0.5f);
+                if (!spriteBody) return batchPlan.Add(null, rain, drawMain, RainDrawPart.All);
+                if ((rain.glowEnabled || rain.shadowEnabled || rain.outlineEnabled)
+                    && !batchPlan.Add(null, rain, drawMain, RainDrawPart.Effects)) return false;
+                return batchPlan.Add(rain.sprite.texture, rain, drawMain, RainDrawPart.Body);
+            }
+            DrawDrop(vh, rain, drawMain);
+            if (HasVertexCapacity(vh.currentVertCount)) return true;
+            WarnVertexBudget();
+            return false;
+        }
+
+        internal static bool HasVertexCapacity(int currentCount, int requested = 4)
+            => currentCount >= 0 && requested >= 0
+                && currentCount <= RainSystem.RainMeshVertBudget - requested;
 
         /// <summary>NaN or +/-Infinity? / 是否为 NaN 或 ±无穷？</summary>
         internal static bool IsFinite(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
@@ -221,7 +310,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         /// body carries a bottom→top two-color gradient (bottom-to-top two-color gradient); the
         /// shadow/outline stay single-color. / 输出一滴雨的阴影/描边/(本体)四边形及轨迹渐变。
         /// 本体携带底→顶双色渐变（底→顶双色渐变）；阴影/描边保持单色。</summary>
-        private void DrawDrop(VertexHelper vh, RawRain rain, bool drawMain)
+        internal void DrawDrop(VertexHelper vh, RawRain rain, bool drawMain, RainDrawPart part = RainDrawPart.All)
         {
             Rect r = rain.rect;
             if (r.width <= 0f || r.height <= 0f) return;
@@ -260,10 +349,10 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             float span = rain.dFar - rain.dNear;
             bool simple = rain.fadePx <= 0.5f || rain.trackHeight <= 0.5f || span <= 0.0001f;
             float sf = rain.scaleF;
-            if (rain.glowEnabled)
+            if (part != RainDrawPart.Body && rain.glowEnabled)
                 DrawRainGlow(vh, rain, baseA, simple);
 
-            if (rain.shadowEnabled)
+            if (part != RainDrawPart.Body && rain.shadowEnabled)
             {
                 Color sc = rain.shadowColor;
                 sc.a *= baseA;
@@ -275,7 +364,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                         r.yMin + rain.shadowOffsetY * sf, r.yMax + rain.shadowOffsetY * sf, h, sc, sc,
                         rain.dNear, rain.dFar, rain.trackHeight, rain.fadePx, span, simple, horizontal, reversed);
             }
-            if (rain.outlineEnabled)
+            if (part != RainDrawPart.Body && rain.outlineEnabled)
             {
                 Color oc = rain.outlineColor;
                 oc.a *= baseA;
@@ -307,21 +396,13 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                             rain.trackHeight, rain.fadePx, span, simple, horizontal, reversed);
                 }
             }
-            if (drawMain)
+            if (drawMain && part != RainDrawPart.Effects)
             {
                 if (rain.sprite != null)
                 {
                     if (rain.dotted && rain.dotLength > 0.5f)
                         return;
-                    currentSpriteTexture = rain.sprite.texture;
-                    try
-                    {
-                        DrawSpriteDrop(vh, rain, r, baseA);
-                    }
-                    finally
-                    {
-                        currentSpriteTexture = null;
-                    }
+                    DrawSpriteDrop(vh, rain, r, baseA);
                     return;
                 }
                 Color cb = rain.mainColor; cb.a = baseA;
@@ -413,15 +494,12 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         }
 
         /// <summary>Emit the sprite quad with PER-CORNER UVs (0,0)-(1,1) and a PER-CORNER colour, so
-        /// the trail ramp can follow whichever axis the drop travels along. The shared AddQuad
-        /// samples one centre UV — right for solid quads, but a sprite drop drawn through it would
-        /// render a single centre texel stretched across the whole rect. /
-        /// 以**逐角** UV (0,0)-(1,1) 与**逐角**颜色输出贴图四边形，使轨迹渐变能跟随雨滴行进的轴。
-        /// 共用的 AddQuad 采样单一中心 UV——对纯色四边形是对的，但贴图雨滴经它绘制会把**中心一个
-        /// texel** 拉满整个矩形。</summary>
+        /// the trail ramp can follow whichever axis the drop travels along. /
+        /// 以逐角 UV (0,0)-(1,1) 与逐角颜色输出贴图四边形，使轨迹渐变能跟随雨滴行进的轴。</summary>
         private static void EmitSpriteQuad(VertexHelper vh, Vector2 bl, Vector2 br, Vector2 tr, Vector2 tl,
             Color cbl, Color cbr, Color ctr, Color ctl)
         {
+            if (!HasVertexCapacity(vh.currentVertCount)) return;
             UIVertex[] verts = RainVertexScratch;
             // uGUI quad order: bottom-left, bottom-right, top-right, top-left. /
             // uGUI 四边形顶点序：左下、右下、右上、左上。
@@ -452,9 +530,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
 
             float pad = range * Mathf.Max(rain.scaleF, 0f);
             if (!IsFinite(pad) || pad <= 0f) return;
-            Rect glow = new Rect(rain.rect.xMin - pad, rain.rect.yMin - pad,
-                rain.rect.width + pad * 2f, rain.rect.height + pad * 2f);
-            if (!IsFiniteRect(glow)) return;
+            if (!IsFiniteRect(rain.rect)) return;
 
             Color color = rain.glowColor;
             if (!IsFinite(color.r) || !IsFinite(color.g) || !IsFinite(color.b) || !IsFinite(color.a))
@@ -464,36 +540,25 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             if (color.a <= 0f) return;
 
             float innerRadius = Mathf.Clamp(rain.outlineCornerRadius, 0f,
-                Mathf.Min(glow.width, glow.height) * 0.5f);
+                Mathf.Min(rain.rect.width, rain.rect.height) * 0.5f);
             bool horizontal = rain.direction == 2 || rain.direction == 3;
             bool reversed = rain.direction == 1 || rain.direction == 2;
-            DrawRoundedRainGlowRing(vh, glow, innerRadius, color, rain.dNear, rain.dFar,
+            DrawRoundedRainGlowRing(vh, rain.rect, innerRadius, pad, color, rain.dNear, rain.dFar,
                 rain.trackHeight, rain.fadePx, rain.dFar - rain.dNear, simple, horizontal, reversed);
         }
 
-        /// <summary>Soft rounded halo: a ring whose alpha runs from full at the drop edge to zero
-        /// at the outer edge. It applies the SAME top fade as the body, but from the halo's own
-        /// padded track segment — scaling the body's endpoint alphas instead made the halo fade
-        /// twice inside the body's top band and pop harder than the drop. / 柔和圆角光环：与本体
-        /// 使用同一顶部渐隐，但按光晕自己的外扩轨迹段计算；若直接缩放本体端点透明度，光晕会在
-        /// 本体顶部渐隐带内衰减两次，比雨滴本体更突兀。使用与雨滴一致的圆角模型，避免圆角雨滴
-        /// 被矩形光晕破坏。</summary>
-        private static void DrawRoundedRainGlowRing(VertexHelper vh, Rect inner, float innerRadius, Color color,
+        /// <summary>Fade from the body edge to a range-wide outer contour; sample the track fade once.</summary>
+        private static void DrawRoundedRainGlowRing(VertexHelper vh, Rect inner, float innerRadius, float pad, Color color,
             float dNear, float dFar, float trackH, float fade, float span, bool simple,
             bool horizontal = false, bool reversed = false)
         {
-            if (inner.width <= 0f || inner.height <= 0f) return;
-            Rect outer = new Rect(inner.xMin, inner.yMin, inner.width, inner.height);
+            if (!IsFiniteRect(inner) || inner.width <= 0f || inner.height <= 0f
+                || !IsFinite(innerRadius) || !IsFinite(pad) || pad <= 0f) return;
+            Rect outer = new Rect(inner.xMin - pad, inner.yMin - pad,
+                inner.width + 2f * pad, inner.height + 2f * pad);
             float innerR = Mathf.Clamp(innerRadius, 0f, Mathf.Min(inner.width, inner.height) * 0.5f);
-            float outerR = innerR;
-            if (IsFiniteRect(outer))
-            {
-                outer.xMin -= outerR;
-                outer.yMin -= outerR;
-                outer.xMax += outerR;
-                outer.yMax += outerR;
-            }
-            if (!IsFiniteRect(outer) || outer.width <= 0f || outer.height <= 0f) return;
+            float outerR = innerR + pad;
+            if (!IsFiniteRect(outer) || !IsFinite(outerR)) return;
 
             Color transparent = color;
             transparent.a = 0f;
@@ -530,7 +595,6 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 AddRainPoly4(vh, inner.xMax, capY0, outer.xMax, capY0,
                     outer.xMax, capY1, inner.xMax, capY1,
                     right, transparent, transparent, right);
-                if (innerR <= 0.01f) return;
                 AddGlowArc(vh, inner.xMax - innerR, inner.yMax - innerR, innerR, outerR, 0f, Mathf.PI * 0.5f,
                     color, inner, dNear, dFar, trackH, fade, simple, true, reversed);
                 AddGlowArc(vh, inner.xMin + innerR, inner.yMax - innerR, innerR, outerR, Mathf.PI * 0.5f, Mathf.PI,
@@ -563,7 +627,6 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 outer.xMax, sideY1, inner.xMax, sideY1,
                 sideBottom, transparent, transparent, sideTop);
 
-            if (innerR <= 0.01f) return;
             AddGlowArc(vh, inner.xMax - innerR, inner.yMax - innerR, innerR, outerR, 0f, Mathf.PI * 0.5f,
                 color, inner, dNear, dFar, trackH, fade, simple, false, reversed);
             AddGlowArc(vh, inner.xMin + innerR, inner.yMax - innerR, innerR, outerR, Mathf.PI * 0.5f, Mathf.PI,
@@ -626,14 +689,17 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             float dNear, float dFar, float trackH, float fade, float span, bool simple,
             bool horizontal = false, bool reversed = false)
         {
-            // Renamed from vertical/horizontal: `sides != 2` gates the TOP/BOTTOM bars (which are
-            // horizontal strips) and `sides != 1` the LEFT/RIGHT bars — the old names described the
-            // strip orientation, the opposite of the axis they gate, and now also collide with the
-            // trail-axis parameter above. / 原名为 vertical/horizontal：`sides != 2` 门控**上下**条
-            //（水平条）、`sides != 1` 门控**左右**条——旧名描述的是条带朝向，与它们门控的轴相反，
-            // 且现在会与上方的轨迹轴参数撞名。
-            bool drawTopBottom = sides != 2;
-            bool drawLeftRight = sides != 1;
+            // GUI contract (KeyViewerRainGUI): sides 1 = "vertical" = draw the LEFT/RIGHT bars,
+            // sides 2 = "horizontal" = draw the TOP/BOTTOM bars. The old mapping inverted it —
+            // sides 1 painted the top/bottom strips (horizontal bars) and sides 2 the left/right
+            // ones, so both single-axis modes drew perpendicular to their label. The rename here
+            // described the STRIP orientation while the flags gate the AXIS they run along.
+            // / GUI 契约（KeyViewerRainGUI）：sides 1 =「垂直」= 画**左右**条，sides 2 =「水平」
+            // = 画**上下**条。旧映射恰好相反——sides 1 画上下条（水平条带）、sides 2 画左右条，
+            // 两种单轴模式都画在了与标签垂直的方向。旧命名描述的是条带朝向，而开关门控的是条带
+            // 沿哪根轴延伸。
+            bool drawTopBottom = sides != 1;
+            bool drawLeftRight = sides != 2;
             // NO full-quad fast path for the "all sides" case. It used to emit ONE solid quad over
             // the whole expanded drop and let the body paint on top of it — visually a border,
             // but every pixel of the interior was blended and then immediately covered. The
@@ -701,8 +767,10 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             bool horizontal = false, bool reversed = false)
         {
             float inner = Mathf.Max(0f, radius - width);
-            bool drawTopBottom = sides != 2;
-            bool drawLeftRight = sides != 1;
+            // Same sides mapping as DrawRainOutlineBySide — see its comment. /
+            // 与 DrawRainOutlineBySide 相同的 sides 映射——见其注释。
+            bool drawTopBottom = sides != 1;
+            bool drawLeftRight = sides != 2;
             if (drawTopBottom)
             {
                 DrawRainSolidRect(vh, outer.xMin + radius, outer.xMax - radius, outer.yMin, outer.yMin + width,
@@ -800,6 +868,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         private static void AddRainPoly4(VertexHelper vh, float x0, float y0, float x1, float y1,
             float x2, float y2, float x3, float y3, Color c0, Color c1, Color c2, Color c3)
         {
+            if (!HasVertexCapacity(vh.currentVertCount)) return;
             int i = vh.currentVertCount;
             UIVertex v = UIVertex.simpleVert;
             v.uv0 = new Vector4(0.5f, 0.5f, 0f, 0f);
@@ -977,6 +1046,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         /// 使轨迹渐变与顶部渐隐跟随雨滴真实行进的 X 轴。</summary>
         private static void AddQuadH(VertexHelper vh, float x0, float x1, float y0, float y1, Color left, Color right)
         {
+            if (!HasVertexCapacity(vh.currentVertCount)) return;
             int i = vh.currentVertCount;
             UIVertex vert = UIVertex.simpleVert;
             Vector4 centreUv = new Vector4(0.5f, 0.5f, 0f, 0f);
@@ -1004,22 +1074,30 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         internal static void AddQuad(VertexHelper vh, float x0, float x1, float y0, float y1,
             float u0, float u1, float v0, float v1, Color bot, Color top)
         {
+            if (!HasVertexCapacity(vh.currentVertCount)) return;
             int i = vh.currentVertCount;
             UIVertex vert = UIVertex.simpleVert;
-            Vector4 centreUv = new Vector4((u0 + u1) * 0.5f, (v0 + v1) * 0.5f, 0f, 0f);
+            // The UV bounds are a CONTRACT: the ghost sprite paths (repeat quad, 9-slice, tiling)
+            // pass real per-corner UVs and every caller previously had them flattened to the
+            // centre texel, so each quad sampled ONE texel and textured ghost rain degraded into
+            // colour blocks / torn strips. Solid emitters pass the full 0..1 range, which is
+            // exactly what the old centre-of-0..1 produced, so they are unaffected.
+            // UV 边界是**契约**：鬼雨精灵路径（Repeat 单块、九宫格、平铺）传入真实的四角 UV，
+            // 而此前一律被压成中心纹素——每片四边形只采一个 texel，贴图鬼雨退化成色块/断条。
+            // 实色发射器传的是完整 0..1 区间，其中心恰是旧写法的结果，故不受影响。
             vert.position = new Vector3(x0, y0, 0f);
-            vert.uv0 = centreUv;
+            vert.uv0 = new Vector4(u0, v0, 0f, 0f);
             vert.color = bot;
             vh.AddVert(vert);
             vert.position = new Vector3(x1, y0, 0f);
-            vert.uv0 = centreUv;
+            vert.uv0 = new Vector4(u1, v0, 0f, 0f);
             vh.AddVert(vert);
             vert.position = new Vector3(x1, y1, 0f);
-            vert.uv0 = centreUv;
+            vert.uv0 = new Vector4(u1, v1, 0f, 0f);
             vert.color = top;
             vh.AddVert(vert);
             vert.position = new Vector3(x0, y1, 0f);
-            vert.uv0 = centreUv;
+            vert.uv0 = new Vector4(u0, v1, 0f, 0f);
             vh.AddVert(vert);
             vh.AddTriangle(i, i + 1, i + 2);
             vh.AddTriangle(i, i + 2, i + 3);
@@ -1043,6 +1121,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         /// 上一次重建是否真的发出了鬼雨几何。作为闩锁，使移除**最后一滴**鬼雨的那一帧仍会标脏
         /// 本层，否则其 mesh 会把最后一滴鬼雨永久留在画面上。</summary>
         internal bool HadGhostGeometry;
+        private bool warnedVertexBudget;
 
         public Sprite Sprite { get; set; }
 
@@ -1127,6 +1206,15 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 {
                     RawRain rain = key.rainList[d];
                     if (rain.removed || !rain.isGhost) continue;
+                    if (!RainLayer.HasVertexCapacity(vh.currentVertCount))
+                    {
+                        if (!warnedVertexBudget)
+                        {
+                            warnedVertexBudget = true;
+                            Loader.Warning("KeyViewer: ghost rain mesh reached its vertex budget; trailing geometry was omitted.");
+                        }
+                        return;
+                    }
                     Rect r = rain.rect;
                     // Same hazard DrawDrop guards against, and it was missing HERE: this layer
                     // reads the SAME rain.rect from the SAME shared rainList. The old test

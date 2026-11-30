@@ -852,13 +852,18 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             b = Mathf.Min(b, Mathf.Min(r.width, r.height) * 0.5f);
             if (b <= 0f) return;
             Rect inner = new Rect(r.x + b, r.y + b, r.width - 2f * b, r.height - 2f * b);
-            // Reuse the OUTER point count so outer[i] pairs with inner[i]. The inset can only collapse for
-            // a border so thick the box has no interior left, in which case there is no ring to
-            // draw at all. / 复用**外圈**点数，使 outer[i] 与 inner[i] 一一对应。内框只会在边框粗到
-            // 盒子没有内部时才崩溃，那时本就无环可画。
-            int m = FillRoundedPoints(inner, Mathf.Max(0f, rad - b), scratchInnerX, scratchInnerY,
-                (n - 1) / 4);
-            if (m <= 0) return;
+            if (inner.width <= 0f || inner.height <= 0f)
+            {
+                // Collapse the inset onto its centre line/point, retaining the outer contour,
+                // opaque ring UV and per-segment colours even when the border fills the box.
+                for (int i = 0; i < n; i++)
+                {
+                    scratchInnerX[i] = Mathf.Clamp(scratchRoundX[i], inner.xMin, inner.xMax);
+                    scratchInnerY[i] = Mathf.Clamp(scratchRoundY[i], inner.yMin, inner.yMax);
+                }
+            }
+            else if (FillRoundedPoints(inner, Mathf.Max(0f, rad - b), scratchInnerX, scratchInnerY,
+                (n - 1) / 4) <= 0) return;
             for (int i = 0; i < n; i++)
             {
                 int j = (i + 1) % n;
@@ -872,21 +877,28 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         }
 
         /// <summary>Square ring of an explicit thickness — the square-key counterpart of the
-        /// rounded outline ring. Four axis-aligned strips (horizontal ones span the full width,
-        /// vertical ones only the middle) so corners never double-draw. Thickness 0 never
-        /// reaches here — the legacy 9-slice path keeps the sprite's baked border. /
-        /// 指定厚度的直角描边环——圆角描边环在直角键上的对应物。四条轴向边（横条占满全宽、
-        /// 竖条只占中段），角上不会重复绘制。厚度 0 不会走到这里——旧九宫格路径保留贴图
-        /// 自带边框。</summary>
+        /// rounded outline ring. Eight segments: four axis-aligned strips plus four corner
+        /// squares, so every per-side colour (including the four corners) has geometry to land
+        /// on, and corners never double-draw. Thickness 0 never reaches here — the legacy
+        /// 9-slice path keeps the sprite's baked border. / 指定厚度的直角描边环——圆角描边环在
+        /// 直角键上的对应物。八段：四条轴向条加四块角方块，使每个逐边颜色（含四角）都有几何
+        /// 承载，且角上不重复绘制。厚度 0 不会走到这里——旧九宫格路径保留贴图自带边框。</summary>
         private void DrawSquareRing(IKvMeshSink sink, Rect r, Color top, Color bottom, bool gradient, float border, Vector3 rotation)
         {
             float b = Mathf.Min(border, Mathf.Min(r.width, r.height) * 0.5f);
             if (b <= 0f) return;
             Vector2 uv = RingUV();
-            AddQuad(sink, r.xMin, r.xMax, r.yMax - b, r.yMax, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // top
-            AddQuad(sink, r.xMin, r.xMax, r.yMin, r.yMin + b, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // bottom
-            AddQuad(sink, r.xMin, r.xMin + b, r.yMin + b, r.yMax - b, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // left
-            AddQuad(sink, r.xMax - b, r.xMax, r.yMin + b, r.yMax - b, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // right
+            // Separate corner squares let all eight colours participate without overlapping strips.
+            float innerY0 = r.yMin + b, innerY1 = r.yMax - b;
+            float innerX0 = r.xMin + b, innerX1 = r.xMax - b;
+            AddQuad(sink, innerX0, innerX1, innerY1, r.yMax, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // top
+            AddQuad(sink, innerX0, innerX1, r.yMin, innerY0, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // bottom
+            AddQuad(sink, r.xMin, innerX0, innerY0, innerY1, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // left
+            AddQuad(sink, innerX1, r.xMax, innerY0, innerY1, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // right
+            AddQuad(sink, r.xMin, innerX0, innerY1, r.yMax, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // top-left
+            AddQuad(sink, innerX1, r.xMax, innerY1, r.yMax, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // top-right
+            AddQuad(sink, r.xMin, innerX0, r.yMin, innerY0, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // bottom-left
+            AddQuad(sink, innerX1, r.xMax, r.yMin, innerY0, uv.x, uv.x, uv.y, uv.y, top, bottom, gradient, r.yMin, r.yMax, r.center, rotation); // bottom-right
         }
 
         /// <summary>Arbitrary quad — the ring segments are not axis-aligned. / 任意四边形——环段
@@ -1067,12 +1079,10 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 cBottom = VerticalGradientColor(top, bottom, gradient, y0, gradientYMin, gradientYMax);
                 cTop = VerticalGradientColor(top, bottom, gradient, y1, gradientYMin, gradientYMax);
             }
-            var quadUv0 = new Vector4(u0, v0, 0f, 0f);
-            var quadUv1 = new Vector4(u1, v1, 0f, 0f);
-            sink.AddVert(RotateVertex(new Vector3(x0, y0, 0f), pivot, rotation), cBottom, quadUv0);
-            sink.AddVert(RotateVertex(new Vector3(x1, y0, 0f), pivot, rotation), cBottom, quadUv1);
-            sink.AddVert(RotateVertex(new Vector3(x1, y1, 0f), pivot, rotation), cTop, quadUv1);
-            sink.AddVert(RotateVertex(new Vector3(x0, y1, 0f), pivot, rotation), cTop, quadUv0);
+            sink.AddVert(RotateVertex(new Vector3(x0, y0, 0f), pivot, rotation), cBottom, new Vector4(u0, v0, 0f, 0f));
+            sink.AddVert(RotateVertex(new Vector3(x1, y0, 0f), pivot, rotation), cBottom, new Vector4(u1, v0, 0f, 0f));
+            sink.AddVert(RotateVertex(new Vector3(x1, y1, 0f), pivot, rotation), cTop, new Vector4(u1, v1, 0f, 0f));
+            sink.AddVert(RotateVertex(new Vector3(x0, y1, 0f), pivot, rotation), cTop, new Vector4(u0, v1, 0f, 0f));
             sink.AddTriangle(i, i + 1, i + 2);
             sink.AddTriangle(i, i + 2, i + 3);
         }

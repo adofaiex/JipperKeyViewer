@@ -29,9 +29,8 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         public float ShadowOffsetX;
         public float ShadowOffsetY;
         public float ShadowSoftness;
-        /// <summary>Foreground blur: the glyphs are softened by a self-convolution on the font's own
-        /// distance field (no grab, no layer reorder). / 前景模糊：字形通过字体自身距离场的卷积被柔化
-        /// （不抓屏、不重排层级）。</summary>
+        /// <summary>Foreground blur: soften the edge transition of TMP's distance field. /
+        /// 前景模糊：加宽 TMP 距离场的边缘过渡带。</summary>
         public bool Blur;
         /// <summary>Blur radius in screen pixels. / 模糊半径（屏幕像素）。</summary>
         public float BlurRadius;

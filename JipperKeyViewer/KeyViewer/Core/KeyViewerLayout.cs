@@ -19,14 +19,17 @@ namespace JipperKeyViewer.KeyViewer
         /// Create the canvas overlay and initialize all keys / 创建画布覆盖层并初始化所有按键
         /// Called when the mod is toggled on or when settings require rebuilding / 在 Mod 打开或设置需要重建时调用
         /// </summary>
-        private void EnableKeyViewer()
+        private bool overlayBuildCompleted;
+        internal bool StartupSucceeded => ComponentInitialized && Settings?.Data != null
+            && (!Settings.Data.Enabled || (overlayBuildCompleted && KeyViewerObject != null));
+
+        internal bool EnableKeyViewer()
         {
-            if (KeyViewerObject != null || !Settings.Data.Enabled) return;
-            if (!TryLoadResources())
-            {
-                Loader.Error("KeyViewer: Cannot load bundled default assets, please check assets/ directory");
-                return;
-            }
+            if (!ComponentInitialized || Settings?.Data == null) return false;
+            // A deliberately hidden display is a successfully initialized component.
+            if (!Settings.Data.Enabled) return true;
+            if (KeyViewerObject != null) return overlayBuildCompleted;
+            overlayBuildCompleted = false;
             // Exception barrier. KeyViewerObject is assigned at :31 and ~75 lines of construction run
             // before PressTimes / keyPressTimes / lastPerKeyKps / **Stopwatch** are created at the
             // tail. Any throw in that window escaped OnEnable (or Update) with KeyViewerObject != null
@@ -51,7 +54,13 @@ namespace JipperKeyViewer.KeyViewer
             // 没有。
             try
             {
+                if (!TryLoadResources())
+                {
+                    Loader.Error("KeyViewer: Cannot load bundled default assets, please check assets/ directory");
+                    return false;
+                }
                 BuildOverlay();
+                overlayBuildCompleted = true;
             }
             catch (Exception buildError)
             {
@@ -67,6 +76,8 @@ namespace JipperKeyViewer.KeyViewer
                     KeyViewerObject = null;
                 }
             }
+            // Only a completed build may latch the loader's initialization.
+            return overlayBuildCompleted;
         }
 
         /// <summary>Body of the overlay build, split out so EnableKeyViewer can wrap it in the
@@ -181,6 +192,7 @@ namespace JipperKeyViewer.KeyViewer
         /// </summary>
         private void DisableKeyViewer()
         {
+            overlayBuildCompleted = false;
             if (KeyViewerObject == null) return;
             // Disarm any pending key rebind. ProcessKeySelection — the one place that disarms on
             // focus loss, a closed window or a hidden UMM panel — runs only inside the `enabled`

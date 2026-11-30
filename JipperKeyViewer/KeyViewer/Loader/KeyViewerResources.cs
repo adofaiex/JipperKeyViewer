@@ -101,6 +101,10 @@ namespace JipperKeyViewer.KeyViewer
         /// </summary>
         void ScanGameFonts()
         {
+            var destroyedSources = new List<int>();
+            foreach (var source in ownedSourceFonts)
+                if (source.Value == null) destroyedSources.Add(source.Key);
+            foreach (int id in destroyedSources) ownedSourceFonts.Remove(id);
             var allFonts = Resources.FindObjectsOfTypeAll<Font>();
             if (allFonts == null || allFonts.Length == 0)
                 return;
@@ -119,7 +123,7 @@ namespace JipperKeyViewer.KeyViewer
             int skipped = 0;
             foreach (var font in allFonts)
             {
-                if (font == null) continue;
+                if (font == null || ownedSourceFonts.ContainsKey(font.GetInstanceID())) continue;
                 bool exists = false;
                 foreach (var e in fontList)
                     if (e.sourceFontName == font.name) { exists = true; break; }
@@ -268,12 +272,7 @@ namespace JipperKeyViewer.KeyViewer
             ScanCustomFonts();
             LinkFallbackFonts();
 
-            if (Settings.Data.FontIndex >= fontList.Count)
-                Settings.Data.FontIndex = 0;
-
-            fontNameIndex = new Dictionary<string, int>(fontList.Count);
-            for (int i = 0; i < fontList.Count; i++)
-                fontNameIndex[fontList[i].name] = i;
+            ResolveFontSelectionIndex(Settings.Data, fontList);
 
             return true;
         }
@@ -429,65 +428,75 @@ namespace JipperKeyViewer.KeyViewer
         /// Get the currently selected font from the font list / 从字体列表中获取当前选中的字体
         /// </summary>
         /// <remarks>
-        /// Resolve by NAME, and only fall back to the index for a profile that never stored one.
-        ///
-        /// FontIndex is a POSITION, and positions in this list are not identities: entries with a
-        /// null asset are pruned with RemoveAt (shifting everything after them down), and each CJK
-        /// font is Insert(0) at the FRONT, so every one of them reverses the custom fonts ahead of
-        /// it. FontName, by contrast, is written on every font change and is the only stable handle
-        /// the profile has. RestoreFontOnce re-maps the name to an index exactly once, behind
-        /// `fontRestored`; after that, any list change left FontIndex pointing at whatever font
-        /// happened to slide into that slot — the profile still said "LexendDeca" while the overlay
-        /// drew a different face, and switching fonts appeared to do nothing.
-        ///
-        /// The index is still honoured when FontName is empty (a legacy profile that never stored
-        /// one) or when the name is genuinely gone from the list, so nothing that used to work stops
-        /// working — the name simply wins whenever both are present and consistent.
-        ///
-        /// 按**名字**解析，只在从未存过名字的配置上才回退到索引。
-        ///
-        /// FontIndex 是**位置**，而这个列表里的位置不是身份：资产为 null 的条目会被 `RemoveAt`
-        /// 剪掉（其后所有条目整体前移），而每个 CJK 字体都被 `Insert(0)` 插在**最前面**，等于把它
-        /// 前面所有自定义字体都反转一次。相比之下 FontName 每次换字体都会写入，是配置唯一稳定的
-        /// 句柄。RestoreFontOnce 只在 `fontRestored` 之后第一次做名字→索引的重映射；此后列表一有
-        /// 变化，FontIndex 就指向了恰好滑进那个槽位的别的字体——配置里仍写着「LexendDeca」，画面上
-        /// 却是另一张脸，而切换字体看上去毫无作用。
-        ///
-        /// FontName 为空（从未存过名字的旧配置）或名字确实已不在列表中时，仍然沿用索引，故原本可用
-        /// 的行为不会失效——两者都存在且一致时，名字优先。
+        /// Names identify fonts; indices only locate them in the current catalogue. Resolve the
+        /// name and reconcile its index on every lookup. An index-only legacy selection captures
+        /// its name before pruning; a temporarily missing named font uses a fallback without
+        /// replacing the requested name. / 名称是字体身份，索引只是当前列表中的位置。每次解析同步
+        /// 索引；旧配置先补名称，暂缺时仅临时回退，不覆盖用户选择。
         /// </remarks>
         private TMP_FontAsset GetCurrentFont()
             => GetCurrentFontEntry()?.font;
 
-        /// <summary>The entry the profile actually points at, resolved by name first. Exposed so the
-        /// settings page can LABEL the current font from the same source the renderer uses — it used
-        /// to read FontIndex itself, so after a list change the page highlighted one font while the
-        /// overlay drew another, and the two disagreed about what "current" even meant. / 配置实际
-        /// 指向的条目，按名字优先解析。暴露出来是为了让设置页**用渲染器同一来源**标注当前字体——
-        /// 它此前自己读 FontIndex，故列表一变化，设置页高亮的字体与画面上画出的字体就不同，
-        /// 两者对「当前」的定义都不一致了。
-        /// </summary>
+        /// <summary>Reconcile the saved selection with the current catalogue. Asset availability is
+        /// checked by GetCurrentFontEntry, separately from this managed identity rule.
+        /// / 把保存的字体身份映射到当前列表；原生资产可用性由GetCurrentFontEntry另行检查。</summary>
+        internal static int ResolveFontSelectionIndex(ProfileData profile, IList<FontEntry> fonts)
+        {
+            if (fonts.Count == 0) return -1;
+            if (!string.IsNullOrEmpty(profile.FontName))
+            {
+                for (int i = 0; i < fonts.Count; i++)
+                {
+                    if (fonts[i] == null || !string.Equals(fonts[i].name, profile.FontName,
+                        StringComparison.OrdinalIgnoreCase)) continue;
+                    profile.FontIndex = i;
+                    return i;
+                }
+                // A temporary fallback must not replace the requested identity.
+                return Math.Max(0, Math.Min(profile.FontIndex, fonts.Count - 1));
+            }
+            int index = Math.Max(0, Math.Min(profile.FontIndex, fonts.Count - 1));
+            if (fonts[index] != null)
+            {
+                profile.FontIndex = index;
+                profile.FontName = fonts[index].name;
+            }
+            return index;
+        }
+
         internal FontEntry GetCurrentFontEntry()
         {
-            if (fontList.Count == 0) return null;
-            if (!string.IsNullOrEmpty(Settings.Data.FontName))
-            {
-                for (int i = 0; i < fontList.Count; i++)
-                {
-                    FontEntry entry = fontList[i];
-                    if (entry != null && entry.font != null
-                        && string.Equals(entry.name, Settings.Data.FontName, StringComparison.OrdinalIgnoreCase))
-                        return entry;
-                }
-            }
-            int idx = Mathf.Clamp(Settings.Data.FontIndex, 0, fontList.Count - 1);
-            return fontList[idx];
+            int index = ResolveFontSelectionIndex(Settings.Data, fontList);
+            if (index < 0) return null;
+            FontEntry selected = fontList[index];
+            if (selected != null && selected.font != null) return selected;
+            // A listed asset may have been unloaded before the scene cleanup runs. Keep its
+            // requested name for recovery; rendering a fallback is not a new user selection.
+            for (int i = 0; i < fontList.Count; i++)
+                if (fontList[i] != null && fontList[i].font != null) return fontList[i];
+            return null;
         }
 
         /// <summary>
         /// Update the font on all key text elements / 更新所有按键文本元素的字体
         /// Called when the user changes font selection / 用户更改字体时调用
         /// </summary>
+        // Shared by creation and every font refresh, including the second and later stat panels.
+        internal static float ResolveCustomFontSizeMax(Settings.FmNode node, bool isCount,
+            bool hasSeparateValue, float inheritedSize)
+        {
+            if (node == null) return inheritedSize;
+            bool countText = isCount || (!hasSeparateValue && (node.NodeType == 1 || node.NodeType == 2));
+            float size = countText && node.CountFontSize > 0f ? node.CountFontSize : node.FontSize;
+            if (size <= 0f) size = inheritedSize;
+            // LabelScale is a visual transform, not an inverse font-size request. Raising the
+            // ceiling when the label shrinks lets a later auto-size pass cancel that shrink.
+            // 标签缩放只控制视觉变换；缩小时反向抬高字号上限，会让后续自动适配抵消缩小。
+            if (!countText) return size;
+            float scale = node.CountScale;
+            return size / (scale > 0f ? scale : 1f);
+        }
+
         private void UpdateAllFonts()
         {
             TMP_FontAsset currentFont = GetCurrentFont();
@@ -519,65 +528,29 @@ namespace JipperKeyViewer.KeyViewer
                 // 信息——直接用会把一个固定带宽套到所有高度的标签上。
                 var kind = isCount ? Rendering.KvTextKind.Count : Rendering.KvTextKind.KeyLabel;
                 Material use = GetTextStyleMaterial(currentFont,
-                    node != null && node.UseCustomTextStyle
-                        ? Rendering.KvTextStyle.Resolve(Settings.Data, node, kind)
-                        : Rendering.KvTextStyle.Resolve(Settings.Data, null, kind),
+                    Rendering.KvTextStyle.Resolve(Settings.Data, node, kind),
                     t);
                 if (use != null) ApplyFontMaterial(t, use);
-                // The material above is gated on UseCustomTextStyle; the font style has to be gated
-                // the SAME way, or a node that never opted into a per-node style silently cancels
-                // the global one. A real profile had FontStyleFlags 1 (bold) globally while its
-                // nodes all read 0 — every un-opted-in key rendered unbold, and there was no setting
-                // anywhere that explained it, because the per-node override the user could see and
-                // toggle had no effect on the style at all. A node opts in or it inherits; it never
-                // overrides by default.
-                // 上面的材质是按 UseCustomTextStyle 门控的；字体样式**必须用同一把门控**，否则一个
-                // 从未选择「自定义文字样式」的节点会静默取消全局设置。一份真实配置全局
-                // FontStyleFlags 1（粗体）而节点全是 0——于是每一个未勾选的按键都渲染成常规体，
-                // 且**界面上没有任何设置能解释它**：那个用户看得见、点得动的节点级覆盖对样式根本
-                // 没有作用。节点要么勾选、要么继承，绝不默认覆盖。
+                // Font-style flags inherit unless explicitly overridden. The material resolver
+                // independently gates outline/shadow overrides and foreground blur.
+                // 字体样式未勾选时继承全局；材质解析器分别处理描边/阴影覆盖与独立前景模糊。
                 t.fontStyle = node != null && node.UseCustomTextStyle
                     ? (isCount && node.UseCustomCountFontStyle ? (FontStyles)node.CountFontStyleFlags : (FontStyles)node.FontStyleFlags)
                     : style;
-                // Key labels are sized purely by TMP auto-sizing (enableAutoSizing is on for every
-                // key text and nothing sets `fontSize`), so fontSizeMax is the CEILING the fitter
-                // works under, measured against the RectTransform — which the node's LabelScale
-                // then shrinks via localScale. Once the fitting size falls below that ceiling,
-                // raising it does nothing and the label is stuck, which is why the size control
-                // looked completely inert. Divide the ceiling by the node's scale so the number in
-                // the field is the number on screen. Fixed-layout keys have no such scale, and a
-                // scale of 1 is a no-op, so neither is affected.
-                // 按键标签纯粹由 TMP 自动缩放决定（每个按键文字都开着 enableAutoSizing，且没有任何地方
-                // 设置 `fontSize`），故 fontSizeMax 是适配器工作的**上限**，且是相对 RectTransform
-                // 量出来的——而节点的 LabelScale 又通过 localScale 把那个 transform 缩小。一旦适配
-                // 尺寸低于该上限，调高它就不起作用、标签被卡死，这正是字号控件看起来完全失灵的原因。
-                // 故把上限除以节点缩放，使字段里的数字就是屏幕上的数字。固定布局按键没有这个缩放，
-                // 缩放为 1 时也是空操作，故两者都不受影响。
-                float sizeScale = node != null
-                    ? (isCount ? (node.CountScale > 0f ? node.CountScale : 1f) : (node.LabelScale > 0f ? node.LabelScale : 1f))
-                    : 1f;
-                t.fontSizeMax = Settings.Data.KeyFontSize / sizeScale;
+                // Start from the global ceiling; ApplyNodeFontSize below applies the same
+                // FreeMake label/count rule as creation, including single-text stat panels.
+                // 先用全局字号上限；下方 ApplyNodeFontSize 与创建路径共用 FreeMake 规则。
+                t.fontSizeMax = Settings.Data.KeyFontSize;
             }
             // Per-key text size only exists for the FIXED layouts. In FreeMake the loop index is a
             // custom node slot, so a leftover PerKeyFontSize entry (e.g. slot 0 = 24) would silently
             // resize an unrelated node whenever that node has no explicit FontSize. / 每键字号只属于
             // 固定布局；FreeMake 的下标是节点槽位，残留的每键字号会误用到无自定义字号的节点上。
             bool hasPerKey = Settings.Data.EnablePerKeyTextSize && !IsCustomLayout;
-            void ApplyNodeFontSize(TMP_Text t, Settings.FmNode node, bool isCount)
+            void ApplyNodeFontSize(TMP_Text t, Settings.FmNode node, bool isCount, bool hasSeparateValue = true)
             {
                 if (t == null || node == null) return;
-                float size = isCount
-                    ? (node.CountFontSize > 0f ? node.CountFontSize : node.FontSize)
-                    : node.FontSize;
-                // Same ceiling-vs-scale division as the global write above: a node's own size has to
-                // be divided by the scale its RectTransform will be shrunk by, or the control is
-                // inert for exactly the nodes that use it.
-                // 与上面全局那次写入同样的「上限 ÷ 缩放」：节点自己的字号必须除以它那个将被缩小的
-                // RectTransform 的缩放，否则**恰恰是**使用该控件的那些节点上它完全失灵。
-                float nodeScale = isCount
-                    ? (node.CountScale > 0f ? node.CountScale : 1f)
-                    : (node.LabelScale > 0f ? node.LabelScale : 1f);
-                if (size > 0f) t.fontSizeMax = size / nodeScale;
+                t.fontSizeMax = ResolveCustomFontSizeMax(node, isCount, hasSeparateValue, Settings.Data.KeyFontSize);
             }
             void ApplyPerKeyOverride(TMP_Text t, int pi)
             {
@@ -595,7 +568,7 @@ namespace JipperKeyViewer.KeyViewer
                     Settings.FmNode node = Keys[i].CustomNode;
                     UpdateText(Keys[i].text, node, false);
                     ApplyPerKeyOverride(Keys[i].text, pi);
-                    ApplyNodeFontSize(Keys[i].text, node, false);
+                    ApplyNodeFontSize(Keys[i].text, node, false, Keys[i].value != null);
                     // value: reset FIRST, then override — the old order let UpdateText's
                     // unconditional fontSizeMax write clobber the per-key size (the Kps/Total
                     // blocks below already had the correct order).
@@ -618,7 +591,7 @@ namespace JipperKeyViewer.KeyViewer
                 Settings.FmNode kpsNode = Kps.CustomNode;
                 UpdateText(Kps.text, kpsNode, false);
                 ApplyPerKeyOverride(Kps.text, kpsPi);
-                ApplyNodeFontSize(Kps.text, kpsNode, false);
+                ApplyNodeFontSize(Kps.text, kpsNode, false, Kps.value != null);
                 UpdateText(Kps.value, kpsNode, true);
                 ApplyPerKeyOverride(Kps.value, kpsPi);
                 ApplyNodeFontSize(Kps.value, kpsNode, true);
@@ -628,7 +601,7 @@ namespace JipperKeyViewer.KeyViewer
                 Settings.FmNode totalNode = Total.CustomNode;
                 UpdateText(Total.text, totalNode, false);
                 ApplyPerKeyOverride(Total.text, totalPi);
-                ApplyNodeFontSize(Total.text, totalNode, false);
+                ApplyNodeFontSize(Total.text, totalNode, false, Total.value != null);
                 UpdateText(Total.value, totalNode, true);
                 ApplyPerKeyOverride(Total.value, totalPi);
                 ApplyNodeFontSize(Total.value, totalNode, true);
@@ -658,20 +631,10 @@ namespace JipperKeyViewer.KeyViewer
                 return neutral;
             }
             long key = style.CacheKey(font.GetInstanceID());
-            // The blur band scales with the text's own font size (a real defocus is proportional to
-            // the glyph height), so texts of different sizes must not share one blurred material.
-            // Bucket the size at 4 px; a non-blur style keeps bucket 0 so ordinary styles stay
-            // shared across sizes exactly as before.
-            // 模糊带随文本自身字号缩放（真正的散焦与字形高度成正比），故不同字号的文本不得共用
-            // 一份模糊材质。字号按 4 像素分桶；非模糊样式保持桶 0，普通样式的跨字号共享与从前
-            // 完全一致。
-            int sizeBucket = 0;
-            if (style.Blur && text != null)
-            {
-                float fs = text.fontSize;
-                if (!float.IsNaN(fs) && !float.IsInfinity(fs) && fs > 0f)
-                    sizeBucket = Mathf.RoundToInt(fs / 4f);
-            }
+            // Use the same representative for the cache key and the blur math so appearance
+            // within a bucket does not depend on which text minted the material first.
+            // 缓存键和模糊计算使用同一个字号代表值，避免同桶外观受首个文本的构建顺序影响。
+            int sizeBucket = style.Blur ? GetBlurFontSizeBucket(text != null ? text.fontSize : 0f) : 0;
             if (sizeBucket != 0) key ^= (long)sizeBucket * 1099511628211L;
             if (textStyleMaterials.TryGetValue(key, out Material cached) && cached != null) return cached;
             Material fontMat = GetFontMaterial(font);
@@ -702,21 +665,21 @@ namespace JipperKeyViewer.KeyViewer
             // Foreground blur, WITHOUT a custom shader. In TMP's SDF maths the face alpha is
             // saturate((d - threshold) * scale + 0.5) and the edge softness is carried entirely by
             // `scale`, which is proportional to the material's _GradientScale. Dividing that value
-            // by (1 + radius) widens the ~1 px antialiased edge into a ~radius px gradient — a
+            // by the calibrated factor k widens the antialiased edge into a gradient — a
             // defocus rendered by TMP's OWN shader, so every vertex-format / keyword / dynamic-atlas
             // behaviour stays correct by construction. (A hand-ported SDF shader was tried first and
             // rendered BLANK: the shipped SSD variant is the IMGUI shader, and the runtime UI
             // variant's vertex contract could not be verified without its source.)
             // An SDF-space quantity is expressed in the same d units as the edge, so on screen it
-            // scales up by (1 + radius) together with the band; each one is compensated so ONLY the
+            // scales up by k together with the band; each one is compensated so ONLY the
             // edge softness changes.
             // 前景模糊，**不用**自定义 shader。TMP 的 SDF 数学里字面 alpha 是
             // saturate((d - threshold) * scale + 0.5)，边缘软硬完全由 `scale` 承载，而它与材质的
-            // _GradientScale 成正比。把该值除以 (1 + 半径)，就把约 1 像素的抗锯齿边缘加宽成约
-            // 半径像素的渐变——由 TMP **自己的** shader 渲染的散焦，顶点格式/关键字/动态图集的
+            // _GradientScale 成正比。把该值除以标定系数 k，就能加宽抗锯齿边缘的渐变——
+            // 由 TMP **自己的** shader 渲染的散焦，顶点格式/关键字/动态图集的
             // 行为全部按构造保持正确。（先试过手移 SDF shader，结果渲染成**空白**：随包的 SSD 版是
             // IMGUI 用的，运行时 UI 版的顶点约定拿不到源码无法核实。）
-            // SDF 空间里的其它量与边缘共用同一套 d 单位，故在屏幕上会随过渡带一起放大 (1+半径)；
+            // SDF 空间里的其它量与边缘共用同一套 d 单位，故在屏幕上会随过渡带一起放大 k 倍；
             // 逐一补偿，使**只有**边缘软硬变化。
             if (style.Blur)
             {
@@ -732,10 +695,7 @@ namespace JipperKeyViewer.KeyViewer
                 // 大字（线性「1 + 半径」在半径 8 时把小标签糊成灰斑）；而即便按字号等比，小字的可见
                 // 散焦也必然染色——每个边缘像素都在与键底颜色混色（白字压在暗红底上读作发黄），故
                 // 小字只给轻微柔化，带宽绝不宽过它自己的笔画。
-                float fontSizePx = text != null ? text.fontSize : 24f;
-                if (float.IsNaN(fontSizePx) || float.IsInfinity(fontSizePx) || fontSizePx <= 0f) fontSizePx = 24f;
-                float extraBand = Mathf.Min(Mathf.Max(style.BlurRadius, 0f) * 0.01f, 0.05f) * fontSizePx;
-                float k = 1f + extraBand;
+                float k = GetForegroundBlurFactor(style.BlurRadius, sizeBucket);
                 float gs = fontMat.HasProperty("_GradientScale") ? fontMat.GetFloat("_GradientScale") : 1f;
                 if (float.IsNaN(gs) || float.IsInfinity(gs) || gs <= 0f) gs = 1f;
                 mat.SetFloat("_GradientScale", gs / k);
@@ -773,6 +733,20 @@ namespace JipperKeyViewer.KeyViewer
             // 计数要防止的那种故障。
             EvictUnusedTextStyleMaterials(key);
             return mat;
+        }
+
+        internal static int GetBlurFontSizeBucket(float size)
+        {
+            if (float.IsNaN(size) || float.IsInfinity(size) || size <= 0f) return 6; // 24 px fallback
+            // Bound the conversion for oversized manual settings; ordinary sizes are unaffected.
+            // Round down so the representative never enlarges the calibrated 5% band.
+            return (int)(Mathf.Min(size, 4096f) / 4f);
+        }
+
+        internal static float GetForegroundBlurFactor(float radius, int sizeBucket)
+        {
+            if (float.IsNaN(radius) || float.IsInfinity(radius) || radius <= 0f) return 1f;
+            return 1f + Mathf.Min(radius * 0.01f, 0.05f) * (sizeBucket * 4f);
         }
 
         /// <summary>Scale one SDF-space material float by a factor so its on-screen size stays
@@ -1022,6 +996,10 @@ namespace JipperKeyViewer.KeyViewer
         /// CoreModule，会立刻以程序集加载失败暴露这一点。
         /// </summary>
         readonly List<Font> sourceFonts = new List<Font>();
+        // Keep pending Destroy objects excluded until native destruction actually completes.
+        // Use CoreModule's Object here so the static initializer does not require Font's module.
+        static readonly Dictionary<int, UnityEngine.Object> ownedSourceFonts
+            = new Dictionary<int, UnityEngine.Object>();
 
         void RetainSourceFont(Font font)
         {
@@ -1043,6 +1021,7 @@ namespace JipperKeyViewer.KeyViewer
             // ReleaseSourceFonts 在拆解时仍会显式销毁，故不泄漏。
             font.hideFlags |= HideFlags.DontUnloadUnusedAsset;
             sourceFonts.Add(font);
+            ownedSourceFonts[font.GetInstanceID()] = font;
         }
 
         /// <summary>Mark a baked TMP_FontAsset so UnloadUnusedAssets cannot reclaim it either. The
@@ -1065,7 +1044,12 @@ namespace JipperKeyViewer.KeyViewer
         void ReleaseSourceFonts()
         {
             for (int i = 0; i < sourceFonts.Count; i++)
-                if (sourceFonts[i] != null) UnityEngine.Object.Destroy(sourceFonts[i]);
+            {
+                Font font = sourceFonts[i];
+                if (font == null) continue;
+                try { UnityEngine.Object.Destroy(font); }
+                catch (Exception e) { Loader.Warning($"KeyViewer: could not release source font: {e.Message}"); }
+            }
             sourceFonts.Clear();
         }
 
@@ -1128,14 +1112,8 @@ namespace JipperKeyViewer.KeyViewer
             {
                 ScanCustomFonts();
                 LinkFallbackFonts();
-                // Entries were appended, so the cached name→index map is stale. Without this,
-                // RestoreFontOnce / the settings list resolve the imported name against the OLD
-                // indices and silently select a different font.
-                // 追加了条目，故缓存的名称→索引表已过期。若不重建，RestoreFontOnce / 设置列表会拿
-                // **旧**索引解析导入的名称，静默选中另一个字体。
-                fontNameIndex = new Dictionary<string, int>(fontList.Count);
-                for (int i = 0; i < fontList.Count; i++)
-                    fontNameIndex[fontList[i].name] = i;
+                // Reconcile the active identity after the list changes, just as scene recovery does.
+                ResolveFontSelectionIndex(Settings.Data, fontList);
             }
             catch (Exception e)
             {

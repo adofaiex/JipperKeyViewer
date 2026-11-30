@@ -71,15 +71,12 @@ namespace JipperKeyViewer.KeyViewer.Rain
         /// / 共享合并雨滴 mesh 的顶点上限。uGUI 的 VertexHelper 在 65000 顶点以上会在 FillMesh
         /// 抛 ArgumentException，且抛出前已 mesh.Clear()——溢出不是裁剪，而是整块雨滴画布消失
         /// 且每帧抛异常。60000 与形状层的预算式指引取同样的安全余量。</summary>
-        private const int RainMeshVertBudget = 60000;
-        /// <summary>Worst-case vertices one drop can emit, cached by SyncCachedSpeeds: 4 verts ×
-        /// body+shadow+outline, ×24 quads for a dotted trail (the segments cap; keep in sync with
-        /// RainLayer's per-drop segment cap). Dotted is the only multiplicative unknown —
-        /// shadow/outline are counted ALWAYS (conservative), so the budget is exact only when they
-        /// are on and merely stricter when they are off.
-        /// / 单滴最坏顶点数，由 SyncCachedSpeeds 缓存：4 顶点 × 本体+阴影+描边，点状轨迹再 ×24
-        /// 段（段数上限；与 RainLayer 的每滴段数上限保持一致）。点状是唯一的乘性未知量——
-        /// 阴影/描边**恒**计入（保守），故预算只在它们开启时精确、关闭时只会更紧。</summary>
+        internal const int RainMeshVertBudget = 60000;
+        /// <summary>Conservative geometry cost cached by SyncCachedSpeeds. Rounded outlines and
+        /// glow rings include their tessellated arcs; fade boundaries can split a quad in two.
+        /// Emitters also enforce the actual mesh ceiling, including tiled ghost sprites.
+        /// / 缓存保守几何成本：圆角描边和光晕计入弧段，渐隐边界可能把四边形分成两块；
+        /// 发射器另按实际顶点数兜底（含平铺鬼雨）。</summary>
         private int worstRainVertsPerDrop;
         /// <summary>Cache-gate inputs for the vertex budget. The budget is derived inside
         /// SyncCachedSpeeds, whose early-return compares only the 18 speed/height/start-Y values —
@@ -95,20 +92,25 @@ namespace JipperKeyViewer.KeyViewer.Rain
         /// 路径经编辑器 apply 时会重建）。</summary>
         private bool cachedDottedToggle;
         private int cachedNodeDottedCount = -1;
+        private bool cachedRainRoundedToggle;
         private bool cachedRainGlowToggle;
         private int cachedRainGlowNodeCount = -1;
         /// <summary>Worst-case vertices one drop can emit under the given dotted possibility. Pure
         /// so the Harness can pin the arithmetic. / 给定点状可能性时单滴的最坏顶点数。纯函数，
         /// 供 Harness 锁死算术。</summary>
         internal static int WorstRainVertsPerDrop(bool dottedPossible, bool glowPossible)
-            => 4 * (glowPossible ? 4 : 3) * (dottedPossible ? 24 : 1);
-        /// <summary>Global live-drop ceiling implied by the vertex budget. With dotted possible
-        /// (288 verts/drop) that is 208 drops system-wide; plain drops (12) allow 5000 — far above
-        /// normal play (~16 drops/key) and only reachable in the pathological regimes the per-key
-        /// cap alone cannot bound, because the per-key cap is PER KEY while the mesh is SHARED.
-        /// / 顶点预算推出的全局存活雨滴上限。点状可能时（288 顶点/滴）全场 208 滴；普通滴
-        /// （12 顶点）允许 5000——远高于正常游玩（约 16 滴/键），只有每键上限单独管不住的病态
-        /// 场景才会触顶：每键上限是**每键**的，而 mesh 是**共享**的。</summary>
+            => RainVertsPerDrop(dottedPossible, glowPossible, true);
+
+        internal static int RainVertsPerDrop(bool dottedPossible, bool glowPossible, bool roundedPossible)
+            // Outline: 4 sides * 2 fade pieces * 4 vertices, plus 4 * 12 * 4 arc vertices.
+            // Body + shadow: 2 * 2 pieces * 4 = 16. Dotted may replace all three with 24 bands,
+            // while a non-dotted rounded drop may still coexist with it in the same document.
+            // Glow: four strips and four 12-step arcs = 208, independent of dotted bands.
+            => (dottedPossible ? 3 * 24 * 8 : roundedPossible ? 224 + 16 : 32 + 16)
+                + (glowPossible ? 208 : 0);
+        /// <summary>Global live-drop ceiling implied by conservative per-drop geometry; each
+        /// renderer additionally checks its actual emitted vertices. / 保守几何成本推出全局存活上限，
+        /// 各渲染器再检查实际发出的顶点数。</summary>
         internal static int MaxTotalLiveDropsForVerts(int vertsPerDrop)
             => vertsPerDrop <= 0 ? int.MaxValue : RainMeshVertBudget / vertsPerDrop;
         /// <summary>Exact count of LIVE drops (birth in CreateRainDropForKey, single death funnel
@@ -119,6 +121,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
         /// ClearActiveDrops/ClearRowDrops 与每键回收在内的所有移除路径都恰好经过它一次，
         /// 且 ReturnRawRainAndRemove 在回收前先把记录移出 rainList）。</summary>
         private int liveRainDropCount;
+        private int liveSpriteDropCount;
+        internal bool HasLiveSpriteDrops => liveSpriteDropCount > 0;
         /// <summary>Height of the old per-key rain container; drops measured their top from it / 旧每键雨滴容器的高度；雨滴顶边以此为基准</summary>
         private const float RainContainerHeight = 275f;
 
@@ -235,6 +239,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 SameCached(cachedStartY3, settings.Data.RainStartYRow3) && SameCached(cachedGhostStartY1, settings.Data.GhostRainStartYRow1) &&
                 SameCached(cachedGhostStartY2, settings.Data.GhostRainStartYRow2) && SameCached(cachedGhostStartY3, settings.Data.GhostRainStartYRow3) &&
                 cachedDottedToggle == settings.Data.EnableRainDotted &&
+                cachedRainRoundedToggle == settings.Data.EnableRainRoundedOutline &&
                 cachedNodeDottedCount == (settings.Data.CustomNodes != null ? settings.Data.CustomNodes.Count : -1) &&
                 cachedRainGlowToggle == settings.Data.EnableRainGlow &&
                 cachedRainGlowNodeCount == (settings.Data.CustomNodes != null ? settings.Data.CustomNodes.Count : -1))
@@ -256,14 +261,14 @@ namespace JipperKeyViewer.KeyViewer.Rain
             // hand-edited, or .jkv-imported) height of 100000 with a speed of 1 gives a drop a
             // lifetime of RainHeight*300/RainSpeed ≈ 8.3 HOURS, so one key at 10 presses/second
             // accumulates hundreds of thousands of live drops. Every one is written into the ONE
-            // shared merged mesh each frame (4 vertices apiece, ×2/×3 with shadow/outline) and the
+            // shared merged mesh each frame (more geometry for effects and fade splits) and the
             // layer is marked dirty every frame — the frame time collapses completely. The pool
             // cap does not help: it bounds reuse, not live count. A 2000px track is still far
             // taller than any screen.
             // 按排高度钳到设置滑杆同一区间。键入（或手改、或 .jkv 导入）的高度 100000 配速度 1，
             // 雨滴寿命为 RainHeight*300/RainSpeed ≈ 8.3 **小时**，于是单键每秒 10 次按压会堆积
-            // 数十万滴存活雨滴。它们每一滴都每帧写进**同一个**合并 mesh（每滴 4 顶点，开阴影/描边
-            // 再 ×2/×3），且该层每帧都被标脏——帧时间彻底崩塌。池上限无能为力：它管的是复用，
+            // 数十万滴存活雨滴。它们每一滴都每帧写进**同一个**合并 mesh（效果与淡出切片还会增加
+            // 几何量），且该层每帧都被标脏——帧时间彻底崩塌。池上限无能为力：它管的是复用，
             // 不是存活数。2000px 的轨道仍远高于任何屏幕。
             const float minHeight = 1f;
             const float maxHeight = 2000f;
@@ -314,51 +319,31 @@ namespace JipperKeyViewer.KeyViewer.Rain
             ghostRowStartYs[0] = SanitizeStartY(settings.Data.GhostRainStartYRow1);
             ghostRowStartYs[1] = SanitizeStartY(settings.Data.GhostRainStartYRow2);
             ghostRowStartYs[2] = SanitizeStartY(settings.Data.GhostRainStartYRow3);
-            // Global vertex budget for the shared merged mesh (see RainMeshVertBudget): a drop's
-            // worst-case size is dotted × shadow × outline, so the only variable input is whether
-            // ANY drop can be dotted — the global toggle, OR any node-level override that forces
-            // dotted ON (dot length > 0; dot length 0 is the explicit OFF from round 37). The
-            // per-key cap cannot bound this: it is per key, the mesh is shared, and 3+ dotted
-            // keys × 128 drops × 288 verts is already past uGUI's 65000-vertex FillMesh limit —
-            // which throws AFTER mesh.Clear(), wiping the whole rain canvas every frame.
-            // 共享合并 mesh 的全局顶点预算（见 RainMeshVertBudget）：单滴最坏尺寸 = 点状 × 阴影 ×
-            // 描边，唯一可变输入是「是否任何雨滴可能是点状」——全局开关，或任何把点状**强制为
-            // 开**的节点级覆盖（点长 > 0；点长 0 是第 37 轮定下的显式关）。每键上限管不住这个：
-            // 它是每键的，mesh 却是共享的，3 个以上点状键 × 128 滴 × 288 顶点已越过 uGUI 的
-            // 65000 顶点 FillMesh 极限——而该极限在 mesh.Clear() **之后**才抛，整块雨滴画布
-            // 每帧被清空。
+            // Budget every geometry path, not just body quads. Keep ordinary rectangular rain
+            // out of the larger rounded-arc budget unless the global setting or a node needs it.
+            // 按实际可能的几何路径估算；没有圆角的普通矩形配置不承担弧段的保守预算。
             bool dottedPossible = settings.Data.EnableRainDotted;
-            if (!dottedPossible && settings.Data.CustomNodes != null)
+            bool glowPossible = settings.Data.EnableRainGlow;
+            bool roundedPossible = settings.Data.EnableRainRoundedOutline;
+            if (settings.Data.CustomNodes != null)
             {
                 for (int i = 0; i < settings.Data.CustomNodes.Count; i++)
                 {
                     FmNode n = settings.Data.CustomNodes[i];
                     if (n == null) continue;
-                    if ((n.UseCustomRainDotted && n.RainDotLength > 0f)
-                        || (n.UseCustomGhostRainDotted && n.GhostRainDotLength > 0f))
-                    {
-                        dottedPossible = true;
-                        break;
-                    }
+                    dottedPossible |= (n.UseCustomRainDotted && n.RainDotLength > 0f)
+                        || (n.UseCustomGhostRainDotted && n.GhostRainDotLength > 0f);
+                    glowPossible |= n.UseCustomRainGlow && n.RainGlowEnabled;
+                    roundedPossible |= (n.UseCustomRainCornerRadius && n.RainCornerRadius > 0f)
+                        || (n.UseCustomGhostRainCornerRadius && n.GhostRainCornerRadius > 0f);
+                    if (dottedPossible && glowPossible && roundedPossible) break;
                 }
             }
-            bool glowPossible = settings.Data.EnableRainGlow;
-            if (!glowPossible && settings.Data.CustomNodes != null)
-            {
-                for (int i = 0; i < settings.Data.CustomNodes.Count; i++)
-                {
-                    FmNode n = settings.Data.CustomNodes[i];
-                    if (n != null && n.UseCustomRainGlow && n.RainGlowEnabled)
-                    {
-                        glowPossible = true;
-                        break;
-                    }
-                }
-            }
-            worstRainVertsPerDrop = WorstRainVertsPerDrop(dottedPossible, glowPossible);
+            worstRainVertsPerDrop = RainVertsPerDrop(dottedPossible, glowPossible, roundedPossible);
             // Record the gate inputs LAST — if this body throws midway the next frame retries it.
             // 最后记录缓存门输入——本体中途抛出时下一帧会重试。
             cachedDottedToggle = settings.Data.EnableRainDotted;
+            cachedRainRoundedToggle = settings.Data.EnableRainRoundedOutline;
             cachedNodeDottedCount = settings.Data.CustomNodes != null ? settings.Data.CustomNodes.Count : -1;
             cachedRainGlowToggle = settings.Data.EnableRainGlow;
             cachedRainGlowNodeCount = settings.Data.CustomNodes != null ? settings.Data.CustomNodes.Count : -1;
@@ -865,23 +850,26 @@ namespace JipperKeyViewer.KeyViewer.Rain
             return Color.Lerp(released, pressed, e);
         }
 
-        /// <summary>Stateless eased progress of one pressed-rain channel toward its CURRENT
-        /// target (pressed while held, released when up): progress = (now - edge) / duration
-        /// through KvEasing. Anchors live on the Key and are recorded by Trigger/ReleaseRainEffect
-        /// before any gating. An unrecorded edge snaps to the target (a key held across an overlay
-        /// rebuild has no fresh edge); zero/invalid duration = the old instant switch. /
-        /// 单个按下雨滴通道朝**当前目标**（按住→按下值，松开→常态值）的无状态缓动进度：
-        /// progress = (now - edge) / duration 经 KvEasing。锚点在 Key 上，由
-        /// Trigger/ReleaseRainEffect 在任何闸门之前记录。未记录的边沿直接取目标（跨覆盖层重建
-        /// 按住的键没有新边沿）；零/非法时长 = 旧的即时切换。</summary>
+        /// <summary>Pressed-state weight for idle-to-pressed interpolation: press rises 0→1,
+        /// release falls 1→0. Missing edges and zero/invalid durations snap to the current target.
+        /// / 常态→按下插值的按下权重：按下从 0 升到 1，松开从 1 降到 0；无边沿或无效时长直接到目标。</summary>
         private static float SampleRainEase(Key key, string easePress, float durPressMs, string easeRelease, float durReleaseMs, bool isPressed)
         {
             float anchor = isPressed ? key.rainPressEdgeTime : key.rainReleaseEdgeTime;
             if (anchor < 0f) return isPressed ? 1f : 0f;
             float dur = isPressed ? durPressMs : durReleaseMs;
-            if (float.IsNaN(dur) || float.IsInfinity(dur) || dur <= 0f) return 1f;
-            float t = (Time.unscaledTime - anchor) / (dur / 1000f);
-            return Util.KvEasing.Ease(isPressed ? easePress : easeRelease, t);
+            if (float.IsNaN(dur) || float.IsInfinity(dur) || dur <= 0f) return isPressed ? 1f : 0f;
+            return SampleRainPressWeight(anchor, dur, isPressed,
+                isPressed ? easePress : easeRelease, Time.unscaledTime);
+        }
+
+        // Consumers interpolate idle→pressed, so release must decrease the pressed weight.
+        internal static float SampleRainPressWeight(float anchor, float durationMs, bool pressed, string easing, float now)
+        {
+            if (anchor < 0f || float.IsNaN(durationMs) || float.IsInfinity(durationMs) || durationMs <= 0f)
+                return pressed ? 1f : 0f;
+            float progress = Util.KvEasing.Ease(easing, (now - anchor) / (durationMs / 1000f));
+            return pressed ? progress : 1f - progress;
         }
 
         /// <summary>Apply the per-node rain shadow/outline overrides on top of whatever the row
@@ -1246,6 +1234,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
             // ——所有移除路径都恰好经过这里一次——但负计数会让预算检查完全失效（count >= Max
             // 永不为真），所以反方向的漂移也必须不可能发生。
             if (liveRainDropCount > 0) liveRainDropCount--;
+            if (!ReferenceEquals(r.sprite, null) && liveSpriteDropCount > 0) liveSpriteDropCount--;
             if (rawRainPool.Count >= MAX_RAWRAIN_POOL_SIZE) return;
             // `removed` is deliberately NOT cleared here. It is set by ReturnRawRainAndRemove just
             // before this call, and the renderers skip flagged records; clearing it made the flag
@@ -1275,31 +1264,18 @@ namespace JipperKeyViewer.KeyViewer.Rain
         {
             if (KeyViewer.IsFullKeyboard) return;
 
-            // Global vertex-budget gate on TOP of the per-key cap, BEFORE anything is acquired
-            // from the pool. The per-key cap is per key; the merged mesh is SHARED by every key,
-            // so 105 keys × 128 = 13440 drops of worst-case geometry is 3.9M vertices — uGUI's
-            // FillMesh throws past 65000 (after clearing the mesh), erasing the whole rain canvas.
-            // Dropping the NEWEST drop when the system is saturated is the correct bias: every
-            // OTHER policy (recycle-oldest) is already per-key, and a saturated system is by
-            // definition in the pathological regime where a missing tail drop is invisible. Normal
-            // play (~16 drops/key) is orders of magnitude below the 5000-drop plain budget.
-            // The gate MUST sit before GetRawRain: it originally sat after full configuration and
-            // "returned" the acquired record — but ReturnRawRain decrements liveRainDropCount and
-            // the drop was never counted yet, so every saturation event was a PHANTOM death that
-            // permanently loosened the budget by one: actual live drops then grew unbounded (only
-            // the per-key 128 caps remained) and the dotted-rain mesh blowup this gate exists to
-            // prevent recursed within seconds-to-minutes of heavy play. Nothing is acquired here,
-            // so nothing has to be returned. / 全局顶点预算闸位于每键上限**之上**，且必须在从池中
-            // 获取**之前**执行。每键上限是每键的；合并 mesh 由**所有**键共享，105 键 × 128 = 13440
-            // 滴最坏几何即 390 万顶点——uGUI 的 FillMesh 越过 65000 就抛（且抛前先清 mesh），
-            // 整块雨滴画布消失。系统饱和时丢**最新**的一滴是正确的偏向：其它策略（回收最老）本就
-            // 是每键的，而饱和本身即意味着已处于病态区间，缺一滴尾滴不可见。正常游玩（约 16 滴/键）
-            // 比 5000 滴的普通预算低了两个数量级。
-            // 闸门必须放在 GetRawRain **之前**：它最初放在完整配置之后并「归还」已获取的记录——
-            // 但 ReturnRawRain 会递减 liveRainDropCount，而这滴尚未计数，于是每次饱和拒绝都是一次
-            // **幻影死亡**，让预算永久放松一格：实际存活数随之无界增长（只剩每键 128 上限），
-            // 本闸要防的点状雨滴 mesh 爆炸在重度游玩的秒到分钟内复发。这里什么都没获取，
-            // 因此什么也不用归还。
+            // The shared geometry budget supplements the per-key cap. Rounded arcs, fade splits,
+            // dotted bands and glow all contribute: the 60,000-vertex budget admits 1,250 plain
+            // rectangular drops, 250 possibly-rounded drops, or 104 dotted drops without glow.
+            // Actual emitters enforce the ceiling too, including when old drop snapshots coexist
+            // with changed settings. Saturation skips the new drop; existing trails keep moving.
+            // Keep this gate BEFORE GetRawRain: returning an acquired but not-yet-counted drop
+            // would decrement the live count and permanently loosen the budget (phantom death).
+            // Nothing is acquired here, so nothing is returned.
+            // 全局几何预算补充每键上限，计入圆角、淡出切片、点状与光晕；60,000 顶点对应无光晕时
+            // 1,250 滴普通矩形、250 滴可能圆角或 104 滴点状。底层发射器也强制上限，兜底旧滴快照与
+            // 设置变化共存的情况。饱和时跳过新滴，已有轨迹继续移动。闸必须在 GetRawRain 之前：
+            // 归还尚未计数的对象会制造「幻影死亡」、永久放松预算；此处未获取，也就无须归还。
             if (liveRainDropCount >= MaxTotalLiveDropsForVerts(worstRainVertsPerDrop))
                 return;
 
@@ -1584,6 +1560,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
             }
             key.rainList.Add(rawRain);
             liveRainDropCount++;
+            if (!ReferenceEquals(rawRain.sprite, null)) liveSpriteDropCount++;
 
             if (!rainActiveSet.Contains(keyIndex))
             {

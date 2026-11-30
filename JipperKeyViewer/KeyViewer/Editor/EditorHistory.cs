@@ -7,6 +7,7 @@
 // 按短窗口合并：窗口内首次微调记录，其余搭车。
 
 using System.Collections.Generic;
+using JipperKeyViewer.KeyViewer.Settings;
 
 namespace JipperKeyViewer.KeyViewer.Editor
 {
@@ -34,7 +35,50 @@ namespace JipperKeyViewer.KeyViewer.Editor
         // linear-timeline behavior. / snapshots[0..position] 是记住的状态（旧在前）；
         // `position` 是文档当前所在条目（最新快照）。编辑先截断 position 之后的内容再追加，
         // 任何新编辑都会作废重做历史——线性时间线的标准行为。
-        private readonly List<string> snapshots = new List<string>();
+        internal sealed class CountEdit
+        {
+            private readonly Dictionary<int, int> before;
+            private readonly int after;
+            private bool deletedNodes;
+
+            internal CountEdit(Dictionary<int, int> before, int after)
+            {
+                this.before = before;
+                this.after = after;
+            }
+
+            internal static CountEdit ForDeletedNodes(Dictionary<int, int> counts)
+                => new CountEdit(counts, 0) { deletedNodes = true };
+
+            internal long Bytes => 64L + 32L * before.Count;
+
+            // Redo removes these nodes again. Keep their latest counts, including presses since
+            // the last undo, without adding ids or retaining nodes outside this history entry.
+            internal void CaptureBeforeRedo(List<FmNode> nodes)
+            {
+                if (!deletedNodes || nodes == null) return;
+                foreach (FmNode node in nodes)
+                    if (node != null && before.ContainsKey(node.Id)) before[node.Id] = node.Count;
+            }
+
+            internal void Apply(List<FmNode> nodes, bool undo)
+            {
+                if (deletedNodes && !undo) return;
+                foreach (FmNode node in nodes)
+                    if (node != null && before.TryGetValue(node.Id, out int prior))
+                        node.Count = undo ? prior : after;
+            }
+        }
+
+        private struct Entry
+        {
+            internal string Snapshot;
+            // Changes made on the way FROM the previous snapshot TO this one.
+            internal CountEdit Counts;
+            internal long Bytes => BytesOf(Snapshot) + (Counts?.Bytes ?? 0L);
+        }
+
+        private readonly List<Entry> snapshots = new List<Entry>();
         private int position = -1;
         private float lastNudgeStamp = float.NegativeInfinity;
         /// <summary>Running total of the bytes held by `snapshots`, so the trim is O(1) instead of
@@ -46,16 +90,23 @@ namespace JipperKeyViewer.KeyViewer.Editor
 
         internal bool CanUndo => position > 0;
         internal bool CanRedo => position >= 0 && position < snapshots.Count - 1;
+        internal CountEdit CountsToUndo => CanUndo ? snapshots[position].Counts : null;
+        internal CountEdit CountsToRedo => CanRedo ? snapshots[position + 1].Counts : null;
 
-        internal void Push(string snapshot)
+        internal void Push(string snapshot) => PushEntry(snapshot, null);
+
+        internal void PushCountEdit(string snapshot, CountEdit counts) => PushEntry(snapshot, counts);
+
+        private void PushEntry(string snapshot, CountEdit counts)
         {
             if (snapshot == null) return;
             if (position >= 0 && position < snapshots.Count - 1)
                 DropRange(position + 1, snapshots.Count - 1 - position);
-            snapshots.Add(snapshot);
-            snapshotBytes += BytesOf(snapshot);
+            var entry = new Entry { Snapshot = snapshot, Counts = counts };
+            snapshots.Add(entry);
+            snapshotBytes += entry.Bytes;
             position = snapshots.Count - 1;
-            TrimFront();
+            TrimTimeline();
             // Every recorded state closes the nudge burst: a structural edit landing mid-burst
             // must start a fresh entry for the next nudge instead of riding the same window
             // (PushNudge re-stamps after calling in, so its own entry keeps the window open). /
@@ -68,34 +119,35 @@ namespace JipperKeyViewer.KeyViewer.Editor
 
         private void DropRange(int index, int count)
         {
-            for (int i = index; i < index + count && i < snapshots.Count; i++) snapshotBytes -= BytesOf(snapshots[i]);
+            for (int i = index; i < index + count && i < snapshots.Count; i++) snapshotBytes -= snapshots[i].Bytes;
             if (snapshotBytes < 0) snapshotBytes = 0;
             snapshots.RemoveRange(index, count);
         }
 
-        /// <summary>Drop whole-document snapshots off the front until BOTH limits are satisfied,
-        /// never touching the current position (and never emptying the timeline, so the first
-        /// structural edit stays undoable — see the baseline seeding in OpenFreeMakeEditor).
-        /// 从头部丢弃整份文档快照，直到**两个**上限都满足；绝不越过当前位置，也绝不把时间线清空
-        /// （否则第一次结构编辑就不可撤销——见 OpenFreeMakeEditor 里的基线播种）。
-        /// </summary>
-        private void TrimFront()
+        // Keep history contiguous around the cursor: drop the oldest undo states first, then
+        // the farthest redo states. A single oversized current state can remain.
+        // 保留游标周围连续的记录；先丢弃最旧的撤销，再丢弃最远的重做。当前快照可以单独超限。
+        private void TrimTimeline()
         {
             while (snapshots.Count > 1
                    && (snapshots.Count > TimelineCapacity || snapshotBytes > MaxTimelineBytes))
             {
-                snapshotBytes -= BytesOf(snapshots[0]);
-                snapshots.RemoveAt(0);
-                if (position > 0) position--;
+                if (position > 0)
+                {
+                    DropRange(0, 1);
+                    position--;
+                }
+                else DropRange(snapshots.Count - 1, 1);
             }
             if (snapshotBytes < 0) snapshotBytes = 0;
         }
 
-        /// <summary>Nudge variant: only the first nudge inside the merge window records. /
-        /// 微调变体：合并窗口内只有第一次微调记录。</summary>
+        /// <summary>Keep the latest state in the same entry while the merge window is open. /
+        /// 合并窗口内用最后一次微调的状态替换同一条记录。</summary>
         internal void PushNudge(string snapshot, float now)
         {
-            if (now - lastNudgeStamp <= NudgeMergeWindow) return;
+            if (snapshot == null) return;
+            if (!CanRedo && now - lastNudgeStamp <= NudgeMergeWindow && ReplaceTop(snapshot)) return;
             // Record first, THEN open the window: Push closes any burst (EndNudge), so stamping
             // before the call would be wiped and every nudge would record its own entry. /
             // 先记录再开窗：Push 会闭合连发（EndNudge），若先打戳会被清掉，导致每次微调各记一条。
@@ -118,10 +170,17 @@ namespace JipperKeyViewer.KeyViewer.Editor
         internal bool ReplaceTop(string snapshot)
         {
             if (snapshot == null || position < 0 || position >= snapshots.Count) return false;
-            snapshotBytes -= BytesOf(snapshots[position]);
-            snapshots[position] = snapshot;
-            snapshotBytes += BytesOf(snapshot);
+            ReplaceCurrent(snapshot);
+            TrimTimeline();
             return true;
+        }
+
+        private void ReplaceCurrent(string snapshot)
+        {
+            Entry entry = snapshots[position];
+            snapshotBytes += BytesOf(snapshot) - BytesOf(entry.Snapshot);
+            entry.Snapshot = snapshot;
+            snapshots[position] = entry;
         }
 
         /// <summary>Step back one entry; `current` becomes the document state at the cursor so a
@@ -131,28 +190,28 @@ namespace JipperKeyViewer.KeyViewer.Editor
         internal string Undo(string current)
         {
             if (!CanUndo) return null;
-            if (current != null)
-            {
-                snapshotBytes -= BytesOf(snapshots[position]);
-                snapshots[position] = current;
-                snapshotBytes += BytesOf(current);
-            }
+            if (current != null) ReplaceCurrent(current);
             position--;
-            return snapshots[position];
+            EndNudge();
+            TrimTimeline();
+            return snapshots[position].Snapshot;
         }
 
         /// <summary>Step forward one entry; mirrors Undo. / 前进一格，与 Undo 对称。</summary>
+        internal string RedoWithCounts(string current, List<FmNode> liveNodes)
+        {
+            CountsToRedo?.CaptureBeforeRedo(liveNodes);
+            return Redo(current);
+        }
+
         internal string Redo(string current)
         {
             if (!CanRedo) return null;
-            if (current != null)
-            {
-                snapshotBytes -= BytesOf(snapshots[position]);
-                snapshots[position] = current;
-                snapshotBytes += BytesOf(current);
-            }
+            if (current != null) ReplaceCurrent(current);
             position++;
-            return snapshots[position];
+            EndNudge();
+            TrimTimeline();
+            return snapshots[position].Snapshot;
         }
 
         internal void Clear()

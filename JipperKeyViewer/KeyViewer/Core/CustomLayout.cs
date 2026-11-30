@@ -124,49 +124,41 @@ namespace JipperKeyViewer.KeyViewer
         /// </summary>
         private ProfileData groupTotalsSource;
 
-        private void BumpGroupTotal(string groupId, long delta)
+        private void BumpGroupTotal(string groupId)
         {
-            if (!groupTotalsValid || !ReferenceEquals(groupTotalsSource, Settings.Data)) return;
-            string g = groupId ?? "";
-            long current = groupTotals.TryGetValue(g, out long v) ? v : 0L;
-            current += delta;
-            if (current > int.MaxValue) current = int.MaxValue;
-            groupTotals[g] = current;
+            if (string.IsNullOrEmpty(groupId) || !groupTotalsValid
+                || !ReferenceEquals(groupTotalsSource, Settings.Data)) return;
+            long current = groupTotals.TryGetValue(groupId, out long v) ? v : 0L;
+            if (current < int.MaxValue) groupTotals[groupId] = current + 1;
         }
 
-        /// <summary>Rebuild the incremental per-group totals from the node document. /
-        /// 从节点文档重建增量式每组总数。</summary>
-        private void RebuildGroupTotals()
+        /// <summary>Compute global and grouped totals in the same document pass. Stat panels
+        /// consume counts; they cannot contribute their own. Ungrouped panels read the global sum.
+        /// / 一次遍历计算全局和分组总数；统计面板只读计数，无组面板读取全局总数。</summary>
+        private int RebuildGroupTotals()
         {
+            groupTotalsValid = false;
             groupTotals.Clear();
-            List<FmNode> nodes = Settings.Data.CustomNodes;
+            ProfileData source = Settings.Data;
+            List<FmNode> nodes = source.CustomNodes;
+            long total = 0L;
             if (nodes != null)
             {
                 for (int i = 0; i < nodes.Count; i++)
                 {
                     FmNode n = nodes[i];
-                    // CustomNodeHasKey, not the inline "key or image" test. An unbound image node
-                    // (NodeType 3 with an empty KeyBind) never receives a runtime Key, so it can
-                    // never be pressed and its Count is frozen at whatever it was — yet this test
-                    // summed it in. The editor's count panel gates on the *bound*-image spelling, so
-                    // for such a node the whole panel (including "reset count") is never drawn: the
-                    // number sits in the Total and no UI can ever zero it. Reachable from the Clear
-                    // binding button, which empties KeyBind on a node that already has a count.
-                    // 用 CustomNodeHasKey，而非内联的「按键或图片」判定。未绑定按键的图片节点
-                    // （NodeType 3 且 KeyBind 为空）永远拿不到运行时 Key，故永远不会被按下，其
-                    // Count 就冻结在原值——而该判定却把它算了进去。编辑器的计数面板按「**已绑定**
-                    // 图片」的写法门控，故这类节点的整个面板（含「重置计数」）根本不绘制：那个数字
-                    // 待在 Total 里，而界面上再也无法归零它。从「清除按键绑定」按钮即可到达。
-                    if (n == null || !n.CountInTotal || !CustomNodeHasKey(n)) continue;
-                    string g = n.GroupId ?? "";
+                    if (n == null || !n.CountInTotal || n.Count <= 0
+                        || (n.NodeType != 0 && n.NodeType != 3) || !CustomNodeHasKey(n)) continue;
+                    total += n.Count;
+                    string g = n.GroupId;
+                    if (string.IsNullOrEmpty(g)) continue;
                     long current = groupTotals.TryGetValue(g, out long v) ? v : 0L;
-                    current += Math.Max(0, n.Count);
-                    if (current > int.MaxValue) current = int.MaxValue;
-                    groupTotals[g] = current;
+                    groupTotals[g] = Math.Min(int.MaxValue, current + n.Count);
                 }
             }
-            groupTotalsSource = Settings.Data;
+            groupTotalsSource = source;
             groupTotalsValid = true;
+            return (int)Math.Min(int.MaxValue, total);
         }
 
         /// <summary>Recompute the global Custom Total from the node document. CountInTotal is a
@@ -175,24 +167,22 @@ namespace JipperKeyViewer.KeyViewer
         /// CountInTotal 是成员开关，切换时必须重算已有节点计数，不能留下旧累计值。 </summary>
         private void RecalculateCustomTotalCount()
         {
-            long total = 0;
-            foreach (FmNode n in Settings.Data.CustomNodes)
+            Settings.Data.TotalCount = RebuildGroupTotals();
+        }
+
+        // Once a node saturates, its displayed totals must remain the sum of recorded counts.
+        // KPS and input effects are handled independently of this accounting step.
+        internal bool RecordCustomPressCount(FmNode node, ProfileData data)
+        {
+            int count = IncrementPressCount(node.Count);
+            if (count == node.Count) return false;
+            node.Count = count;
+            if (node.CountInTotal)
             {
-                // Same predicate as RebuildGroupTotals — see the note there for why an unbound
-                // image node must not contribute.
-                // 与 RebuildGroupTotals 同一谓词——为何未绑定的图片节点不得计入，见那里的说明。
-                if (n == null || !n.CountInTotal || !CustomNodeHasKey(n)) continue;
-                total += Math.Max(0, n.Count);
-                if (total >= int.MaxValue) { total = int.MaxValue; break; }
+                data.TotalCount = IncrementPressCount(data.TotalCount);
+                BumpGroupTotal(node.GroupId);
             }
-            Settings.Data.TotalCount = (int)total;
-            // The per-group incremental totals derive from the same document walk, so rebuild them
-            // here rather than letting them drift. Marking the cache invalid FIRST means a press
-            // racing this rebuild takes the lazy path instead of adding to a stale table. /
-            // 每组增量总数来自同一次文档遍历，故在此一并重建，避免各自漂移。先把缓存标记为无效，
-            // 使与本次重建竞态的按压走惰性路径，而不是往陈旧表里累加。
-            groupTotalsValid = false;
-            RebuildGroupTotals();
+            return true;
         }
 
         /// <summary>Write one custom stat panel with ITS OWN group's value. A panel in group G
@@ -272,7 +262,9 @@ namespace JipperKeyViewer.KeyViewer
                 // threw away LabelScale/CountScale. / 弹跳必须叠加在节点自身文字变换之上：旧实现在
                 // 收尾时写回按下时的位置，按住中途松开会让标签永久停在按下偏移；缩放归 1 也会丢掉
                 // LabelScale/CountScale。
-                bool isCount = key.value != null && target == key.value;
+                bool isCount = (key.value != null && target == key.value)
+                    || (key.value == null && target == key.text
+                        && (node.NodeType == 1 || node.NodeType == 2));
                 bool pressed = key.isPressed;
                 float baseScale = isCount
                     ? (pressed && node.UsePressedCountScale ? node.PressedCountScale : node.CountScale)
@@ -1314,43 +1306,14 @@ namespace JipperKeyViewer.KeyViewer
             // 保留那次写入等于多了一份同值的死副本，下一个人会以为它是活的、从而查错字段。
             key.rainOffsetX = Mathf.Clamp(node.RainOffsetX, -2000f, 2000f);
 
-            // Key labels are sized ENTIRELY by TMP auto-sizing: enableAutoSizing is turned on
-            // unconditionally for every key text and nothing anywhere sets `fontSize`, so
-            // `fontSizeMax` is not a requested size — it is the CEILING auto-sizing picks the
-            // largest fitting size under.
-            //
-            // That ceiling is measured against the RectTransform, and ApplyCustomTextOffsets then
-            // puts the node's LabelScale on that transform's localScale. So a node scaled to 0.5
-            // auto-sizes against a half-size rect: once the fitting size drops below the ceiling,
-            // raising the ceiling changes nothing at all and the label stays at whatever the rect
-            // allows, forever. That is why the font-size control appeared completely inert — no
-            // matter how far it was turned up, the text never changed.
-            //
-            // Divide the ceiling by the scale so the number in the field is the number on screen.
-            // Dividing (not multiplying) is the whole fix: a shrunken rect needs a proportionally
-            // LARGER ceiling for the same final size, which is exactly what makes the control do
-            // something again. Scales of 1 are untouched, so nothing changes for unscaled nodes.
-            //
-            // 按键标签的尺寸**完全**由 TMP 自动缩放决定：每个按键文字都无条件开启
-            // enableAutoSizing，且任何地方都没有设置过 `fontSize`，所以 `fontSizeMax` 不是「请求的
-            // 尺寸」，而是自动缩放在其下挑选的最大适配尺寸的**上限**。
-            //
-            // 而该上限是相对 RectTransform 量出来的，ApplyCustomTextOffsets 随后又把节点的
-            // LabelScale 放到那个 transform 的 localScale 上。于是缩到 0.5 的节点是在**半尺寸**的
-            // rect 上做适配：一旦适配尺寸低于上限，调高上限就完全不起作用，标签永远停在 rect 允许的
-            // 那个大小。**这正是字号控件看起来完全失灵的原因**——无论调到多大，文字都不变。
-            //
-            // 故把上限除以缩放，使字段里的数字就是屏幕上的数字。是**除**不是乘：缩小的 rect 需要
-            // 成比例**更大**的上限才能得到同样的最终尺寸，而这正是让该控件重新起作用的关键。
-            // 缩放为 1 的节点完全不受影响，故未缩放的节点行为不变。
-            float labelScale = node.LabelScale > 0f ? node.LabelScale : 1f;
-            float countScale = node.CountScale > 0f ? node.CountScale : 1f;
-            if (node.FontSize > 0f)
-                key.text.fontSizeMax = node.FontSize / labelScale;
+            // Creation and scene/font refresh share the same auto-size ceiling. LabelScale is
+            // applied separately by the text transform; it must not inversely raise this ceiling.
+            // 创建与场景/字体刷新共用字号上限；标签缩放由文字变换单独应用，不反向抬高上限。
+            // Count text, including single-text stat panels, retains its existing sizing rule.
+            // 计数文字（含单文本统计面板）保留既有字号规则。
+            key.text.fontSizeMax = ResolveCustomFontSizeMax(node, false, key.value != null, Settings.Data.KeyFontSize);
             if (key.value != null)
-                key.value.fontSizeMax = node.CountFontSize > 0f
-                    ? node.CountFontSize / countScale
-                    : (node.FontSize > 0f ? node.FontSize / labelScale : key.text.fontSizeMax);
+                key.value.fontSizeMax = ResolveCustomFontSizeMax(node, true, true, Settings.Data.KeyFontSize);
             // Same gate as the material in UpdateAllFonts: a node inherits the global font style
             // until it opts in, and never cancels it by default. Un-gated here, a profile with a
             // bold global and all-zero node flags rendered every key unbold while the per-node
@@ -1407,6 +1370,10 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
+        internal static Vector2 ResolveCustomTextRestPosition(FmNode node, Vector2 neutralBase, bool countText)
+            => neutralBase + (countText ? new Vector2(node.CountOffsetX, node.CountOffsetY)
+                : new Vector2(node.LabelOffsetX, node.LabelOffsetY));
+
         private static void ApplyCustomTextOffsets(Key key, FmNode node)
         {
             if (key == null || node == null) return;
@@ -1418,7 +1385,7 @@ namespace JipperKeyViewer.KeyViewer
             {
                 RectTransform rt = key.text.rectTransform;
                 Vector2 basePos = rt.anchoredPosition;
-                rt.anchoredPosition = basePos + new Vector2(node.LabelOffsetX, node.LabelOffsetY);
+                rt.anchoredPosition = ResolveCustomTextRestPosition(node, basePos, false);
                 rt.localRotation = Quaternion.Euler(0f, 0f, node.LabelRotation);
                 rt.localScale = Vector3.one * node.LabelScale;
                 key.customTextBasePos = basePos;
@@ -1427,7 +1394,17 @@ namespace JipperKeyViewer.KeyViewer
             {
                 RectTransform rt = key.value.rectTransform;
                 Vector2 basePos = rt.anchoredPosition;
-                rt.anchoredPosition = basePos + new Vector2(node.CountOffsetX, node.CountOffsetY);
+                rt.anchoredPosition = ResolveCustomTextRestPosition(node, basePos, true);
+                rt.localRotation = Quaternion.Euler(0f, 0f, node.CountRotation);
+                rt.localScale = Vector3.one * node.CountScale;
+                key.customValueBasePos = basePos;
+            }
+            else if ((node.NodeType == 1 || node.NodeType == 2) && key.text != null)
+            {
+                RectTransform rt = key.text.rectTransform;
+                // The label block above already moved this rect; only its saved neutral base is reusable.
+                Vector2 basePos = key.customTextBasePos;
+                rt.anchoredPosition = ResolveCustomTextRestPosition(node, basePos, true);
                 rt.localRotation = Quaternion.Euler(0f, 0f, node.CountRotation);
                 rt.localScale = Vector3.one * node.CountScale;
                 key.customValueBasePos = basePos;
@@ -1462,6 +1439,17 @@ namespace JipperKeyViewer.KeyViewer
                 key.value.rectTransform.anchoredPosition = rest + offset;
                 key.value.rectTransform.localScale = Vector3.one * scale;
                 key.value.rectTransform.localRotation = Quaternion.Euler(0f, 0f, rotation);
+            }
+            else if ((node.NodeType == 1 || node.NodeType == 2) && key.text != null)
+            {
+                float scale = pressed && node.UsePressedCountScale ? node.PressedCountScale : node.CountScale;
+                float rotation = pressed && node.UsePressedCountRotation ? node.PressedCountRotation : node.CountRotation;
+                Vector2 rest = key.customValueBasePos + new Vector2(node.CountOffsetX, node.CountOffsetY);
+                Vector2 offset = pressed && node.UsePressedCountOffset
+                    ? new Vector2(node.PressedCountOffsetX, node.PressedCountOffsetY) : Vector2.zero;
+                key.text.rectTransform.anchoredPosition = rest + offset;
+                key.text.rectTransform.localScale = Vector3.one * scale;
+                key.text.rectTransform.localRotation = Quaternion.Euler(0f, 0f, rotation);
             }
         }
 
@@ -1784,14 +1772,11 @@ namespace JipperKeyViewer.KeyViewer
             return true;
         }
 
-        /// <summary>Apply the node's text outline/shadow override to its label and count texts.
-        /// Only nodes with UseCustomTextStyle do anything here — everything else already got the
-        /// global style in ConfigureText. / 把节点的文字描边/阴影覆盖应用到其标签与计数文本。只有
-        /// 开启了 UseCustomTextStyle 的节点在此有动作——其余节点已在 ConfigureText 中拿到全局
-        /// 样式。</summary>
+        /// <summary>Apply node outline/shadow overrides or independently enabled foreground blur.
+        /// / 应用节点的描边/阴影覆盖，或独立开启的前景模糊。</summary>
         private void ApplyCustomTextStyles(Key key, FmNode node)
         {
-            if (key == null || node == null || !node.UseCustomTextStyle) return;
+            if (key == null || node == null || (!node.UseCustomTextStyle && !node.UseForegroundBlur)) return;
             TMP_FontAsset font = GetCurrentFont();
             if (font == null) return;
             if (key.text != null)
@@ -2279,12 +2264,7 @@ namespace JipperKeyViewer.KeyViewer
                     rainSystem.ReleaseRainEffect(key.shapeSlot, key);
                 return;
             }
-            node.Count++;
-            if (node.CountInTotal)
-            {
-                d.TotalCount++;
-                BumpGroupTotal(node.GroupId, 1);
-            }
+            bool countChanged = RecordCustomPressCount(node, d);
             // CountInTotal controls Total membership only. KPS must continue to see every
             // physical/replay press, including nodes excluded from Total. / CountInTotal 只控制
             // Total 成员资格；KPS 仍必须看到所有物理/回放按压，包括被排除在 Total 之外的节点。
@@ -2319,7 +2299,7 @@ namespace JipperKeyViewer.KeyViewer
                 key.KpsLog.Enqueue(timeMs);
                 _hasKeyPressActivity = true;
             }
-            if (key.value != null && !node.PerKeyKps)
+            if (countChanged && key.value != null && !node.PerKeyKps)
             {
                 NumBuffer.Format(node.Count, NodeThousands(node), out var buf, out int off, out int len);
                 key.value.SetText(buf, off, len);

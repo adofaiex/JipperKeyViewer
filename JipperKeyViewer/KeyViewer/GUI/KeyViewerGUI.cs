@@ -39,6 +39,7 @@ namespace JipperKeyViewer.KeyViewer
             GUILayout.BeginVertical();
             DrawHeaderBar();
             DrawSaveFailureBanner();
+            DrawProfileMigrationRecovery();
             DrawTabBar();
             switch (settingsGuiTab)
             {
@@ -87,7 +88,9 @@ namespace JipperKeyViewer.KeyViewer
             if (string.IsNullOrEmpty(error)) return;
             if (saveErrorStyle == null)
                 saveErrorStyle = new GUIStyle(GUI.skin.box) { normal = { textColor = new Color(1f, 0.45f, 0.45f) } };
-            GUILayout.Label(I18n.Tr("save_failed") + " " + error, saveErrorStyle);
+            string label = profileLoadError != null && metadataLoadError == null
+                ? "profile_load_blocked" : "save_failed";
+            GUILayout.Label(I18n.Tr(label) + " " + error, saveErrorStyle);
         }
 
         /// <summary>

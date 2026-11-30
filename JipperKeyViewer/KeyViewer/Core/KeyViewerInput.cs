@@ -39,6 +39,11 @@ namespace JipperKeyViewer.KeyViewer
     /// </summary>
     public partial class KeyViewer : MonoBehaviour
     {
+        // Counts are persisted as Int32 for compatibility. Keep their range consistent with
+        // the editor and total recomputation; a press on a saturated counter is still a KPS event.
+        internal static int IncrementPressCount(int count) =>
+            count == int.MaxValue ? count : System.Math.Max(0, count) + 1;
+
         /// <summary>
         /// Frame number of the last DrawSettingsWindow pass (IMGUI draws several passes per frame).
         /// Rebind capture only runs while the settings window is being drawn — closing the window
@@ -390,14 +395,18 @@ namespace JipperKeyViewer.KeyViewer
                         // have no per-key count text, so only the shared TotalCount accumulates for them. / 全键盘主键无每键计数，仅累加 TotalCount
                         if (idx < countArr.Length)
                         {
-                            countArr[idx]++;
-                            if (key.value != null && !enablePerKeyKps)
+                            int count = IncrementPressCount(countArr[idx]);
+                            if (count != countArr[idx])
                             {
-                                NumBuffer.Format(countArr[idx], enableCountFmt, out var buf, out int off, out int len);
-                                key.value.SetText(buf, off, len);
+                                countArr[idx] = count;
+                                if (key.value != null && !enablePerKeyKps)
+                                {
+                                    NumBuffer.Format(count, enableCountFmt, out var buf, out int off, out int len);
+                                    key.value.SetText(buf, off, len);
+                                }
                             }
                         }
-                        d.TotalCount++;
+                        d.TotalCount = IncrementPressCount(d.TotalCount);
                         PressTimes.Enqueue(elapsedMs);
                         // Gate per-key queues on the display toggle: the cleanup loop below is
                         // also gated, so with the feature off the queues used to grow forever

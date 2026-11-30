@@ -554,9 +554,11 @@ namespace JipperKeyViewer.KeyViewer.Settings
 
         /// <summary>Rebuild the working lists from the persisted array fields (after load). /
         /// 从持久化数组字段重建工作列表（加载后调用）。</summary>
-        public void SyncArraysFromLists()
+        public void SyncArraysFromLists() => SyncArraysFromLists(Loader.Warning);
+
+        internal void SyncArraysFromLists(Action<string> warn)
         {
-            ImportLegacyCarriers();
+            ImportLegacyCarriers(warn);
             _customNodes = MaterializeNodes(CustomNodesData);
             _layerGroups = MaterializeGroups(LayerGroupsData);
             // Gate the legacy repair on the profile's OWN version stamp rather than on a value
@@ -995,7 +997,7 @@ namespace JipperKeyViewer.KeyViewer.Settings
         /// <summary>One-time import of the interim build's escaped-string carriers when the
         /// array fields are empty; clears the strings so they never serialize again. /
         /// 数组字段为空时一次性导入过渡构建的转义字符串载体；随后清空字符串，绝不再序列化。</summary>
-        private void ImportLegacyCarriers()
+        private void ImportLegacyCarriers(Action<string> warn)
         {
             bool customImported = true;
             bool groupsImported = true;
@@ -1012,7 +1014,7 @@ namespace JipperKeyViewer.KeyViewer.Settings
                 catch (Exception e)
                 {
                     customImported = false;
-                    Loader.Warning($"KeyViewer: legacy CustomNodesJson import failed: {e.Message}");
+                    warn($"KeyViewer: legacy CustomNodesJson import failed: {e.Message}");
                 }
             }
             if (!string.IsNullOrEmpty(LegacyLayerGroupsJson)
@@ -1028,7 +1030,7 @@ namespace JipperKeyViewer.KeyViewer.Settings
                 catch (Exception e)
                 {
                     groupsImported = false;
-                    Loader.Warning($"KeyViewer: legacy LayerGroupsJson import failed: {e.Message}");
+                    warn($"KeyViewer: legacy LayerGroupsJson import failed: {e.Message}");
                 }
             }
             // Keep a malformed carrier in the file so a later load can retry it; clearing it

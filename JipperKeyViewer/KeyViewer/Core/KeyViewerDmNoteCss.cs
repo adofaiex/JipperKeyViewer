@@ -71,6 +71,8 @@ namespace JipperKeyViewer.KeyViewer
     {
         public readonly Dictionary<string, string> Decls =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, int> DeclarationOrder =
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         public bool Has(string name) => Decls.ContainsKey(name);
 
         /// <summary>A detached copy, so layering one scope over another never edits the parsed
@@ -80,6 +82,7 @@ namespace JipperKeyViewer.KeyViewer
         {
             var copy = new DmNoteCssScope();
             foreach (KeyValuePair<string, string> kv in Decls) copy.Decls[kv.Key] = kv.Value;
+            foreach (KeyValuePair<string, int> kv in DeclarationOrder) copy.DeclarationOrder[kv.Key] = kv.Value;
             return copy;
         }
 
@@ -110,14 +113,6 @@ namespace JipperKeyViewer.KeyViewer
             new Dictionary<string, DmNoteCssScope>(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<string, DmNoteCssScope> ClassActive =
             new Dictionary<string, DmNoteCssScope>(StringComparer.OrdinalIgnoreCase);
-        /// <summary>class name → the cascade position (rule Order) of the LAST stylesheet rule that
-        /// wrote that class scope. CSS resolves two classes competing on one node by STYLESHEET
-        /// order, not by the order tokens appear in the className attribute — so the mapping layer
-        /// must overlay class scopes sorted by this. / 类名 → 最后一条写入该类作用域的样式表规则
-        /// 的级联位置（规则序号）。CSS 用**样式表顺序**——而非 className 属性里 token 的出现
-        /// 顺序——裁定同一个节点上两个类的冲突，故映射层必须按此排序后再叠加。</summary>
-        public readonly Dictionary<string, int> ClassOrder =
-            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         /// <summary>class name → the base64 SVG data URI from its ::before mask-image.
         /// 类名 → 其 ::before mask-image 中的 base64 SVG data URI。</summary>
         public readonly Dictionary<string, string> IconSvg =
@@ -547,14 +542,6 @@ namespace JipperKeyViewer.KeyViewer
                     if (cls.Equals("counter", StringComparison.OrdinalIgnoreCase)) continue;
                     Merge(ClassScope(theme.ClassIdle, cls), rule, "inactive");
                     Merge(ClassScope(theme.ClassActive, cls), rule, "active");
-                    // Record this rule's cascade position for the class. Rules are applied in
-                    // ascending order, so the last write is the class's LAST rule — exactly the
-                    // position the stylesheet cascade uses to decide conflicts between two classes
-                    // one node carries. See DmNoteCssTheme.ClassOrder.
-                    // 为该类记录这条规则的级联位置。规则按序号升序套用，故最后一次写入就是该类
-                    // **最后一条**规则——正是样式表级联用来裁定「一个节点带的两个类」之间冲突的
-                    // 位置。见 DmNoteCssTheme.ClassOrder。
-                    theme.ClassOrder[cls] = rule.Order;
                 }
                 return;
             }
@@ -578,7 +565,11 @@ namespace JipperKeyViewer.KeyViewer
         {
             if (rule.State != null
                 && !string.Equals(rule.State, targetState, StringComparison.OrdinalIgnoreCase)) return;
-            foreach (KeyValuePair<string, string> kv in rule.Decls) scope.Decls[kv.Key] = kv.Value;
+            foreach (KeyValuePair<string, string> kv in rule.Decls)
+            {
+                scope.Decls[kv.Key] = kv.Value;
+                scope.DeclarationOrder[kv.Key] = rule.Order;
+            }
         }
 
         // ---------- var() resolution / var() 解析 ----------

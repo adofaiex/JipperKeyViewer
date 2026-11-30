@@ -401,11 +401,9 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             GameObject go = null;
             RenderTexture texture = null;
             VideoPlayer player = null;
-            // Did this attempt take a slice of the global render-texture budget? The budget is
-            // committed at line ~295 and only returned by DestroyEntry — but the catch below
-            // removes the entry from `entries` itself, so DestroyEntry can never run for it.
-            // 这次尝试是否占用了全局渲染纹理预算？预算在 ~295 行提交、只由 DestroyEntry 归还——
-            // 而下面的 catch 自己把条目从 `entries` 里移除，故 DestroyEntry 永远等不到它。
+            Entry created = null;
+            // Startup can fail before or after the entry reserves a budget slice.
+            // 启动在预留预算之前或之后都可能失败。
             bool budgetCommitted = false;
             try
             {
@@ -442,7 +440,8 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                     filterMode = FilterMode.Bilinear,
                     wrapMode = TextureWrapMode.Clamp,
                 };
-                texture.Create();
+                if (!texture.Create())
+                    throw new InvalidOperationException("Could not allocate the video render texture");
 
                 player = go.AddComponent<VideoPlayer>();
                 player.playOnAwake = false;
@@ -487,7 +486,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 player.errorReceived += OnVideoError;
                 player.loopPointReached += OnVideoLoopPoint;
 
-                Entry created = new Entry
+                created = new Entry
                 {
                     GameObject = go,
                     Player = player,
@@ -525,7 +524,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 {
                     try { player.prepareCompleted -= OnVideoPrepared; player.errorReceived -= OnVideoError; player.loopPointReached -= OnVideoLoopPoint; player.targetTexture = null; } catch { }
                 }
-                if (texture != null)
+                if (texture != null && (created == null || !created.BudgetReturned))
                 {
                     try { texture.Release(); UnityEngine.Object.Destroy(texture); } catch { }
                 }
@@ -533,28 +532,11 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 {
                     try { UnityEngine.Object.Destroy(go); } catch { }
                 }
-                if (entries.TryGetValue(nodeId, out Entry failed) && failed != null && failed.GameObject == go)
+                if (created != null && entries.TryGetValue(nodeId, out Entry failed) && ReferenceEquals(failed, created))
                     entries.Remove(nodeId);
-                // Hand the budget slice back. This is the only place that can: the entry is gone
-                // from `entries`, so DestroyEntry — the sole other path that decrements — will
-                // never see it. Leaking here is not a small drift: `wanted` is up to 16 MB for one
-                // 2048×2048 node against a 256 MB GLOBAL budget, and a failed start is
-                // re-attempted on every node edit, profile switch and overlay rebuild. A user
-                // pointing a node at a broken video file would burn 16 MB per attempt and, after
-                // 16 of them, every video node in every profile would silently fall back to its
-                // static image — with nothing on screen to explain it, only the one log line
-                // emitted the first time.
-                // 归还这一份预算。这是**唯一**能归还的地方：条目已从 `entries` 移除，故唯一另一条
-                // 减计数路径 DestroyEntry 永远看不到它。这里的泄漏不是小偏移：`wanted` 对一个
-                // 2048×2048 节点最大 16 MB，而预算是 **256 MB 全局**的；且失败的启动会在每次节点
-                // 编辑、配置切换与覆盖层重建时**重试**。把节点指向损坏视频文件的用户，每次尝试
-                // 烧掉 16 MB——16 次之后，**所有配置里**的视频节点都会静默回退到静态图，屏幕上
-                // 没有任何提示，只有第一次那条日志。
-                if (budgetCommitted)
-                {
-                    liveTextureBytes -= (long)width * height * 4L;
-                    if (liveTextureBytes < 0) liveTextureBytes = 0;
-                }
+                // Return only a reserved slice, and only once if the error callback already ran.
+                // 只归还预留过的预算；若错误回调已归还，则不再重复扣减。
+                if (budgetCommitted) ReturnTextureBudget(created);
                 return null;
             }
         }
@@ -649,10 +631,8 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                     pair.Value.Texture = null;
                     try { deadTexture.Release(); UnityEngine.Object.Destroy(deadTexture); }
                     catch (Exception) { /* already released by a concurrent teardown */ }
-                    liveTextureBytes -= (long)pair.Value.Width * pair.Value.Height * 4L;
-                    if (liveTextureBytes < 0) liveTextureBytes = 0;
-                    pair.Value.BudgetReturned = true;
                 }
+                ReturnTextureBudget(pair.Value);
                 Loader.Warning($"KeyViewer: video decode failed for node {pair.Key}: {message}");
                 // Tell the custom layout that THIS node still owes a static fallback. The scan
                 // that applies it is per-frame, so without this signal it would have to walk every
@@ -778,12 +758,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             // 避免（延迟 Destroy 与已销毁判定竞态导致的）二次销毁把它变成负数。
             // Failed 墓碑的份额在 OnVideoError 触发时**已经**归还；此处再减一次即是重复归还，
             // 会被下限转成悄悄放宽的预算。
-            if (!e.BudgetReturned)
-            {
-                liveTextureBytes -= (long)e.Width * e.Height * 4L;
-                if (liveTextureBytes < 0) liveTextureBytes = 0;
-                e.BudgetReturned = true;
-            }
+            ReturnTextureBudget(e);
             // The GameObject is last, and it is the one cleanup that is purely a Unity call on
             // this entry's own holder — so it gets its own guard rather than relying on the one
             // above, which is scoped to the texture.
@@ -794,6 +769,13 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 if (e.GameObject != null) UnityEngine.Object.Destroy(e.GameObject);
             }
             catch (Exception) { /* a holder destroyed by a concurrent teardown / 持有者已被并发拆解销毁 */ }
+        }
+
+        private static void ReturnTextureBudget(Entry entry)
+        {
+            if (entry.BudgetReturned) return;
+            entry.BudgetReturned = true;
+            liveTextureBytes = Math.Max(0L, liveTextureBytes - (long)entry.Width * entry.Height * 4L);
         }
 
         private static void EnsureRoot()

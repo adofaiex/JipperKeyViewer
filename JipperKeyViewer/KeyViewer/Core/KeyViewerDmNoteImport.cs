@@ -318,50 +318,18 @@ namespace JipperKeyViewer.KeyViewer
                 imported.SyncListsToArrays();
 
                 string profilePath = GetProfilePath(profileName);
-                string[] previousNames = Settings.ProfileNames == null
-                    ? Array.Empty<string>() : (string[])Settings.ProfileNames.Clone();
-                string previousCurrent = Settings.CurrentProfile;
-                ProfileData previousData = Settings.Data;
+                // Enter the rollback block only after publishing a file we own. A concurrent
+                // same-name file must survive a failed import.
+                Directory.CreateDirectory(ProfileDir);
+                WriteProfileText(profilePath, JsonConvert.SerializeObject(imported, ProfileData.ProfileSerializer),
+                    replaceExisting: false);
                 try
                 {
-                    if (File.Exists(profilePath)) throw new IOException("profile target already exists");
-                    Directory.CreateDirectory(ProfileDir);
-                    WriteAllTextSafe(profilePath, JsonConvert.SerializeObject(
-                        imported, ProfileData.ProfileSerializer));
-                    var names = new List<string>(Settings.ProfileNames ?? Array.Empty<string>()) { profileName };
-                    Settings.ProfileNames = names.ToArray();
-                    // SwitchProfile must still see the OLD current name: it saves the old profile
-                    // before loading the new one. Setting CurrentProfile here would make it a no-op
-                    // and leave the imported file unactivated.
-                    if (!SwitchProfile(profileName)) throw new IOException("profile activation failed");
+                    ActivateImportedProfile(profileName);
                 }
                 catch
                 {
-                    Settings.ProfileNames = previousNames;
-                    Settings.CurrentProfile = previousCurrent;
-                    Settings.Data = previousData;
                     try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
-                    // SwitchProfile already persisted the NEW meta (CurrentProfile/ProfileNames)
-                    // through SaveSettings. Without rewriting it here, settings.json would point at
-                    // the profile file we just deleted and the next launch would silently fall back
-                    // to a fresh empty profile. / SwitchProfile 已把新 Profile 名写进 meta；不回写
-                    // 就会让 settings.json 指向刚删除的文件，下次启动静默回到空配置。
-                    //
-                    // Report it when it fails rather than swallowing: a failed meta rewrite here
-                    // leaves the disk pointing at a DELETED file, so the next launch takes the
-                    // "profile not found" path and the user's own profile is not loaded — with no
-                    // log line and no banner. The .jkv importer reports the identical operation.
-                    // 失败时上报而非静默吞掉：此处 meta 回写失败会让磁盘指向已**删除**的文件，下次
-                    // 启动走「Profile not found」而用户原本在用的配置不会被加载——日志无、界面无
-                    // 横幅。`.jkv` 导入器对完全相同的操作是会上报的。
-                    try { SaveMetaOnly(); }
-                    catch (Exception metaError)
-                    {
-                        lastSaveError = metaError.Message;
-                        Loader.Error("KeyViewer: DM Note import rollback could not rewrite the "
-                            + "profile metadata; the next launch may not find the active profile: "
-                            + metaError);
-                    }
                     throw;
                 }
 

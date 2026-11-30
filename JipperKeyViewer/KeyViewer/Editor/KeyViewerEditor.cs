@@ -428,7 +428,9 @@ namespace JipperKeyViewer.KeyViewer
             // only SaveSettings sets) would never appear.
             // 加保护：这是 GUILayout 调用点，IOException 从此逃出会**永久**破坏编辑器布局，
             // 而红色横幅（只有 SaveSettings 会设置）永远不会出现。
-            GuardedSave("the current layout", () => SaveCurrentProfile());
+            bool savedCurrent = false;
+            GuardedSave("the current layout", () => { SaveCurrentProfile(); savedCurrent = true; });
+            if (!savedCurrent) return;
             // Free profile name: "16K-预设", "16K-预设 2", ... / 空闲配置名。
             string baseName = KeyLayoutNames[styleIndex] + "-" + I18n.Tr("fm_presets");
             var existing = new HashSet<string>(Settings.ProfileNames ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
@@ -828,17 +830,33 @@ namespace JipperKeyViewer.KeyViewer
         private void EditorDeleteSelection()
         {
             if (editorSelection.Count == 0) return;
+            // Deleted nodes have no live count source when undo restores them. Keep their counts
+            // on this transition; redo refreshes them before removing the nodes again.
+            // 已删节点无法从实时文档回填计数；本条目保留它们，重做删除前更新为最新值。
+            var removedCounts = new Dictionary<int, int>();
             for (int i = editorSelection.Count - 1; i >= 0; i--)
             {
                 FmNode removed = editorSelection[i];
                 ClearCaptureForNode(removed);
+                if (removed != null) removedCounts[removed.Id] = removed.Count;
                 Settings.Data.CustomNodes.Remove(removed);
             }
             editorSelection.Clear();
             // Prune groups that just lost their last member. /
             // 剔除刚刚失去全部成员的组。
             EnsureCustomNodes();
-            PushEditorHistory(false);
+            try
+            {
+                string snapshot = SnapshotEditorDocument();
+                if (removedCounts.Count > 0)
+                    editorHistory.PushCountEdit(snapshot, EditorHistory.CountEdit.ForDeletedNodes(removedCounts));
+                else
+                    editorHistory.Push(snapshot);
+            }
+            catch (Exception e)
+            {
+                Loader.Warning($"KeyViewer: editor snapshot failed: {e.Message}");
+            }
             EditorMutated();
         }
 
@@ -1141,6 +1159,15 @@ namespace JipperKeyViewer.KeyViewer
             SaveSettings();
         }
 
+        // These fields are read when drops are created; no key objects need rebuilding.
+        private void EditorRainPropertyChanged()
+        {
+            editorInPlaceRefresh = true;
+            if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+            PushEditorHistoryNudge();
+            SaveSettingsFromGui();
+        }
+
         private void RequestEditorRebuild()
         {
             if (KeyViewerObject != null && IsCustomLayout) ResetKeyViewer();
@@ -1289,11 +1316,10 @@ namespace JipperKeyViewer.KeyViewer
             fmCaptureGhostNode = null;
         }
 
-        private string SnapshotEditorDocument(bool preserveCounts = true)
+        private string SnapshotEditorDocument()
         {
             List<FmNode> nodes = Settings.Data.CustomNodes;
-            int total = Settings.Data.TotalCount;
-            if (preserveCounts && nodes != null && nodes.Count > 0)
+            if (nodes != null && nodes.Count > 0)
             {
                 // Strip the runtime counters from the captured document. Cloning (rather than
                 // zeroing the live nodes and restoring them afterwards) keeps a serialization
@@ -1308,7 +1334,6 @@ namespace JipperKeyViewer.KeyViewer
                     stripped.Add(copy);
                 }
                 nodes = stripped;
-                total = 0;
             }
             // Uses EditorSnapshotSerializer, not the JsonConvert default — see its doc comment. Both
             // this and RestoreEditorSnapshot sit inside a try/catch, so a serialization throw would
@@ -1323,8 +1348,8 @@ namespace JipperKeyViewer.KeyViewer
                 Groups = Settings.Data.LayerGroups,
                 NodeNextId = Settings.Data.CustomNodeNextId,
                 GroupNextId = Settings.Data.LayerGroupNextId,
-                TotalCount = total,
-                PreserveCounts = preserveCounts,
+                TotalCount = 0,
+                PreserveCounts = true,
             }, ProfileData.EditorSnapshotSerializer);
         }
 
@@ -1333,11 +1358,11 @@ namespace JipperKeyViewer.KeyViewer
         /// path, true for discrete structural edits. / 把当前文档状态记为一条时间线记录。
         /// 连续编辑（滑杆/文本突发，已走 GUI 去抖保存）传 allowSave=false；离散的结构编辑传
         /// true。</summary>
-        private bool PushEditorHistory(bool allowSave = true, bool preserveCounts = true)
+        private bool PushEditorHistory(bool allowSave = true)
         {
             try
             {
-                editorHistory.Push(SnapshotEditorDocument(preserveCounts));
+                editorHistory.Push(SnapshotEditorDocument());
             }
             catch (Exception e)
             {
@@ -1390,6 +1415,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private void EditorUndo()
         {
+            if (!editorHistory.CanUndo) return;
             // Clear here too, not only at the keyboard call site. Undo/redo swap the whole node
             // list for freshly deserialized instances, so a live gesture holding the pre-undo
             // instances in fmDragStart/fmResizeOrig would keep writing coordinates into objects
@@ -1411,20 +1437,23 @@ namespace JipperKeyViewer.KeyViewer
             string current;
             try { current = SnapshotEditorDocument(); }
             catch (Exception e) { Loader.Warning($"KeyViewer: editor snapshot failed: {e.Message}"); return; }
-            RestoreEditorSnapshot(editorHistory.Undo(current));
+            var counts = editorHistory.CountsToUndo;
+            RestoreEditorSnapshot(editorHistory.Undo(current), counts, undo: true);
         }
 
         private void EditorRedo()
         {
+            if (!editorHistory.CanRedo) return;
             ClearEditorInteractionState();
             // Same guard as EditorUndo — see there. / 与 EditorUndo 同一保护，见彼处注释。
             string current;
             try { current = SnapshotEditorDocument(); }
             catch (Exception e) { Loader.Warning($"KeyViewer: editor snapshot failed: {e.Message}"); return; }
-            RestoreEditorSnapshot(editorHistory.Redo(current));
+            var counts = editorHistory.CountsToRedo;
+            RestoreEditorSnapshot(editorHistory.RedoWithCounts(current, Settings.Data.CustomNodes), counts, undo: false);
         }
 
-        private void RestoreEditorSnapshot(string snapshot)
+        private void RestoreEditorSnapshot(string snapshot, EditorHistory.CountEdit counts, bool undo)
         {
             if (snapshot == null) return;
             try
@@ -1477,6 +1506,7 @@ namespace JipperKeyViewer.KeyViewer
                     }
                 }
                 EnsureCustomNodes();
+                counts?.Apply(Settings.Data.CustomNodes, undo);
                 SetEditorSelectionById(doc?.Nodes);
                 // The restored document has a DIFFERENT group list, so the active group and the
                 // easing picker can both be left pointing at things that no longer exist — the
@@ -1493,13 +1523,51 @@ namespace JipperKeyViewer.KeyViewer
                 // 缓动选择器是按每节点控件**名**为键的弹窗。撤销会换掉节点表，故拥有该名字的节点
                 // 可能已消失，弹窗会悬在一个不再绘制的控件上。
                 fmEasingPicker = null;
-                RefreshAllCountDisplay();
                 EditorMutated();
+                RefreshAllCountDisplay();
             }
             catch (Exception e)
             {
                 Loader.Error($"KeyViewer: editor snapshot did not parse: {e.Message}");
             }
+        }
+
+        // Store the explicit count edit on its own history step, not in either neighbouring
+        // layout snapshot. Later layout undo/redo therefore preserves intervening gameplay counts.
+        // 手动改数与清零只在对应步骤记录受影响的键；普通布局撤销仍保留游玩计数。
+        private void ApplyEditorCountEdit(int value, bool clearKeyKps)
+        {
+            var previous = new Dictionary<int, int>();
+            foreach (FmNode node in editorSelection)
+            {
+                if (node == null || (node.NodeType != 0 && !(node.NodeType == 3 && !string.IsNullOrWhiteSpace(node.KeyBind)))) continue;
+                if (node.Count != value) previous[node.Id] = node.Count;
+            }
+            if (previous.Count > 0)
+            {
+                try
+                {
+                    editorHistory.PushCountEdit(SnapshotEditorDocument(), new EditorHistory.CountEdit(previous, value));
+                }
+                catch (Exception e)
+                {
+                    Loader.Warning($"KeyViewer: editor count edit could not record its snapshot: {e.Message}");
+                    return;
+                }
+            }
+            foreach (FmNode node in editorSelection)
+            {
+                if (node == null || (node.NodeType != 0 && !(node.NodeType == 3 && !string.IsNullOrWhiteSpace(node.KeyBind)))) continue;
+                node.Count = value;
+                if (clearKeyKps && node.RuntimeKey != null)
+                {
+                    node.RuntimeKey.KpsLog.Clear();
+                    node.RuntimeKey.LastShownKps = int.MinValue;
+                }
+            }
+            RecalculateCustomTotalCount();
+            RefreshAllCountDisplay();
+            if (previous.Count > 0) SaveSettingsFromGui();
         }
 
         /// <summary>Re-select the restored nodes by id — the deserialized document holds fresh
@@ -3557,8 +3625,8 @@ namespace JipperKeyViewer.KeyViewer
                 DrawEditorToggle(I18n.Tr("fm_rain_sprite_list"), first.UseRainSpriteList, v =>
                 {
                     foreach (FmNode n in editorSelection) n.UseRainSpriteList = v;
-                    if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
-                }, "fm_help_rain_sprite_list", EditorNothing);
+                    EditorRainPropertyChanged();
+                }, "fm_help_rain_sprite_list");
                 // Rain pre-blur (0 = follow the global level). Only IMAGE drops are affected: the
                 // blurred sprite is baked once per (path, level) and cached across rebuilds, so
                 // dragging this slider never re-decodes a texture. ClearActiveDrops makes the change
@@ -3677,53 +3745,51 @@ namespace JipperKeyViewer.KeyViewer
                 DrawEditorToggle(I18n.Tr("fm_rain_sprite_transform"), first.UseRainSpriteTransform, v =>
                 {
                     foreach (FmNode n in editorSelection) n.UseRainSpriteTransform = v;
-                }, "fm_help_rain_sprite_transform", () =>
-                {
-                    if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
-                });
+                    EditorRainPropertyChanged();
+                }, "fm_help_rain_sprite_transform");
                 if (first.UseRainSpriteTransform)
                 {
                     DrawEditorFloatField(I18n.Tr("fm_rain_sprite_scale"), "fme_rsts_" + first.Id, n => n.RainSpriteScale * 100f, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpriteScale = Mathf.Clamp(v / 100f, 0f, 10f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_sprite_transform");
                     DrawEditorFloatField(I18n.Tr("fm_rain_sprite_offset_x"), "fme_rstox_" + first.Id, n => n.RainSpriteOffsetX, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpriteOffsetX = Mathf.Clamp(v, -200f, 200f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_sprite_transform");
                     DrawEditorFloatField(I18n.Tr("fm_rain_sprite_offset_y"), "fme_rstoy_" + first.Id, n => n.RainSpriteOffsetY, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpriteOffsetY = Mathf.Clamp(v, -200f, 200f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_sprite_transform");
                     DrawEditorFloatField(I18n.Tr("fm_rain_sprite_rotation"), "fme_rstr_" + first.Id, n => n.RainSpriteRotation, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpriteRotation = Mathf.Clamp(v, -180f, 180f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_sprite_transform");
                     // Pressed values are absolute; leave them equal to the idle values for "no
                     // press change". / 按下值为绝对值；与常态相同时即「按下无变化」。
                     DrawEditorFloatField(I18n.Tr("fm_rain_sprite_scale_pressed"), "fme_rstsp_" + first.Id, n => n.RainSpriteScalePressed * 100f, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpriteScalePressed = Mathf.Clamp(v / 100f, 0f, 10f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_sprite_transform");
                     DrawEditorFloatField(I18n.Tr("fm_rain_sprite_offset_xp"), "fme_rstoxp_" + first.Id, n => n.RainSpriteOffsetXPressed, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpriteOffsetXPressed = Mathf.Clamp(v, -200f, 200f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_sprite_transform");
                     DrawEditorFloatField(I18n.Tr("fm_rain_sprite_offset_yp"), "fme_rstoyp_" + first.Id, n => n.RainSpriteOffsetYPressed, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpriteOffsetYPressed = Mathf.Clamp(v, -200f, 200f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_sprite_transform");
                     DrawEditorFloatField(I18n.Tr("fm_rain_sprite_rotation_pressed"), "fme_rstrp_" + first.Id, n => n.RainSpriteRotationPressed, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpriteRotationPressed = Mathf.Clamp(v, -180f, 180f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_sprite_transform");
                     DrawEditorEasingSelector("fme_ease_rstp_" + first.Id, first.RainSpriteEasePress, v =>
                     {
@@ -3732,7 +3798,7 @@ namespace JipperKeyViewer.KeyViewer
                     DrawEditorFloatField(I18n.Tr("fm_rain_dur_press"), "fme_rstdp_" + first.Id, n => n.RainSpriteDurPress, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpriteDurPress = Mathf.Clamp(v, 0f, 2000f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
                     DrawEditorEasingSelector("fme_ease_rstr_" + first.Id, first.RainSpriteEaseRelease, v =>
                     {
@@ -3741,7 +3807,7 @@ namespace JipperKeyViewer.KeyViewer
                     DrawEditorFloatField(I18n.Tr("fm_rain_dur_release"), "fme_rstdr_" + first.Id, n => n.RainSpriteDurRelease, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpriteDurRelease = Mathf.Clamp(v, 0f, 2000f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
                 }
                 GUILayout.Label(I18n.Tr("fm_rain_direction"));
@@ -3814,7 +3880,7 @@ namespace JipperKeyViewer.KeyViewer
                     DrawEditorFloatField(I18n.Tr("fm_rain_dur_press"), "fme_rwdp_" + first.Id, n => n.RainWidthDurPress, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainWidthDurPress = Mathf.Clamp(v, 0f, 2000f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
                     DrawEditorEasingSelector("fme_ease_rwr_" + first.Id, first.RainWidthEaseRelease, v =>
                     {
@@ -3823,7 +3889,7 @@ namespace JipperKeyViewer.KeyViewer
                     DrawEditorFloatField(I18n.Tr("fm_rain_dur_release"), "fme_rwdr_" + first.Id, n => n.RainWidthDurRelease, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainWidthDurRelease = Mathf.Clamp(v, 0f, 2000f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
                     GUILayout.Label("<i>" + I18n.Tr("rain_height") + "</i>");
                     DrawEditorEasingSelector("fme_ease_rhp_" + first.Id, first.RainHeightEasePress, v =>
@@ -3833,7 +3899,7 @@ namespace JipperKeyViewer.KeyViewer
                     DrawEditorFloatField(I18n.Tr("fm_rain_dur_press"), "fme_rhdp_" + first.Id, n => n.RainHeightDurPress, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainHeightDurPress = Mathf.Clamp(v, 0f, 2000f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
                     DrawEditorEasingSelector("fme_ease_rhr_" + first.Id, first.RainHeightEaseRelease, v =>
                     {
@@ -3842,7 +3908,7 @@ namespace JipperKeyViewer.KeyViewer
                     DrawEditorFloatField(I18n.Tr("fm_rain_dur_release"), "fme_rhdr_" + first.Id, n => n.RainHeightDurRelease, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainHeightDurRelease = Mathf.Clamp(v, 0f, 2000f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
                     GUILayout.Label("<i>" + I18n.Tr("rain_speed") + "</i>");
                     DrawEditorEasingSelector("fme_ease_rsp_" + first.Id, first.RainSpeedEasePress, v =>
@@ -3852,7 +3918,7 @@ namespace JipperKeyViewer.KeyViewer
                     DrawEditorFloatField(I18n.Tr("fm_rain_dur_press"), "fme_rsdp_" + first.Id, n => n.RainSpeedDurPress, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpeedDurPress = Mathf.Clamp(v, 0f, 2000f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
                     DrawEditorEasingSelector("fme_ease_rsr_" + first.Id, first.RainSpeedEaseRelease, v =>
                     {
@@ -3861,7 +3927,7 @@ namespace JipperKeyViewer.KeyViewer
                     DrawEditorFloatField(I18n.Tr("fm_rain_dur_release"), "fme_rsdr_" + first.Id, n => n.RainSpeedDurRelease, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpeedDurRelease = Mathf.Clamp(v, 0f, 2000f);
-                        if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                        EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
                 }
                 DrawEditorToggle(I18n.Tr("fm_use_custom_rain_color"), first.UseCustomRainColor, v =>
@@ -3901,7 +3967,7 @@ namespace JipperKeyViewer.KeyViewer
                         DrawEditorFloatField(I18n.Tr("fm_rain_dur_press"), "fme_rcdp_" + first.Id, n => n.RainColorDurPress, v =>
                         {
                             foreach (FmNode n in editorSelection) n.RainColorDurPress = Mathf.Clamp(v, 0f, 2000f);
-                            if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                            EditorRainPropertyChanged();
                         }, "fm_help_rain_ease");
                         DrawEditorEasingSelector("fme_ease_rcr_" + first.Id, first.RainColorEaseRelease, v =>
                         {
@@ -3910,7 +3976,7 @@ namespace JipperKeyViewer.KeyViewer
                         DrawEditorFloatField(I18n.Tr("fm_rain_dur_release"), "fme_rcdr_" + first.Id, n => n.RainColorDurRelease, v =>
                         {
                             foreach (FmNode n in editorSelection) n.RainColorDurRelease = Mathf.Clamp(v, 0f, 2000f);
-                            if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
+                            EditorRainPropertyChanged();
                         }, "fm_help_rain_ease");
                     }
                 }
@@ -4302,20 +4368,10 @@ namespace JipperKeyViewer.KeyViewer
             }, null, EditorOnlyChanged);
             DrawEditorToggle(I18n.Tr("fm_hidden"), first.Hidden, v => { foreach (FmNode n in editorSelection) n.Hidden = v; });
             DrawEditorFontSize(first);
+            if (first.NodeType != 3 || !string.IsNullOrWhiteSpace(first.KeyBind))
+                DrawEditorCountTextSection(first);
             DrawEditorToggle(I18n.Tr("fm_hide_label"), first.HideLabel, v => { foreach (FmNode n in editorSelection) n.HideLabel = v; });
             DrawEditorToggle(I18n.Tr("fm_hide_label_while_pressed"), first.HideLabelWhilePressed, v => { foreach (FmNode n in editorSelection) n.HideLabelWhilePressed = v; });
-            DrawEditorToggle(I18n.Tr("fm_hide_count"), first.HideCount, v => { foreach (FmNode n in editorSelection) n.HideCount = v; });
-            DrawEditorToggle(I18n.Tr("fm_count_show_while_pressed"), first.CountShowWhilePressed, v => { foreach (FmNode n in editorSelection) n.CountShowWhilePressed = v; });
-            DrawEditorFloatField(I18n.Tr("fm_count_offset_x"), "fme_cox_" + first.Id, n => n.CountOffsetX, v =>
-            {
-                foreach (FmNode n in editorSelection) n.CountOffsetX = Mathf.Clamp(v, -200f, 200f);
-                EditorPropertyChanged();
-            });
-            DrawEditorFloatField(I18n.Tr("fm_count_offset_y"), "fme_coy_" + first.Id, n => n.CountOffsetY, v =>
-            {
-                foreach (FmNode n in editorSelection) n.CountOffsetY = Mathf.Clamp(v, -200f, 200f);
-                EditorPropertyChanged();
-            });
             DrawEditorFloatField(I18n.Tr("fm_label_offset_x"), "fme_lox_" + first.Id, n => n.LabelOffsetX, v =>
             {
                 foreach (FmNode n in editorSelection) n.LabelOffsetX = Mathf.Clamp(v, -200f, 200f);
@@ -4331,19 +4387,9 @@ namespace JipperKeyViewer.KeyViewer
                 foreach (FmNode n in editorSelection) n.LabelRotation = Mathf.Clamp(v, -180f, 180f);
                 EditorPropertyChanged();
             });
-            DrawEditorFloatField(I18n.Tr("fm_count_rotation"), "fme_crot_" + first.Id, n => n.CountRotation, v =>
-            {
-                foreach (FmNode n in editorSelection) n.CountRotation = Mathf.Clamp(v, -180f, 180f);
-                EditorPropertyChanged();
-            });
             DrawEditorFloatField(I18n.Tr("fm_label_scale"), "fme_lscale_" + first.Id, n => n.LabelScale, v =>
             {
                 foreach (FmNode n in editorSelection) n.LabelScale = Mathf.Clamp(v, 0.5f, 2f);
-                EditorPropertyChanged();
-            });
-            DrawEditorFloatField(I18n.Tr("fm_count_scale"), "fme_cscale_" + first.Id, n => n.CountScale, v =>
-            {
-                foreach (FmNode n in editorSelection) n.CountScale = Mathf.Clamp(v, 0.5f, 2f);
                 EditorPropertyChanged();
             });
             DrawEditorToggle(I18n.Tr("fm_pressed_label_scale_custom"), first.UsePressedLabelScale, v =>
@@ -4361,21 +4407,6 @@ namespace JipperKeyViewer.KeyViewer
                     foreach (FmNode n in editorSelection) n.PressedLabelScale = Mathf.Clamp(v, 0.5f, 2f);
                     EditorPropertyChanged();
                 });
-            DrawEditorToggle(I18n.Tr("fm_pressed_count_scale_custom"), first.UsePressedCountScale, v =>
-            {
-                foreach (FmNode n in editorSelection)
-                {
-                    n.UsePressedCountScale = v;
-                    if (v) n.PressedCountScale = n.CountScale;
-                }
-                EditorPropertyChanged();
-            });
-            if (first.UsePressedCountScale)
-                DrawEditorFloatField(I18n.Tr("fm_pressed_count_scale"), "fme_pcs_" + first.Id, n => n.PressedCountScale, v =>
-                {
-                    foreach (FmNode n in editorSelection) n.PressedCountScale = Mathf.Clamp(v, 0.5f, 2f);
-                    EditorPropertyChanged();
-                });
             DrawEditorToggle(I18n.Tr("fm_pressed_label_rotation_custom"), first.UsePressedLabelRotation, v =>
             {
                 foreach (FmNode n in editorSelection)
@@ -4389,21 +4420,6 @@ namespace JipperKeyViewer.KeyViewer
                 DrawEditorFloatField(I18n.Tr("fm_pressed_label_rotation"), "fme_plr_" + first.Id, n => n.PressedLabelRotation, v =>
                 {
                     foreach (FmNode n in editorSelection) n.PressedLabelRotation = Mathf.Clamp(v, -180f, 180f);
-                    EditorPropertyChanged();
-                });
-            DrawEditorToggle(I18n.Tr("fm_pressed_count_rotation_custom"), first.UsePressedCountRotation, v =>
-            {
-                foreach (FmNode n in editorSelection)
-                {
-                    n.UsePressedCountRotation = v;
-                    if (v) n.PressedCountRotation = n.CountRotation;
-                }
-                EditorPropertyChanged();
-            });
-            if (first.UsePressedCountRotation)
-                DrawEditorFloatField(I18n.Tr("fm_pressed_count_rotation"), "fme_pcr_" + first.Id, n => n.PressedCountRotation, v =>
-                {
-                    foreach (FmNode n in editorSelection) n.PressedCountRotation = Mathf.Clamp(v, -180f, 180f);
                     EditorPropertyChanged();
                 });
             DrawEditorToggle(I18n.Tr("fm_pressed_label_offset_custom"), first.UsePressedLabelOffset, v =>
@@ -4421,24 +4437,6 @@ namespace JipperKeyViewer.KeyViewer
                 DrawEditorFloatField(I18n.Tr("fm_pressed_label_offset_y"), "fme_ploy_" + first.Id, n => n.PressedLabelOffsetY, v =>
                 {
                     foreach (FmNode n in editorSelection) n.PressedLabelOffsetY = Mathf.Clamp(v, -200f, 200f);
-                    EditorPropertyChanged();
-                });
-            }
-            DrawEditorToggle(I18n.Tr("fm_pressed_count_offset_custom"), first.UsePressedCountOffset, v =>
-            {
-                foreach (FmNode n in editorSelection) n.UsePressedCountOffset = v;
-                EditorPropertyChanged();
-            });
-            if (first.UsePressedCountOffset)
-            {
-                DrawEditorFloatField(I18n.Tr("fm_pressed_count_offset_x"), "fme_pcox_" + first.Id, n => n.PressedCountOffsetX, v =>
-                {
-                    foreach (FmNode n in editorSelection) n.PressedCountOffsetX = Mathf.Clamp(v, -200f, 200f);
-                    EditorPropertyChanged();
-                });
-                DrawEditorFloatField(I18n.Tr("fm_pressed_count_offset_y"), "fme_pcoy_" + first.Id, n => n.PressedCountOffsetY, v =>
-                {
-                    foreach (FmNode n in editorSelection) n.PressedCountOffsetY = Mathf.Clamp(v, -200f, 200f);
                     EditorPropertyChanged();
                 });
             }
@@ -4905,85 +4903,13 @@ namespace JipperKeyViewer.KeyViewer
                     countMixed ? "—" : seedCount.ToString(), EditorFieldEditWidth);
                 if (int.TryParse(countText.Replace("—", "").Trim(), out int typedCount) && typedCount >= 0
                     && (countMixed || typedCount != seedCount))
-                {
-                    foreach (FmNode n in editorSelection)
-                    {
-                        if (n == null || (n.NodeType != 0 && !(n.NodeType == 3 && !string.IsNullOrWhiteSpace(n.KeyBind)))) continue;
-                        n.Count = typedCount;
-                    }
-                    RecalculateCustomTotalCount();
-                    RefreshAllCountDisplay();
-                    // A REAL entry carrying the counters (preserveCounts:false), not a nudge:
-                    // the nudge snapshot strips counts, so (a) the typed value could never be
-                    // undone — restore re-applied the live counters, i.e. the value just typed —
-                    // and (b) when the edit landed inside the 0.4 s nudge window nothing was
-                    // pushed at all, so Ctrl+Z instead undid an UNRELATED earlier edit while the
-                    // typed count survived. This field deliberately edits the counters, so its
-                    // entry must own them (same reasoning as the reset-count button below).
-                    // 压入一条**携带计数**的真实条目（preserveCounts:false），而不是微调：微调快照
-                    // 会剥离计数，于是 (a) 输入的值永远无法撤销——恢复时回填实时计数，即刚输入的
-                    // 值本身；(b) 若落在 0.4s 微调窗口内则**什么都没压**，Ctrl+Z 反而撤销了无关的
-                    // 更早编辑，而输入的计数留存。本字段刻意编辑的就是计数，故其条目必须持有它
-                    // （与下方「重置计数」按钮同理）。
-                    PushEditorHistory(false, false);
-                    SaveSettingsFromGui();
-                }
+                    ApplyEditorCountEdit(typedCount, clearKeyKps: false);
                 GUILayout.EndHorizontal();
                 DrawEditorHelpBox("fm_help_count_value");
 
                 GUILayout.BeginHorizontal();
                 if (GUILayout.Button(I18n.Tr("fm_reset_count"), GUILayout.MinWidth(140f)))
-                {
-                    // Record the PRE-reset state FIRST, while the counts are still real — and it
-                    // must be recorded with preserveCounts:FALSE so the snapshot CARRIES those
-                    // counters. EditorHistory is a post-state timeline; ordinary entries are
-                    // captured with PreserveCounts=true (counters stripped) precisely so an undo
-                    // never rolls a play session's counts back, and restore re-applies the LIVE
-                    // document's counters. That is the right default for layout edits — but this
-                    // button DESTROYS the live counters, so a stripped pre-reset entry would
-                    // restore onto already-zeroed live values: one Ctrl+Z would change nothing
-                    // visible and the whole count table would be gone (and persisted through
-                    // EditorMutated). preserveCounts:false makes this entry the one entry in the
-                    // timeline that owns real counters; the post-reset entry below does the same
-                    // for the zeroed values, so one undo brings the counts back and a second undo
-                    // still walks the ordinary timeline.
-                    // 先记录**重置前**的状态，此时计数还是真实值——且必须以 preserveCounts:false
-                    // 记录，让快照**携带**这些计数。EditorHistory 是后置状态时间线；普通条目一律
-                    // 以 PreserveCounts=true 采集（剥离计数），恢复时回填**实时文档**的计数——这对
-                    // 布局编辑是正确默认，但本按钮销毁的正是实时计数：被剥离的重置前条目恢复时会
-                    // 套上刚被清零的实时值，一次 Ctrl+Z 看不出任何变化、整张计数表就此消失（并经
-                    // EditorMutated 落盘）。preserveCounts:false 使本条成为时间线里唯一持有真实
-                    // 计数的条目；下方 post-reset 条目同理携带清零值，于是一次撤销找回计数，
-                    // 第二次撤销仍正常走普通时间线。
-                    PushEditorHistory(false, false);
-                    foreach (FmNode n in editorSelection)
-                    {
-                        if (n == null || (n.NodeType != 0 && !(n.NodeType == 3 && !string.IsNullOrWhiteSpace(n.KeyBind)))) continue;
-                        // Recompute after the reset rather than subtracting only the currently
-                        // flagged nodes; this also repairs an already-drifted profile.
-                        // 重置后从整份文档重算，而不是只扣当前开关为 true 的节点；也能修复既有漂移。
-                        n.Count = 0;
-                        if (n.RuntimeKey != null)
-                        {
-                            // The visible per-key KPS comes from KpsLog, not Count — clearing only
-                            // Count left the old rate on screen. / 屏上的每键 KPS 来自 KpsLog 而非
-                            // Count——只清 Count 会让旧速率留在屏上。
-                            n.RuntimeKey.KpsLog.Clear();
-                            n.RuntimeKey.LastShownKps = int.MinValue;
-                        }
-                    }
-                    RecalculateCustomTotalCount();
-                    RefreshAllCountDisplay();
-                    // preserveCounts:false — the counters ARE the thing being edited here, so this
-                    // entry must carry the real (zeroed) values instead of re-applying the live
-                    // ones on restore. Together with the pre-reset entry pushed above, one undo
-                    // brings the counts back and a second undo still walks the ordinary timeline.
-                    // preserveCounts:false：计数正是本次编辑的对象，本条必须携带真实的（已清零）值，
-                    // 恢复时不能再从实时文档回填。与上面压入的重置前条目配合，一次撤销能把计数
-                    // 带回来，第二次撤销仍能正常走普通时间线。
-                    PushEditorHistory(false, false);
-                    SaveSettingsFromGui();
-                }
+                    ApplyEditorCountEdit(0, clearKeyKps: true);
                 DrawEditorHelpMarker("fm_help_reset_count");
                 GUILayout.EndHorizontal();
                 DrawEditorHelpBox("fm_help_reset_count");
@@ -5037,6 +4963,14 @@ namespace JipperKeyViewer.KeyViewer
             EditorMutated();
         }
 
+        // Return and KeypadEnter are bindable; Escape is handled by each capture row as cancel.
+        private static bool IsEditorBindableKey(KeyCode keyCode)
+        {
+            return keyCode != KeyCode.None
+                && keyCode != KeyCode.Escape
+                && (keyCode < KeyCode.Mouse0 || keyCode > KeyCode.Mouse6);
+        }
+
         /// <summary>Ghost-key capture row: the alternate trigger that drops ghost rain from this
         /// node's column (runtime fully supported it; the editor just never exposed it — the
         /// binding was only settable by hand-editing the profile JSON). / 鬼键捕获行：按它会从
@@ -5088,9 +5022,7 @@ namespace JipperKeyViewer.KeyViewer
                         fmCaptureGhostNode = null;
                         e.Use();
                     }
-                    else if (e.keyCode != KeyCode.None
-                        && (e.keyCode < KeyCode.Mouse0 || e.keyCode > KeyCode.Mouse6)
-                        && e.keyCode != KeyCode.Return)
+                    else if (IsEditorBindableKey(e.keyCode))
                     {
                         node.GhostKey = e.keyCode.ToString();
                         fmCaptureGhostNode = null;
@@ -5148,9 +5080,7 @@ namespace JipperKeyViewer.KeyViewer
                         fmCaptureNode = null;
                         e.Use();
                     }
-                    else if (e.keyCode != KeyCode.None
-                        && (e.keyCode < KeyCode.Mouse0 || e.keyCode > KeyCode.Mouse6)
-                        && e.keyCode != KeyCode.Return
+                    else if (IsEditorBindableKey(e.keyCode)
                         // The loader's settings hotkey must never bind, exactly as
                         // ProcessKeySelection already excludes it: the core Update can run BEFORE
                         // the loader consumes the hotkey, so pressing it to close the window while
@@ -5214,11 +5144,93 @@ namespace JipperKeyViewer.KeyViewer
                 EditorPropertyChanged();
             });
             if (first.UseCustomCountFontStyle) DrawEditorCountFontStyle(first);
+        }
+
+        private void DrawEditorCountTextSection(FmNode first)
+        {
+            GUILayout.BeginVertical(GUI.skin.box);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(I18n.Tr("fm_count_text"));
+            DrawEditorHelpMarker("fm_help_count_text");
+            GUILayout.EndHorizontal();
+            DrawEditorHelpBox("fm_help_count_text");
+
             DrawEditorFloatField(I18n.Tr("fm_count_font_size"), "fme_cfs_" + first.Id, n => n.CountFontSize, v =>
             {
                 foreach (FmNode n in editorSelection) n.CountFontSize = Mathf.Clamp(v, 0f, 72f);
                 EditorPropertyChanged();
+            }, basis: first);
+            DrawEditorFloatField(I18n.Tr("fm_count_offset_x"), "fme_cox_" + first.Id, n => n.CountOffsetX, v =>
+            {
+                foreach (FmNode n in editorSelection) n.CountOffsetX = Mathf.Clamp(v, -200f, 200f);
+                EditorPropertyChanged();
+            }, basis: first);
+            DrawEditorFloatField(I18n.Tr("fm_count_offset_y"), "fme_coy_" + first.Id, n => n.CountOffsetY, v =>
+            {
+                foreach (FmNode n in editorSelection) n.CountOffsetY = Mathf.Clamp(v, -200f, 200f);
+                EditorPropertyChanged();
+            }, basis: first);
+            DrawEditorFloatField(I18n.Tr("fm_count_scale"), "fme_cscale_" + first.Id, n => n.CountScale, v =>
+            {
+                foreach (FmNode n in editorSelection) n.CountScale = Mathf.Clamp(v, 0.5f, 2f);
+                EditorPropertyChanged();
             });
+            DrawEditorFloatField(I18n.Tr("fm_count_rotation"), "fme_crot_" + first.Id, n => n.CountRotation, v =>
+            {
+                foreach (FmNode n in editorSelection) n.CountRotation = Mathf.Clamp(v, -180f, 180f);
+                EditorPropertyChanged();
+            });
+            DrawEditorToggle(I18n.Tr("fm_pressed_count_scale_custom"), first.UsePressedCountScale, v =>
+            {
+                foreach (FmNode n in editorSelection)
+                {
+                    n.UsePressedCountScale = v;
+                    if (v) n.PressedCountScale = n.CountScale;
+                }
+                EditorPropertyChanged();
+            });
+            if (first.UsePressedCountScale)
+                DrawEditorFloatField(I18n.Tr("fm_pressed_count_scale"), "fme_pcs_" + first.Id, n => n.PressedCountScale, v =>
+                {
+                    foreach (FmNode n in editorSelection) n.PressedCountScale = Mathf.Clamp(v, 0.5f, 2f);
+                    EditorPropertyChanged();
+                });
+            DrawEditorToggle(I18n.Tr("fm_pressed_count_rotation_custom"), first.UsePressedCountRotation, v =>
+            {
+                foreach (FmNode n in editorSelection)
+                {
+                    n.UsePressedCountRotation = v;
+                    if (v) n.PressedCountRotation = n.CountRotation;
+                }
+                EditorPropertyChanged();
+            });
+            if (first.UsePressedCountRotation)
+                DrawEditorFloatField(I18n.Tr("fm_pressed_count_rotation"), "fme_pcr_" + first.Id, n => n.PressedCountRotation, v =>
+                {
+                    foreach (FmNode n in editorSelection) n.PressedCountRotation = Mathf.Clamp(v, -180f, 180f);
+                    EditorPropertyChanged();
+                });
+            DrawEditorToggle(I18n.Tr("fm_pressed_count_offset_custom"), first.UsePressedCountOffset, v =>
+            {
+                foreach (FmNode n in editorSelection) n.UsePressedCountOffset = v;
+                EditorPropertyChanged();
+            });
+            if (first.UsePressedCountOffset)
+            {
+                DrawEditorFloatField(I18n.Tr("fm_pressed_count_offset_x"), "fme_pcox_" + first.Id, n => n.PressedCountOffsetX, v =>
+                {
+                    foreach (FmNode n in editorSelection) n.PressedCountOffsetX = Mathf.Clamp(v, -200f, 200f);
+                    EditorPropertyChanged();
+                });
+                DrawEditorFloatField(I18n.Tr("fm_pressed_count_offset_y"), "fme_pcoy_" + first.Id, n => n.PressedCountOffsetY, v =>
+                {
+                    foreach (FmNode n in editorSelection) n.PressedCountOffsetY = Mathf.Clamp(v, -200f, 200f);
+                    EditorPropertyChanged();
+                });
+            }
+            DrawEditorToggle(I18n.Tr("fm_hide_count"), first.HideCount, v => { foreach (FmNode n in editorSelection) n.HideCount = v; });
+            DrawEditorToggle(I18n.Tr("fm_count_show_while_pressed"), first.CountShowWhilePressed, v => { foreach (FmNode n in editorSelection) n.CountShowWhilePressed = v; });
+            GUILayout.EndVertical();
         }
 
         private void DrawEditorFontStyle(FmNode first)
@@ -5439,7 +5451,8 @@ namespace JipperKeyViewer.KeyViewer
         /// 丢失改动。共有十五处正是这个缺口（八处节点文字样式浮点，外加按压动画时长与六个雨滴/
         /// 鬼雨几何字段），而它们周边的同类字段全都发了通知；这些控件看起来像坏的。
         /// </summary>
-        private void DrawEditorFloatField(string label, string ctrl, Func<FmNode, float> get, Action<float> apply, string helpKey = null, FmNode basis = null)
+        private void DrawEditorFloatField(string label, string ctrl, Func<FmNode, float> get, Action<float> apply,
+            string helpKey = null, FmNode basis = null)
         {
             GUILayout.BeginHorizontal();
             GUILayout.Label(label, EditorFieldLabelWidth);
@@ -5501,9 +5514,11 @@ namespace JipperKeyViewer.KeyViewer
             // 每帧数次完整重建。"R" 已消除当初促成「只比文本」的四舍五入问题，现在比较数值既
             // 安全、也正是掐断这个循环的手段。混合态下 v0 只是某个节点的值，故提交了输入就施加。
             string stripped = text.Replace("—", "").Trim();
-            if (stripped != seed && float.TryParse(stripped, out float parsed) && IsFiniteFloat(parsed)
-                && (mixed || Math.Abs(parsed - v0) > 0.001f))
-                apply(parsed);
+            if (stripped != seed && float.TryParse(stripped, out float parsed) && IsFiniteFloat(parsed))
+            {
+                if (mixed || Math.Abs(parsed - v0) > 0.001f)
+                    apply(parsed);
+            }
             GUILayout.EndHorizontal();
             DrawEditorHelpBox(helpKey);
         }

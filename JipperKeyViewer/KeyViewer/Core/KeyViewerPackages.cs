@@ -27,6 +27,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using Newtonsoft.Json;
 using UnityEngine;
 
@@ -65,16 +66,8 @@ namespace JipperKeyViewer.KeyViewer
         // .jkv 是用户提供的 ZIP，无限制的条目数/展开体积会造成磁盘耗尽和 zip bomb。限制对图片/
         // 视频布局较宽松，但不是无限。
         private const long MaxPackageFileBytes = 512L * 1024L * 1024L;
-        // Import and export both run SYNCHRONOUSLY inside one IMGUI callback on the main thread:
-        // read zip, decompress, write to disk, then rebuild the whole overlay. A 2 GB expanded
-        // package is therefore minutes of hard freeze — the game shows "not responding", the
-        // watchdog may kill it, and nothing can be cancelled or saved meanwhile. 512 MB is still
-        // ~10x a realistic image/video layout and bounds the freeze to a few seconds. Export keeps
-        // the same bound so a package can always be re-imported.
-        // 导入与导出都在**一个** IMGUI 回调里于主线程同步执行：读 zip、解压、落盘、再重建整层
-        // 覆盖层。因此 2 GB 展开体积意味着数分钟的硬冻结——游戏显示"未响应"，看门狗可能杀掉进程，
-        // 期间无法取消也无法保存。512 MB 仍是一个真实图片/视频布局的约 10 倍，把冻结限制在数秒。
-        // 导出用同一上限，保证导出的包总能被重新导入。
+        // Both directions share the expanded byte limit, enforced as data is copied.
+        // 导入和导出共用展开上限，并在拷贝时实时统计。
         private const long MaxPackageExpandedBytes = 512L * 1024L * 1024L;
         private const long MaxPackageEntryBytes = 512L * 1024L * 1024L;
         private const long MaxPackageSettingsBytes = 32L * 1024L * 1024L;
@@ -84,13 +77,15 @@ namespace JipperKeyViewer.KeyViewer
         private const int MaxPackageNodes = 4096;
         private const int MaxPackageGroups = 64;
 
-        private sealed class PackageImportTransaction
+        private sealed class PackageImportTransaction : IDisposable
         {
             private sealed class StagedFile
             {
                 public string StagedPath;
                 public string FinalPath;
                 public string FinalDirectory;
+                public string FinalRoot;
+                public bool IsFont;
             }
 
             private readonly string stagingRoot;
@@ -110,33 +105,29 @@ namespace JipperKeyViewer.KeyViewer
             /// 可以随意填的元数据。真正落盘的总字节数此前无人限制。
             /// </summary>
             private long totalExpandedBytes;
+            private byte[] copyBuffer;
             private string profilePath;
 
-            /// <summary>How many entries this import staged under `fonts/`. The font registry lives in
-            /// fontList and is only ever rebuilt by ScanCustomFonts, whose other call site
-            /// (TryLoadResources) returns early once the overlay exists — so without an explicit
-            /// rescan after the import, a profile that selects "Custom: <name>" from the package
-            /// resolves to no entry at all and silently renders in the FontIndex 0 fallback face until
-            /// the game is restarted. Counted here (rather than guessed from the archive) so the
-            /// rescan runs only when this import really did add font files; an import that brought
-            /// none must not bake atlases. /
-            /// 本次导入在 `fonts/` 下落盘的条目数。字体注册表位于 fontList，只由 ScanCustomFonts
-            /// 重建，而它的另一个调用点（TryLoadResources）在覆盖层存在后就提前返回——因此若导入后
-            /// 不显式重扫，选中包内 "Custom: <名称>" 的配置会解析不到任何条目，并以 FontIndex 0 的
-            /// 回退字面静默渲染，直到重启游戏。在此计数（而非从归档猜测），使重扫只在本次导入**确实**
-            /// 添加了字体文件时执行；没带字体的导入绝不能烘焙图集。</summary>
-            public int StagedFontCount { get; private set; }
+            /// <summary>New font files actually installed; locally kept files do not require a rescan.
+            /// / 实际安装的新字体数量，不含保留的本地同名文件。</summary>
+            public int InstalledFontCount { get; private set; }
 
-            public PackageImportTransaction()
+            public PackageImportTransaction() : this(Loader.ResolveModPath()) { }
+
+            public PackageImportTransaction(string modPath, long textBytes = 0)
             {
-                string modPath = Loader.ResolveModPath();
                 if (string.IsNullOrEmpty(modPath)) throw new InvalidOperationException("Mod path is unavailable");
+                totalExpandedBytes = textBytes;
                 stagingRoot = Path.Combine(modPath, ".jkv-staging", Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(stagingRoot);
             }
 
             public void Stage(ZipArchiveEntry entry, string category, string finalRoot, string prefix)
+                => StageEntry(entry, category, finalRoot, prefix, CancellationToken.None);
+
+            public void StageEntry(ZipArchiveEntry entry, string category, string finalRoot, string prefix, CancellationToken cancellation)
             {
+                cancellation.ThrowIfCancellationRequested();
                 string relative = GetSafePackageRelativePath(entry.FullName, prefix);
                 string finalPath = GetSafePackageTargetPath(finalRoot, relative);
                 string targetKey = finalPath;
@@ -157,45 +148,36 @@ namespace JipperKeyViewer.KeyViewer
                 // 声明 1 字节、随后膨胀到数百 MB 的条目能通过 ValidatePackage 的每一项检查，
                 // 仍会被同步写入磁盘（主线程硬冻结），再 move 进 CustomImages\。
                 // KvImageLoader 的 16 MB / 4096x4096 只在**加载**时生效，救不了这次落盘。
-                long written = 0;
-                byte[] buffer = new byte[64 * 1024];
+                // Staging is sequential; reuse one buffer for the entire transaction.
+                byte[] buffer = copyBuffer ?? (copyBuffer = new byte[64 * 1024]);
                 using (Stream source = entry.Open())
                 using (FileStream target = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    int read;
-                    while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
-                    {
-                        written += read;
-                        if (written > MaxPackageEntryBytes)
-                            throw new InvalidDataException(
-                                $"Package entry expands beyond the safety limit: {entry.FullName}");
-                        totalExpandedBytes += read;
-                        if (totalExpandedBytes > MaxPackageExpandedBytes)
-                            throw new InvalidDataException(
-                                "Package expands beyond the total safety limit");
-                        target.Write(buffer, 0, read);
-                    }
-                }
+                    CopyPackageBytes(source, target, buffer, MaxPackageEntryBytes,
+                        MaxPackageExpandedBytes, ref totalExpandedBytes, cancellation);
 
-                if (string.Equals(category, "fonts", StringComparison.OrdinalIgnoreCase))
-                    StagedFontCount++;
                 stagedFiles.Add(new StagedFile
                 {
                     StagedPath = stagedPath,
                     FinalPath = finalPath,
-                    FinalDirectory = Path.GetDirectoryName(finalPath)
+                    FinalDirectory = Path.GetDirectoryName(finalPath),
+                    FinalRoot = finalRoot,
+                    IsFont = string.Equals(category, "fonts", StringComparison.OrdinalIgnoreCase)
                 });
             }
 
-            public void TrackProfile(string path)
+            public void CommitProfile(string path, string contents)
             {
-                if (File.Exists(path)) throw new IOException("Profile target already exists");
-                profilePath = Path.GetFullPath(path);
+                if (profilePath != null) throw new InvalidOperationException("The transaction already committed a profile");
+                string fullPath = Path.GetFullPath(path);
                 // Snapshot whether a .corrupt backup for this name already exists. A failed import
                 // must not delete the user's own safety copy.
                 // 记录该名字下是否已存在 .corrupt 备份。失败的导入绝不能删掉用户自己的安全副本。
-                try { corruptBackupIsOurs = !File.Exists(profilePath + ".corrupt"); }
-                catch (Exception) { corruptBackupIsOurs = true; }
+                corruptBackupIsOurs = !File.Exists(fullPath + ".corrupt");
+                // The final move must not replace a file created after the name was chosen.
+                // Record ownership only after that move succeeds, so rollback cannot delete it.
+                // 最终移动不得覆盖并发创建的同名文件；移动成功后才登记归属，避免回滚误删。
+                WriteProfileText(fullPath, contents, replaceExisting: false);
+                profilePath = fullPath;
             }
 
             /// <summary>Targets that already existed locally and were therefore NOT overwritten.
@@ -212,6 +194,9 @@ namespace JipperKeyViewer.KeyViewer
                 for (int i = 0; i < stagedFiles.Count; i++)
                 {
                     StagedFile file = stagedFiles[i];
+                    // Recheck after staging as well: the destination directory may have been
+                    // replaced by a link while the archive was being extracted.
+                    GetSafePackageTargetPath(file.FinalRoot, Path.GetFileName(file.FinalPath));
                     // Local files win. Stage every entry anyway, so a local file that disappears
                     // before commit still has a valid staged fallback. / 本地同名文件优先；仍然先
                     // 暂存每个条目，若本地文件在提交前消失仍有有效备份。
@@ -223,6 +208,7 @@ namespace JipperKeyViewer.KeyViewer
                     EnsureDirectory(file.FinalDirectory);
                     File.Move(file.StagedPath, file.FinalPath);
                     committedFiles.Add(file.FinalPath);
+                    if (file.IsFont) InstalledFontCount++;
                 }
             }
 
@@ -345,7 +331,38 @@ namespace JipperKeyViewer.KeyViewer
 
         /// <summary>Export the named profile (plus its assets) into ModPath\Packages\. / 把指定配置
         /// （连同资源）导出到 ModPath\Packages\。</summary>
-        private string ExportProfilePackage(string profileName)
+        private void BeginPackageExport(string profileName)
+            => BeginPackageExportCore(profileName, CanvasWidth, Screen.width, Screen.height);
+
+        private void BeginPackageExportCore(string profileName, float canvasWidth, int screenWidth, int screenHeight)
+        {
+            if (IsPackageBusy) return;
+            PackageExportPlan plan;
+            try { plan = PreparePackageExport(profileName, canvasWidth, screenWidth, screenHeight); }
+            catch (Exception e)
+            {
+                Loader.Error($"KeyViewer: could not prepare package export: {e.Message}");
+                plan = null;
+            }
+            if (plan == null) { packageMessage = I18n.Tr("pkg_err_export"); return; }
+            StartPackageJob(token => WritePackageArchive(plan, token), archive =>
+            {
+                archive.Publish();
+                return string.Format(I18n.Tr("pkg_exported"), Path.GetFileName(plan.OutputPath));
+            }, "pkg_err_export");
+        }
+
+        private sealed class PackageExportPlan
+        {
+            public string OutputPath;
+            public string SettingsJson;
+            public string InfoJson;
+            public Dictionary<string, string> Assets;
+            public string FontFile;
+            public long TextBytes;
+        }
+
+        private PackageExportPlan PreparePackageExport(string profileName, float canvasWidth, int screenWidth, int screenHeight)
         {
             // Make sure the file on disk matches what is in memory before archiving it — exporting a
             // profile whose last edit is still in the debounced save buffer would ship a stale
@@ -404,20 +421,9 @@ namespace JipperKeyViewer.KeyViewer
             // 并收集待打包文件。改动只作用于「反序列化出的副本」，绝不作用于 Settings.Data——改
             // 实时设置会让用户一按导出，正在运行的覆盖层就指向空。
             Dictionary<string, string> assets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            List<FmNode> nodes = data.CustomNodes;
             try
             {
-                if (nodes != null)
-                {
-                    for (int i = 0; i < nodes.Count; i++)
-                    {
-                        FmNode n = nodes[i];
-                        if (n == null) continue;
-                        n.ImagePath = CollectAsset(n.ImagePath, assets);
-                        n.ImagePathPressed = CollectAsset(n.ImagePathPressed, assets);
-                        n.VideoPath = CollectAsset(n.VideoPath, assets);
-                    }
-                }
+                CollectPackageAssets(data, assets);
             }
             catch (Exception e)
             {
@@ -437,9 +443,10 @@ namespace JipperKeyViewer.KeyViewer
                 && data.FontIndex >= 0 && data.FontIndex < fontList.Count)
                 fontSelection = fontList[data.FontIndex].name; // legacy profiles that never stored FontName / 从未写过 FontName 的旧配置
             string fontFile = FindCustomFontFile(fontSelection);
+            if (fontFile != null) data.FontName = fontSelection;
             string settingsJson;
             string infoJson;
-            try
+            long expandedBytes;
             {
                 settingsJson = JsonConvert.SerializeObject(data, ProfileData.ProfileSerializer);
                 // The limit is in BYTES (MaxPackageSettingsBytes, and the read side at Import
@@ -458,99 +465,108 @@ namespace JipperKeyViewer.KeyViewer
                 {
                     Name = profileName,
                     ModVersion = typeof(KeyViewer).Assembly.GetName().Version?.ToString() ?? "",
-                    CanvasWidth = CanvasWidth,
-                    ScreenWidth = Screen.width,
-                    ScreenHeight = Screen.height,
+                    CanvasWidth = canvasWidth,
+                    ScreenWidth = screenWidth,
+                    ScreenHeight = screenHeight,
                     ExportedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
                 };
                 infoJson = JsonConvert.SerializeObject(info, Formatting.Indented);
-                long expandedBytes = settingsBytes + System.Text.Encoding.UTF8.GetByteCount(infoJson);
+                expandedBytes = settingsBytes + Encoding.UTF8.GetByteCount(infoJson);
                 int entryCount = 2 + assets.Count + (fontFile == null ? 0 : 1);
                 if (entryCount > MaxPackageEntries) throw new InvalidDataException("Profile package has too many entries");
-                foreach (string source in assets.Values)
-                {
-                    long length = new FileInfo(source).Length;
-                    if (length > MaxPackageEntryBytes) throw new InvalidDataException($"Asset is too large to package: {source}");
-                    if (length > MaxPackageExpandedBytes - expandedBytes) throw new InvalidDataException("Package expanded size exceeds the safety limit");
-                    expandedBytes += length;
-                }
-                if (fontFile != null)
-                {
-                    long length = new FileInfo(fontFile).Length;
-                    if (length > MaxPackageEntryBytes) throw new InvalidDataException($"Font is too large to package: {fontFile}");
-                    if (length > MaxPackageExpandedBytes - expandedBytes) throw new InvalidDataException("Package expanded size exceeds the safety limit");
-                }
-            }
-            catch (Exception e)
-            {
-                Loader.Error($"KeyViewer: package size validation failed: {e.Message}");
-                return null;
             }
 
-            string packagesDir = PackagesDir;
-            string safe = SanitizeFileName(profileName);
-            string outputPath = Path.Combine(packagesDir, safe + PackageExtension);
-            // Overwriting an existing package is the intent (re-export after a tweak), but a
-            // half-written archive from a failed export must not survive as a "valid" package, so
-            // build into a temp file and move it into place only on success. / 覆盖已有包是预期行为
-            //（改完再导出），但失败导出留下的半截归档不能当成「有效包」留存，故先写临时文件，成功
-            // 后才移动到目标位置。
-            string tempPath = outputPath + ".tmp";
+            return new PackageExportPlan
+            {
+                OutputPath = Path.Combine(PackagesDir, SanitizeFileName(profileName) + PackageExtension),
+                SettingsJson = settingsJson,
+                InfoJson = infoJson,
+                Assets = assets,
+                FontFile = fontFile,
+                TextBytes = expandedBytes
+            };
+        }
+
+        private static PreparedPackageExport WritePackageArchive(PackageExportPlan plan, CancellationToken cancellation)
+        {
+            string tempPath = plan.OutputPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            var result = new PreparedPackageExport(tempPath, plan.OutputPath);
             try
             {
-                Directory.CreateDirectory(packagesDir);
-                if (File.Exists(tempPath)) File.Delete(tempPath);
+                cancellation.ThrowIfCancellationRequested();
+                Directory.CreateDirectory(Path.GetDirectoryName(tempPath));
+                long total = plan.TextBytes;
                 using (FileStream stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
                 using (ZipArchive archive = new ZipArchive(stream, ZipArchiveMode.Create))
                 {
-                    WriteEntry(archive, PackageSettingsEntry, settingsJson);
-                    WriteEntry(archive, PackageInfoEntry, infoJson);
-                    foreach (KeyValuePair<string, string> pair in assets)
-                        WriteFileEntry(archive, PackageAssetsPrefix + pair.Key, pair.Value);
-                    if (fontFile != null)
-                        WriteFileEntry(archive, PackageFontsPrefix + Path.GetFileName(fontFile), fontFile);
+                    WriteEntry(archive, PackageSettingsEntry, plan.SettingsJson);
+                    cancellation.ThrowIfCancellationRequested();
+                    WriteEntry(archive, PackageInfoEntry, plan.InfoJson);
+                    byte[] buffer = plan.Assets.Count != 0 || plan.FontFile != null ? new byte[64 * 1024] : null;
+                    foreach (KeyValuePair<string, string> pair in plan.Assets)
+                        WriteFileEntry(archive, PackageAssetsPrefix + pair.Key, pair.Value, buffer, ref total, cancellation);
+                    if (plan.FontFile != null)
+                        WriteFileEntry(archive, PackageFontsPrefix + Path.GetFileName(plan.FontFile), plan.FontFile, buffer, ref total, cancellation);
                 }
                 if (new FileInfo(tempPath).Length > MaxPackageFileBytes)
                     throw new InvalidDataException($"Package file exceeds {MaxPackageFileBytes} bytes");
-                // Publish WITHOUT the delete-then-move anti-pattern: the old code deleted the
-                // previous package BEFORE the move, so a failed move lost BOTH the old and the new
-                // archive — the exact pattern WriteAllTextSafe was changed away from in round 39.
-                // Prefer File.Replace (one-swap publish), plain Move when there is no previous
-                // file, and only degrade to delete+move where File.Replace is unimplemented
-                // (Mono/Wine/Proton, exFAT — round 39's ladder). Any other failure keeps the old
-                // package in place: the catch below then removes only the temp file.
-                // 发布时不再用「先删后移」反模式：旧代码在移动**之前**就删掉了旧包，移动一旦
-                // 失败就新旧两个归档一起丢——正是第 39 轮 WriteAllTextSafe 改掉的那个形态。
-                // 优先 File.Replace（一次交换完成发布），没有旧文件时直接 Move，仅在
-                // File.Replace 未实现的平台（Mono/Wine/Proton、exFAT——第 39 轮的阶梯）降级为
-                // 先删后移。其它任何失败都保留旧包：下方 catch 只清理临时文件。
-                if (File.Exists(outputPath))
+                cancellation.ThrowIfCancellationRequested();
+                return result;
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
+        }
+
+        private sealed class PreparedPackageExport : IDisposable
+        {
+            private readonly string tempPath;
+            private readonly string outputPath;
+
+            public PreparedPackageExport(string tempPath, string outputPath)
+            {
+                this.tempPath = tempPath;
+                this.outputPath = outputPath;
+            }
+
+            public void Publish()
+            {
+                if (!File.Exists(outputPath)) File.Move(tempPath, outputPath);
+                else
                 {
                     try { File.Replace(tempPath, outputPath, null); }
-                    catch (PlatformNotSupportedException)
-                    {
-                        // Mirror WriteAllTextSafe's round-39 downgrade EXACTLY: copy over the
-                        // target (never a "no file at this path" moment), then delete the temp.
-                        // The delete-then-move form previously here re-opened the both-packages-
-                        // lost window on Mono/Wine/Proton, where Replace throws PNSE on every
-                        // call — a failed Move after the Delete lost the old and the new archive
-                        // together. / 与 WriteAllTextSafe 第 39 轮的降级**完全一致**：覆写复制
-                        //（不存在「该路径上没有任何文件」的时刻），再删临时文件。此前这里的
-                        // 先删后移形态，在 Replace 每次都抛 PNSE 的 Mono/Wine/Proton 上，恰好
-                        // 让「移动失败 → 新旧两个归档一起丢」的窗口在每次重导出时重新打开。
-                        File.Copy(tempPath, outputPath, true);
-                        try { File.Delete(tempPath); } catch { }
-                    }
+                    catch (PlatformNotSupportedException) { File.Copy(tempPath, outputPath, true); }
                 }
-                else File.Move(tempPath, outputPath);
             }
-            catch (Exception e)
+
+            public void Dispose() { try { File.Delete(tempPath); } catch { } }
+        }
+
+        private static void CollectPackageAssets(ProfileData data, Dictionary<string, string> assets)
+        {
+            void CollectRainSprites(List<RainSpriteConfig> sprites)
             {
-                Loader.Error($"KeyViewer: package export failed: {e.Message}");
-                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
-                return null;
+                if (sprites == null) return;
+                foreach (RainSpriteConfig sprite in sprites)
+                    if (sprite != null) sprite.Path = CollectAsset(sprite.Path, assets);
             }
-            return outputPath;
+
+            // Include saved styles even when their switches are off: they can be enabled later.
+            // 开关暂时关闭的样式也打包，避免接收方重新启用时丢图。
+            data.OutlineImagePath = CollectAsset(data.OutlineImagePath, assets);
+            CollectRainSprites(data.RainSprites);
+            if (data.CustomNodes == null) return;
+            foreach (FmNode node in data.CustomNodes)
+            {
+                if (node == null) continue;
+                node.ImagePath = CollectAsset(node.ImagePath, assets);
+                node.ImagePathPressed = CollectAsset(node.ImagePathPressed, assets);
+                node.VideoPath = CollectAsset(node.VideoPath, assets);
+                node.OutlineImagePath = CollectAsset(node.OutlineImagePath, assets);
+                CollectRainSprites(node.RainSprites);
+            }
         }
 
         /// <summary>Rewrite one asset reference to its bare file name and register the source file.
@@ -650,20 +666,36 @@ namespace JipperKeyViewer.KeyViewer
                 w.Write(content ?? "");
         }
 
-        private static void WriteFileEntry(ZipArchive archive, string name, string sourcePath)
+        private static void WriteFileEntry(ZipArchive archive, string name, string sourcePath,
+            byte[] buffer, ref long total, CancellationToken cancellation)
         {
-            // Previously a silent `return` when the file was gone. The export then SUCCEEDED with a
-            // profile whose asset reference had already been rewritten to the bare file name — the
-            // recipient gets a layout pointing at a resource that does not exist, and the exporter
-            // is never told. It also made the entry/size limits disagree with what was written.
-            // 此前文件消失时静默 `return`：导出照样**成功**，而资源引用已被改写成裸文件名——接收方
-            // 拿到一份指向不存在资源的布局，导出方却毫不知情。还会让条目数/体积闸门与实际写入不一致。
-            if (!File.Exists(sourcePath))
-                throw new FileNotFoundException($"Cannot bundle '{name}': '{sourcePath}' no longer exists", sourcePath);
-            ZipArchiveEntry entry = archive.CreateEntry(name, System.IO.Compression.CompressionLevel.Optimal);
-            using (Stream target = entry.Open())
+            cancellation.ThrowIfCancellationRequested();
             using (FileStream source = File.OpenRead(sourcePath))
-                source.CopyTo(target);
+            {
+                if (source.Length > MaxPackageEntryBytes || source.Length > MaxPackageExpandedBytes - total)
+                    throw new InvalidDataException($"Resource exceeds the remaining package budget: {name}");
+                ZipArchiveEntry entry = archive.CreateEntry(name, System.IO.Compression.CompressionLevel.Optimal);
+                using (Stream target = entry.Open())
+                    CopyPackageBytes(source, target, buffer, MaxPackageEntryBytes, MaxPackageExpandedBytes, ref total, cancellation);
+            }
+        }
+
+        private static void CopyPackageBytes(Stream source, Stream target, byte[] buffer, long entryLimit,
+            long totalLimit, ref long total, CancellationToken cancellation)
+        {
+            long written = 0;
+            while (true)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                int read = source.Read(buffer, 0, buffer.Length);
+                if (read == 0) break;
+                if (read > entryLimit - written || read > totalLimit - total)
+                    throw new InvalidDataException("Package expands beyond the safety limit");
+                cancellation.ThrowIfCancellationRequested();
+                target.Write(buffer, 0, read);
+                written += read;
+                total += read;
+            }
         }
 
         /// <summary>Every package currently in ModPath\Packages\, newest first. / ModPath\Packages\ 下
@@ -674,14 +706,9 @@ namespace JipperKeyViewer.KeyViewer
             try
             {
                 if (!Directory.Exists(PackagesDir)) return result;
-                foreach (string f in Directory.GetFiles(PackagesDir, "*" + PackageExtension))
-                    result.Add(Path.GetFileNameWithoutExtension(f));
-                // Newest first: a freshly exported package is what the user almost always wants to
-                // import next (round-tripping their own layout). / 最新在前：刚导出的包通常就是用户
-                // 接下来要导入的那个（自己来回验证布局）。
-                result.Sort((a, b) =>
-                    File.GetLastWriteTimeUtc(Path.Combine(PackagesDir, b + PackageExtension))
-                        .CompareTo(File.GetLastWriteTimeUtc(Path.Combine(PackagesDir, a + PackageExtension))));
+                foreach (FileInfo file in new DirectoryInfo(PackagesDir).EnumerateFiles("*" + PackageExtension)
+                    .OrderByDescending(f => f.LastWriteTimeUtc).ThenBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
+                    result.Add(Path.GetFileNameWithoutExtension(file.Name));
             }
             catch (Exception e)
             {
@@ -690,55 +717,55 @@ namespace JipperKeyViewer.KeyViewer
             return result;
         }
 
-        /// <summary>Import a package as a NEW profile (never overwriting the current one) and switch
-        /// to it. Assets are staged and committed only after the archive/profile validates; a failed
-        /// activation rolls back the new files and metadata. / 把包导入为新配置并切换。资源先暂存，
-        /// 只有归档和 Profile 验证通过后才提交；激活失败会回滚新文件和元数据。</summary>
-        private bool ImportProfilePackage(string packageName, out string message)
+        /// <summary>Prepare a package in the background, then install and activate it on the game thread.
+        /// / 后台准备配置包，再在游戏线程安装资源和激活配置。</summary>
+        private void BeginPackageImport(string packageName)
         {
-            message = null;
-            string packagePath = Path.Combine(PackagesDir, packageName + PackageExtension);
-            if (!File.Exists(packagePath))
+            if (IsPackageBusy) return;
+            if (metadataLoadError != null)
             {
-                message = I18n.Tr("pkg_err_missing");
-                return false;
+                packageMessage = string.Format(I18n.Tr("pkg_err_failed"), metadataLoadError);
+                return;
             }
+            string modPath = Loader.ResolveModPath();
+            string packagePath = Path.Combine(PackagesDir, packageName + PackageExtension);
+            var settingsAtStart = Settings;
+            var dataAtStart = Settings.Data;
+            string profileAtStart = Settings.CurrentProfile;
+            StartPackageJob(token => PreparePackageImport(packagePath, modPath, token), pending =>
+            {
+                if (!ReferenceEquals(Settings, settingsAtStart) || !ReferenceEquals(Settings.Data, dataAtStart)
+                    || Settings.CurrentProfile != profileAtStart || Loader.ResolveModPath() != modPath)
+                    return I18n.Tr("pkg_profile_changed");
+                return ApplyPackageImport(packageName, pending);
+            }, "pkg_err_failed");
+        }
 
-            string[] previousNames = Settings.ProfileNames == null
-                ? Array.Empty<string>() : (string[])Settings.ProfileNames.Clone();
-            string previousCurrent = Settings.CurrentProfile;
-            // The third snapshot the DmNote importer already takes (KeyViewerDmNoteImport.cs:192).
-            // Without it, a compound storage fault can leave the NEW profile's ProfileData in memory
-            // under the OLD profile's name: SwitchProfile's own rollback restores the name and then
-            // re-loads the old profile, but if THAT load fails (the same unwritable-folder fault
-            // surfacing a second time) Settings.Data keeps the import's layout. This rollback then
-            // restores the names and deletes the imported .json — and the next SaveSettings, which
-            // runs on every scene load, writes that layout into the user's real profile.
-            // 第三个快照，DmNote 导入器早已具备（KeyViewerDmNoteImport.cs:192）。缺了它，一次复合
-            // 存储故障会让**新**配置的 ProfileData 留在内存里、顶着**旧**配置的名字：SwitchProfile
-            // 自身的回滚先还原名字再重新加载旧配置，但若那次加载也失败（同一个目录不可写的故障
-            // 第二次现身），Settings.Data 就仍是导入包里的布局。随后本回滚还原名字并删除导入的
-            // .json——而每次场景加载都会跑的 SaveSettings，会把那份布局写进用户真正的配置里。
-            ProfileData previousData = Settings.Data;
-            bool metadataChanged = false;
-            bool success = false;
+        private sealed class PreparedPackageImport : IDisposable
+        {
+            public ProfileData Data;
+            public KvPackageInfo Info;
+            public PackageImportTransaction Transaction;
+            public List<string> Warnings;
+            public void Dispose() => Transaction.Dispose();
+        }
+
+        private static PreparedPackageImport PreparePackageImport(string packagePath, string modPath, CancellationToken cancellation)
+        {
             PackageImportTransaction transaction = null;
             try
             {
-                FileInfo packageInfo = new FileInfo(packagePath);
-                if (packageInfo.Length > MaxPackageFileBytes)
-                    throw new InvalidDataException($"Package file exceeds {MaxPackageFileBytes} bytes");
-
-                ProfileData imported;
-                KvPackageInfo info;
+                cancellation.ThrowIfCancellationRequested();
                 using (FileStream stream = File.OpenRead(packagePath))
-                using (ZipArchive archive = new ZipArchive(stream, ZipArchiveMode.Read))
                 {
+                    if (stream.Length > MaxPackageFileBytes)
+                        throw new InvalidDataException($"Package file exceeds {MaxPackageFileBytes} bytes");
+                    using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
                     ValidatePackageArchive(archive);
                     ZipArchiveEntry settingsEntry = archive.Entries.FirstOrDefault(e =>
                         string.Equals((e.FullName ?? "").Replace('\\', '/'), PackageSettingsEntry, StringComparison.OrdinalIgnoreCase));
                     if (settingsEntry == null) throw new InvalidDataException("Package settings.json is missing");
-                    string json = ReadPackageEntryText(settingsEntry, MaxPackageSettingsBytes);
+                    string json = ReadPackageEntryTextCore(settingsEntry, MaxPackageSettingsBytes, cancellation, out long settingsBytes);
                     // Root-object property, not a substring: a truncated settings.json that merely
                     // contains the literal "Count" somewhere (a node label, a path) passed this gate,
                     // and PopulateObject then left the CONSTRUCTOR defaults in place — a silently
@@ -751,9 +778,11 @@ namespace JipperKeyViewer.KeyViewer
                     if (!HasRootProperty(json, "Count"))
                         throw new InvalidDataException("Package settings has no Count field");
 
-                    imported = new ProfileData();
+                    // Detached DTO and value-type fields only. Unity objects are touched at apply.
+                    var imported = new ProfileData();
                     JsonConvert.PopulateObject(json, imported, ProfileData.ProfileSerializer);
-                    imported.SyncArraysFromLists();
+                    var warnings = new List<string>();
+                    imported.SyncArraysFromLists(warnings.Add);
                     if (imported.Count == null || imported.Count.Length > MaxKeySlots)
                         throw new InvalidDataException("Package Count array is invalid");
                     if (imported.Count.Length != MaxKeySlots)
@@ -777,57 +806,60 @@ namespace JipperKeyViewer.KeyViewer
                     if (imported.LayerGroups != null && imported.LayerGroups.Count > MaxPackageGroups)
                         throw new InvalidDataException($"Package has {imported.LayerGroups.Count} layer groups (limit {MaxPackageGroups})");
 
-                    info = ReadPackageInfo(archive);
-                    transaction = new PackageImportTransaction();
-                    StagePackageAssets(archive, transaction);
-                    StagePackageFonts(archive, transaction);
+                    // Interpret the original field presence before serialization adds defaults.
+                    // Unknown provenance must be rejected before installing any resource.
+                    RequireProfileMigrationOrigin(imported, HasRootProperty(json, "FullKpsPosition"));
+                    ApplyProfileValueMigrations(imported, HasRootProperty(json, "FullKpsPosition"));
+                    imported.DataVersion = Math.Max(imported.DataVersion, KeyViewerSettings.CurrentVersion);
+                    KvPackageInfo info = ReadPackageInfo(archive, cancellation, out long infoBytes);
+                    transaction = new PackageImportTransaction(modPath, settingsBytes + infoBytes);
+                    StagePackageResources(archive, transaction, modPath, cancellation);
+                    cancellation.ThrowIfCancellationRequested();
+                    return new PreparedPackageImport { Data = imported, Info = info, Transaction = transaction, Warnings = warnings };
                 }
+            }
+            catch
+            {
+                transaction?.Dispose();
+                throw;
+            }
+        }
 
+        private string ApplyPackageImport(string packageName, PreparedPackageImport pending)
+        {
+            var imported = pending.Data;
+            var info = pending.Info;
+            var transaction = pending.Transaction;
+            bool success = false;
+            try
+            {
+                if (metadataLoadError != null) throw new IOException(metadataLoadError);
+                foreach (string warning in pending.Warnings) Loader.Warning(warning);
                 AdaptPackageToResolution(imported, info);
                 string baseName = string.IsNullOrWhiteSpace(info?.Name) ? packageName : info.Name;
-                string newName = null;
-                for (int attempt = 0; attempt < 1000 && newName == null; attempt++)
-                {
-                    string candidate = MakeUniqueProfileName(attempt == 0 ? baseName
-                        : baseName + " (" + (attempt + 1).ToString(CultureInfo.InvariantCulture) + ")");
-                    if (!File.Exists(GetProfilePath(candidate))) newName = candidate;
-                }
-                if (newName == null) throw new IOException("Could not allocate a unique profile name");
+                string newName = MakeUniqueProfileName(baseName);
 
                 imported.SyncListsToArrays();
-                // Do NOT pre-stamp DataVersion. A package exported from a DORMANT v3 profile still
-                // carries DataVersion=3 (ExportProfilePackage copies the file verbatim, unlike
-                // SaveCurrentProfile which bumps it), and stamping it here made LoadProfile's
-                // MigrateFootSlots / v5→v6 flip skip it — reintroducing the very bugs those
-                // load-time repairs exist for: foot-key counters stuck on the old 20-base slots
-                // (reading as zero) and a v5 profile's KPS/Total Y convention locked in wrong. The
-                // bump belongs to SaveCurrentProfile, after the lazy repairs have run.
-                // **不要**预先盖 DataVersion。从**休眠** v3 配置导出的包里仍是 DataVersion=3
-                // （ExportProfilePackage 原样复制文件，不像 SaveCurrentProfile 会提升），
-                // 在这里盖戳会让 LoadProfile 的 MigrateFootSlots / v5→v6 翻转跳过它——正好
-                // 重新引入这些加载时修复要解决的 bug：脚键计数卡在旧的 20 基线槽位（读出来是 0）、
-                // v5 配置的 KPS/Total Y 约定被锁死为错误值。提升属于 SaveCurrentProfile，
-                // 且必须在惰性修复之后。
+                // PreparePackageImport has checked provenance and applied value migrations before
+                // stamping. Do not stamp raw package data here: serializing constructor-added position
+                // fields first would lose the field-presence evidence used by those migrations.
+                // Prepare 已先校验来源、完成值迁移再盖戳；不能在这里先写原始数据再交给加载器猜。
                 Directory.CreateDirectory(ProfileDir);
                 string profilePath = GetProfilePath(newName);
-                transaction.TrackProfile(profilePath);
-                WriteAllTextSafe(profilePath, JsonConvert.SerializeObject(imported, ProfileData.ProfileSerializer));
-
-                // The profile can only resolve assets after they are in their final directories.
+                // Don't publish a profile before its referenced resources are installed.
                 transaction.CommitFiles();
-                // Register any fonts this package just installed, BEFORE SwitchProfile renders the
-                // imported layout: the profile's "Custom: <name>" font selection only resolves against
-                // fontList, and nothing else re-scans CustomFont once the overlay has been built. /
-                // 在 SwitchProfile 渲染导入的布局**之前**注册这个包刚装好的字体：配置里的
-                // 「Custom: <名称>」字体选择只对着 fontList 解析，而覆盖层构建完成后没有任何东西会
-                // 重扫 CustomFont。
-                if (transaction.StagedFontCount > 0) RescanCustomFontsAfterImport();
-                metadataChanged = true;
-                SyncProfilesWithDisk();
-                if (!SwitchProfile(newName)) throw new IOException($"Imported profile '{newName}' could not be activated");
+                transaction.CommitProfile(profilePath, JsonConvert.SerializeObject(imported, ProfileData.ProfileSerializer));
+                ActivateImportedProfile(newName);
 
                 success = true;
-                message = string.Format(I18n.Tr("pkg_imported"), newName);
+                if (transaction.InstalledFontCount > 0)
+                {
+                    // Bake only after activation succeeds, so rollback never leaves an atlas
+                    // registered for a deleted font. Apply the new font to the existing texts.
+                    try { RescanCustomFontsAfterImport(); UpdateAllFonts(); }
+                    catch (Exception e) { Loader.Error($"KeyViewer: could not refresh imported fonts: {e.Message}"); }
+                }
+                string message = string.Format(I18n.Tr("pkg_imported"), newName);
                 if (transaction != null && transaction.SkippedLocalFiles.Count > 0)
                 {
                     // Surface what "local file wins" cost the user, in the dialog itself.
@@ -836,69 +868,26 @@ namespace JipperKeyViewer.KeyViewer
                     message += " " + string.Format(I18n.Tr("pkg_imported_skipped_local"),
                         transaction.SkippedLocalFiles.Count);
                 }
-                return true;
-            }
-            catch (Exception e)
-            {
-                Loader.Error($"KeyViewer: package import failed: {e.Message}");
-                message = string.Format(I18n.Tr("pkg_err_failed"), e.Message);
-                return false;
+                return message;
             }
             finally
             {
-                if (!success)
-                {
-                    if (metadataChanged)
-                    {
-                        Settings.ProfileNames = previousNames;
-                        Settings.CurrentProfile = previousCurrent;
-                        // See the snapshot's note: restoring the names without the data would leave
-                        // the deleted import's layout in memory under the user's real profile name,
-                        // ready for the next SaveSettings to persist. Guarded because this runs in
-                        // a finally block — an exception here would mask the original failure.
-                        // 见快照处的说明：只还原名字而不还原数据，会让**已被删除**的导入包布局留在
-                        // 内存里、顶着用户真实配置的名字，等着下一次 SaveSettings 落盘。放在 try
-                        // 里是因为这里位于 finally 块——此处抛出只会掩盖原始异常。
-                        if (!ReferenceEquals(Settings.Data, previousData))
-                        {
-                            try { Settings.Data = previousData; }
-                            catch (Exception dataError)
-                            {
-                                Loader.Error($"KeyViewer: could not restore the previous profile "
-                                    + $"data after a failed import: {dataError.Message}");
-                            }
-                        }
-                        // Swallowing this hid a real broken state: the rollback deletes the imported
-                        // profile, so a failed meta write leaves settings.json naming a file that no
-                        // longer exists — and the next launch takes the "Profile not found" path.
-                        // Report it and raise the banner rather than leaving the chain silent.
-                        // 吞掉它会掩盖一种真实的损坏状态：回滚删除了导入的配置，而 meta 写失败会让
-                        // settings.json 指着一个已不存在的文件——下次启动就走「Profile not found」
-                        // 分支。现上报并显示横幅，不再让这条链静默。
-                        try { SaveMetaOnly(); }
-                        catch (Exception metaError)
-                        {
-                            Loader.Error($"KeyViewer: could not restore the profile list after a failed import: {metaError.Message}");
-                            lastSaveError = metaError.Message;
-                        }
-                    }
-                    transaction?.Rollback();
-                }
-                transaction?.Dispose();
+                if (!success) transaction.Rollback();
             }
         }
 
-        private static KvPackageInfo ReadPackageInfo(ZipArchive archive)
+        private static KvPackageInfo ReadPackageInfo(ZipArchive archive, CancellationToken cancellation, out long bytesRead)
         {
+            bytesRead = 0;
             try
             {
                 ZipArchiveEntry entry = archive.Entries.FirstOrDefault(e =>
                     string.Equals((e.FullName ?? "").Replace('\\', '/'), PackageInfoEntry, StringComparison.OrdinalIgnoreCase));
                 if (entry == null) return null;
-                string json = ReadPackageEntryText(entry, 256L * 1024L);
+                string json = ReadPackageEntryTextCore(entry, 256L * 1024L, cancellation, out bytesRead);
                 return JsonConvert.DeserializeObject<KvPackageInfo>(json);
             }
-            catch (Exception)
+            catch (Exception e) when (!(e is OperationCanceledException))
             {
                 // A malformed info entry is not a reason to reject a package whose settings parsed —
                 // the import just loses resolution adaptation. / 信息条目损坏不应让设置已解析成功的
@@ -1015,23 +1004,24 @@ namespace JipperKeyViewer.KeyViewer
             if (!target.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"Package entry escapes its target directory: {relative}");
 
-            // The prefix check above is LEXICAL — it cannot see that a folder already on disk is a
-            // junction/symlink pointing somewhere else, so a pre-planted link under CustomImages\
-            // would make every write land outside the mod folder. ZipArchive cannot create such a
-            // link itself, but one that is already there defeats the check. / 上述前缀检查只是
-            // **词法**的：它看不见磁盘上已存在的目录其实是 junction/符号链接，于是预先放置在
-            // CustomImages\ 下的链接会让每次写入都落到 Mod 目录之外。ZipArchive 自身无法创建
-            // 这种链接，但已经存在的就足以让检查失效。
-            try
+            // Checking the file alone misses a linked CustomImages/CustomFonts root (including
+            // when the new file does not exist yet). Check every component through that root.
+            // 只检查文件会漏过目录本身是 junction 的情况；连同目标根目录一起检查。
+            string current = target;
+            string rootBoundary = rootPrefix.TrimEnd(Path.DirectorySeparatorChar);
+            while (current != null)
             {
-                if ((File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0)
-                    throw new InvalidDataException($"Package target is a link: {relative}");
+                try
+                {
+                    if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                        throw new InvalidDataException($"Package target is a link: {relative}");
+                }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+                if (string.Equals(current.TrimEnd(Path.DirectorySeparatorChar), rootBoundary,
+                    StringComparison.OrdinalIgnoreCase)) break;
+                current = Path.GetDirectoryName(current);
             }
-            catch (IOException)
-            {
-                // Does not exist — nothing to check. / 不存在——无需检查。
-            }
-            catch (UnauthorizedAccessException) { /* unreadable: let the real write report it / 不可读：交给真正的写入去报错 */ }
             return target;
         }
 
@@ -1056,7 +1046,12 @@ namespace JipperKeyViewer.KeyViewer
         /// 注：旧的事后比较还最多差 2 倍——拿**字符**数去比**字节**上限。
         /// </summary>
         private static string ReadPackageEntryText(ZipArchiveEntry entry, long maxBytes)
+            => ReadPackageEntryTextCore(entry, maxBytes, CancellationToken.None, out _);
+
+        private static string ReadPackageEntryTextCore(ZipArchiveEntry entry, long maxBytes,
+            CancellationToken cancellation, out long bytesRead)
         {
+            bytesRead = 0;
             if (entry == null) return null;
             if (entry.Length < 0 || entry.Length > maxBytes)
                 throw new InvalidDataException("Package text entry exceeds the safety limit");
@@ -1064,55 +1059,40 @@ namespace JipperKeyViewer.KeyViewer
             using (MemoryStream sink = new MemoryStream())
             using (Stream s = entry.Open())
             {
-                long total = 0;
-                int read;
-                while ((read = s.Read(buffer, 0, buffer.Length)) > 0)
-                {
-                    total += read;
-                    if (total > maxBytes)
-                        throw new InvalidDataException("Package text entry exceeds the safety limit");
-                    sink.Write(buffer, 0, read);
-                }
-                return DecodePackageText(sink.ToArray());
+                CopyPackageBytes(s, sink, buffer, maxBytes, maxBytes, ref bytesRead, cancellation);
+                return DecodePackageText(sink.GetBuffer(), (int)sink.Length);
             }
         }
 
-        private static string DecodePackageText(byte[] bytes)
+        private static string DecodePackageText(byte[] bytes, int length)
         {
-            if (bytes.Length == 0) return string.Empty;
+            if (length == 0) return string.Empty;
             // Match StreamReader's default: detect and strip a UTF-8/UTF-16 BOM, otherwise UTF-8.
             // 与 StreamReader 默认一致：识别并去掉 UTF-8/UTF-16 BOM，否则按 UTF-8 解码。
-            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-                return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
-            if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
-                return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
-            if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
-                return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
-            return Encoding.UTF8.GetString(bytes);
+            if (length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+                return Encoding.UTF8.GetString(bytes, 3, length - 3);
+            if (length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+                return Encoding.Unicode.GetString(bytes, 2, length - 2);
+            if (length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+                return Encoding.BigEndianUnicode.GetString(bytes, 2, length - 2);
+            return Encoding.UTF8.GetString(bytes, 0, length);
         }
 
 
-        private static void StagePackageAssets(ZipArchive archive, PackageImportTransaction transaction)
+        private static void StagePackageResources(ZipArchive archive, PackageImportTransaction transaction,
+            string modPath, CancellationToken cancellation)
         {
-            string assetsDir = Path.Combine(Loader.ResolveModPath(), "CustomImages");
+            string assetsDir = Path.Combine(modPath, "CustomImages");
+            string fontsDir = Path.Combine(modPath, "CustomFont");
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
+                cancellation.ThrowIfCancellationRequested();
                 if (string.IsNullOrEmpty(entry.Name)) continue;
                 string name = entry.FullName.Replace('\\', '/');
                 if (name.StartsWith(PackageAssetsPrefix, StringComparison.OrdinalIgnoreCase))
-                    transaction.Stage(entry, "assets", assetsDir, PackageAssetsPrefix);
-            }
-        }
-
-        private static void StagePackageFonts(ZipArchive archive, PackageImportTransaction transaction)
-        {
-            string fontsDir = Path.Combine(Loader.ResolveModPath(), "CustomFont");
-            foreach (ZipArchiveEntry entry in archive.Entries)
-            {
-                if (string.IsNullOrEmpty(entry.Name)) continue;
-                string name = entry.FullName.Replace('\\', '/');
-                if (name.StartsWith(PackageFontsPrefix, StringComparison.OrdinalIgnoreCase))
-                    transaction.Stage(entry, "fonts", fontsDir, PackageFontsPrefix);
+                    transaction.StageEntry(entry, "assets", assetsDir, PackageAssetsPrefix, cancellation);
+                else if (name.StartsWith(PackageFontsPrefix, StringComparison.OrdinalIgnoreCase))
+                    transaction.StageEntry(entry, "fonts", fontsDir, PackageFontsPrefix, cancellation);
             }
         }
 
@@ -1156,17 +1136,18 @@ namespace JipperKeyViewer.KeyViewer
         private string MakeUniqueProfileName(string baseName)
         {
             string clean = SanitizeFileName(string.IsNullOrWhiteSpace(baseName) ? "Package" : baseName.Trim());
-            HashSet<string> used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var used = new HashSet<string>(GetProfileFiles().Select(Path.GetFileNameWithoutExtension), StringComparer.OrdinalIgnoreCase);
+            used.Add(SanitizeFileName(Settings.CurrentProfile));
             if (Settings.ProfileNames != null)
                 foreach (string p in Settings.ProfileNames)
                     if (!string.IsNullOrWhiteSpace(p)) used.Add(SanitizeFileName(p));
             if (!used.Contains(clean)) return clean;
-            for (int i = 2; i < 1000; i++)
+            for (int i = 2; i <= 1000; i++)
             {
                 string candidate = clean + " (" + i.ToString(CultureInfo.InvariantCulture) + ")";
                 if (!used.Contains(candidate)) return candidate;
             }
-            return clean + " (" + DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture) + ")";
+            throw new IOException("Could not allocate a unique profile name");
         }
 
         /// <summary>Directory holding exported packages / 导出包所在目录</summary>

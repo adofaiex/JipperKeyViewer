@@ -123,6 +123,8 @@ namespace JipperKeyViewer.KeyViewer.Util
             // everything fits again, so the negative cache must not outlive it.
             // 预算级拒绝是按**旧的**实时预算判的；整体释放后一切都放得下，负缓存不得比它更长寿。
             textureRefusals.Clear();
+            for (int level = 1; level < preblurRefusals.Length; level++)
+                preblurRefusals[level].Clear();
             // Same reasoning as the video ledger's ReleaseAll: reset outright rather than trust the
             // per-entry subtraction, so a domain reload that dropped some entries cannot leave the
             // budget permanently narrowed and silently disable images for the rest of the session.
@@ -326,10 +328,42 @@ namespace JipperKeyViewer.KeyViewer.Util
         private static readonly Dictionary<string, CachedPreblur>[] preblurCache =
             new Dictionary<string, CachedPreblur>[ProfileData.MaxRainBlurLevel + 1];
 
+        private sealed class PreblurRefusal
+        {
+            public Texture2D Source;
+            public long BudgetAtRefusal;
+        }
+
+        // Keep variant refusals separate: a budget refusal must not invalidate the original.
+        // 变体拒绝独立保存，不能让模糊预算不足的状态使原图失效。
+        private static readonly Dictionary<string, PreblurRefusal>[] preblurRefusals
+            = new Dictionary<string, PreblurRefusal>[ProfileData.MaxRainBlurLevel + 1];
+
         static KvImageLoader()
         {
             for (int level = 1; level < preblurCache.Length; level++)
+            {
                 preblurCache[level] = new Dictionary<string, CachedPreblur>(StringComparer.OrdinalIgnoreCase);
+                preblurRefusals[level] = new Dictionary<string, PreblurRefusal>(StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        internal static bool TryPlanRainPreblur(int sourceWidth, int sourceHeight, long usedBytes,
+            out int width, out int height, out long wantedBytes)
+        {
+            width = sourceWidth;
+            height = sourceHeight;
+            wantedBytes = 0;
+            if (width <= 0 || height <= 0) return false;
+            if (width > MaxPreblurDimension || height > MaxPreblurDimension)
+            {
+                float k = (float)MaxPreblurDimension / Math.Max(width, height);
+                width = Math.Max(1, Mathf.RoundToInt(width * k));
+                height = Math.Max(1, Mathf.RoundToInt(height * k));
+            }
+            wantedBytes = (long)width * height * 4L;
+            return usedBytes >= 0 && usedBytes <= MaxCachedImageBytes
+                && wantedBytes <= MaxCachedImageBytes - usedBytes;
         }
 
         /// <summary>Get the rain sprite for a path at a pre-blur level (0 = unblurred original).
@@ -355,21 +389,29 @@ namespace JipperKeyViewer.KeyViewer.Util
                 // 陈旧：源被重新解码（文件被改动）或条目损坏。先销毁旧变体，把显存还给账本再尝试重建。
                 DestroyPreblurEntry(cache, path);
             }
-            Texture2D blurred = PreblurRainTexture(srcTex, blurLevel);
-            if (blurred == null) return baseSprite; // refused / failed → original / 被拒或失败 → 原图
-            long wanted = (long)blurred.width * blurred.height * 4L;
-            if (liveCachedImageBytes + wanted > MaxCachedImageBytes)
+            // Check before GetPixels32, CPU filtering, and Texture2D allocation.
+            // 拒绝发生在读像素、CPU 烘焙与创建贴图之前。
+            Dictionary<string, PreblurRefusal> refusals = preblurRefusals[blurLevel];
+            if (!TryPlanRainPreblur(srcTex.width, srcTex.height, liveCachedImageBytes,
+                out _, out _, out long wanted))
             {
-                // Budget red line: degrade to the original rather than OOM. No negative-cache entry
-                // here — the next request retries cheaply once other entries free room.
-                // 预算红线：宁可退化回原图也不 OOM。这里不写负缓存——其它条目腾出空间后下一次
-                // 请求即可廉价重试。
-                try { UnityEngine.Object.Destroy(blurred); }
-                catch (Exception) { /* nothing to release */ }
-                Loader.Warning($"KeyViewer: rain pre-blur '{path}' skipped — the custom-image texture "
-                    + $"budget ({MaxCachedImageBytes / (1024 * 1024)} MB) is already committed");
+                if (!refusals.TryGetValue(path, out PreblurRefusal refusal)
+                    || refusal.Source != srcTex || liveCachedImageBytes < refusal.BudgetAtRefusal)
+                {
+                    if (refusals.Count >= MaxTextureRefusals) refusals.Clear();
+                    refusals[path] = new PreblurRefusal
+                    {
+                        Source = srcTex,
+                        BudgetAtRefusal = liveCachedImageBytes
+                    };
+                    Loader.Warning($"KeyViewer: rain pre-blur '{path}' skipped — the custom-image texture "
+                        + $"budget ({MaxCachedImageBytes / (1024 * 1024)} MB) is already committed");
+                }
                 return baseSprite;
             }
+            refusals.Remove(path);
+            Texture2D blurred = PreblurRainTexture(srcTex, blurLevel);
+            if (blurred == null) return baseSprite; // failed → original / 失败时仍显示原图
             Sprite sprite;
             try
             {
@@ -469,7 +511,7 @@ namespace JipperKeyViewer.KeyViewer.Util
             if (src == null || level <= 0 || level > ProfileData.MaxRainBlurLevel) return null;
             int radius = PreblurRadiusByLevel[level];
             int w = src.width, h = src.height;
-            if (w <= 0 || h <= 0) return null;
+            if (!TryPlanRainPreblur(w, h, 0L, out int dw, out int dh, out _)) return null;
             Color32[] pixels;
             try { pixels = src.GetPixels32(); }
             catch (Exception) { return null; } // non-readable source / 源不可读
@@ -482,11 +524,8 @@ namespace JipperKeyViewer.KeyViewer.Util
             // 真实雨滴素材通常远大于雨滴精灵（一张 1280x1871 的照片），而**拒绝**它意味着模糊滑条
             // 静默地什么也没做。改为先降到工作分辨率：雨滴本就是缩放绘制，且模糊变体按定义就是柔和
             // 的。模糊半径此后存在于降采样空间里——那正是用户看到的东西。
-            if (w > MaxPreblurDimension || h > MaxPreblurDimension)
+            if (w != dw || h != dh)
             {
-                float k = (float)MaxPreblurDimension / Mathf.Max(w, h);
-                int dw = Mathf.Max(1, Mathf.RoundToInt(w * k));
-                int dh = Mathf.Max(1, Mathf.RoundToInt(h * k));
                 Color32[] scaled = DownscaleBox(pixels, w, h, dw, dh);
                 if (scaled == null) return null;
                 pixels = scaled;
