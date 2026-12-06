@@ -33,6 +33,13 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         private bool batchUpdatePending;
         private bool warnedVertexBudget;
         private bool warnedBatchBudget;
+        private KvRainEntryFade entryFade;
+
+        protected override void OnDestroy()
+        {
+            if (entryFade != null) entryFade.Dispose();
+            base.OnDestroy();
+        }
 
         internal void WarnVertexBudget()
         {
@@ -311,6 +318,21 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         /// shadow/outline stay single-color. / 输出一滴雨的阴影/描边/(本体)四边形及轨迹渐变。
         /// 本体携带底→顶双色渐变（底→顶双色渐变）；阴影/描边保持单色。</summary>
         internal void DrawDrop(VertexHelper vh, RawRain rain, bool drawMain, RainDrawPart part = RainDrawPart.All)
+        {
+            if (!(rain.entryFadePx > 0f) || !IsFinite(rain.entryFadePx)
+                || !IsFiniteRect(rain.rect) || !IsFinite(rain.dNear) || !IsFinite(rain.dFar)
+                || rain.dFar - rain.dNear <= 0.0001f)
+            {
+                DrawDropCore(vh, rain, drawMain, part);
+                return;
+            }
+            if (entryFade == null) entryFade = new KvRainEntryFade();
+            entryFade.Scratch.Clear();
+            DrawDropCore(entryFade.Scratch, rain, drawMain, part);
+            if (!entryFade.Append(vh, rain)) WarnVertexBudget();
+        }
+
+        private void DrawDropCore(VertexHelper vh, RawRain rain, bool drawMain, RainDrawPart part)
         {
             Rect r = rain.rect;
             if (r.width <= 0f || r.height <= 0f) return;
@@ -1124,6 +1146,13 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         private bool warnedVertexBudget;
 
         public Sprite Sprite { get; set; }
+        private KvRainEntryFade entryFade;
+
+        protected override void OnDestroy()
+        {
+            if (entryFade != null) entryFade.Dispose();
+            base.OnDestroy();
+        }
 
         public override Texture mainTexture => Sprite != null ? Sprite.texture : base.mainTexture;
 
@@ -1237,20 +1266,30 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                     HadGhostGeometry = true;
                     Color c = rain.mainColor;
                     c.a *= rain.alpha;
+                    VertexHelper target = vh;
+                    bool fadeEntry = rain.entryFadePx > 0f && RainLayer.IsFinite(rain.entryFadePx)
+                        && RainLayer.IsFinite(rain.dNear) && RainLayer.IsFinite(rain.dFar)
+                        && rain.dFar - rain.dNear > 0.0001f;
+                    if (fadeEntry)
+                    {
+                        if (entryFade == null) entryFade = new KvRainEntryFade();
+                        entryFade.Scratch.Clear();
+                        target = entryFade.Scratch;
+                    }
                     if (hasBorder && !degenerate)
                     {
-                        DrawTiledWithBorder(vh, r, c, border.x * ppuScale, border.z * ppuScale, border.y * ppuScale, border.w * ppuScale,
+                        DrawTiledWithBorder(target, r, c, border.x * ppuScale, border.z * ppuScale, border.y * ppuScale, border.w * ppuScale,
                             tileW, tileH, oL, iL, iR, oR, oB, iB, iT, oT);
                     }
                     else if (hasBorder)
                     {
-                        RainLayer.AddQuad(vh, r.xMin, r.xMax, r.yMin, r.yMax, oL, oR, oB, oT, c, c);
+                        RainLayer.AddQuad(target, r.xMin, r.xMax, r.yMin, r.yMax, oL, oR, oB, oT, c, c);
                     }
                     else if (standalone)
                     {
                         // UV anchored bottom-left, tiling per tile size — matches the old tiled Image /
                         // UV 锚定左下，按贴图尺寸平铺——与旧平铺 Image 一致
-                        RainLayer.AddQuad(vh, r.xMin, r.xMax, r.yMin, r.yMax,
+                        RainLayer.AddQuad(target, r.xMin, r.xMax, r.yMin, r.yMax,
                             0f, r.width / tileW, 0f, r.height / tileH, c, c);
                     }
                     else
@@ -1258,7 +1297,16 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                         // Packed borderless sprite: per-tile quads keep UVs inside the sprite rect
                         // (no atlas bleed, no Repeat needed) / 打包无边框贴图：逐平铺四边形把
                         // UV 限制在贴图矩形内（不越界采样图集，也无需 Repeat）
-                        AddTiled(vh, r, tr, tw, th, tileW, tileH, c);
+                        AddTiled(target, r, tr, tw, th, tileW, tileH, c);
+                    }
+                    if (fadeEntry && !entryFade.Append(vh, rain))
+                    {
+                        if (!warnedVertexBudget)
+                        {
+                            warnedVertexBudget = true;
+                            Loader.Warning("KeyViewer: ghost rain entrance fade reached its vertex budget; trailing geometry was omitted.");
+                        }
+                        return;
                     }
                 }
             }

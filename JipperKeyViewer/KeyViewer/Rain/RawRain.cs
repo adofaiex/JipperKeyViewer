@@ -12,6 +12,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
     public class RawRain
     {
         public float elapsedMs;
+        /// <summary>Entrance soft-edge length in track pixels; zero preserves the legacy mesh.</summary>
+        public float entryFadePx;
         public float startY;
         public byte color;
         public Vector2 FinalSize;

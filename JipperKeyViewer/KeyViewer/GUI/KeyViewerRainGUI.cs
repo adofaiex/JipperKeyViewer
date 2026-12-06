@@ -458,6 +458,12 @@ namespace JipperKeyViewer.KeyViewer
             }
 
             GUILayout.Space(5);
+            float entryFade = FloatSliderField(I18n.Tr("rain_entry_fade"), Settings.Data.RainEntryFadePx, 0f, 200f, "F0");
+            if (!Mathf.Approximately(entryFade, Settings.Data.RainEntryFadePx))
+            {
+                Settings.Data.RainEntryFadePx = entryFade;
+                SaveSettingsFromGui();
+            }
             bool newGradient = GUILayout.Toggle(Settings.Data.EnableRainGradient, I18n.Tr("rain_gradient"));
             if (newGradient != Settings.Data.EnableRainGradient)
             {
