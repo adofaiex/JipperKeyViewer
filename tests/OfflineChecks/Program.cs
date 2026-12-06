@@ -162,6 +162,7 @@ internal static partial class Program
         RenderingRegressions();
             RainEntryFadeRegressions();
             RainEntryBudgetRegressions();
+            GhostEntryBudgetRegressions();
         StatTextPositionRegressions();
         var bucket = Method(typeof(KeyViewer), "GetBlurFontSizeBucket").CreateDelegate<Func<float, int>>();
         var factor = Method(typeof(KeyViewer), "GetForegroundBlurFactor").CreateDelegate<Func<float, int, float>>();

@@ -14,6 +14,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
         public float elapsedMs;
         /// <summary>Entrance soft-edge length in track pixels; zero preserves the legacy mesh.</summary>
         public float entryFadePx;
+        internal Settings.FmNode GhostBudgetNode;
+        internal float GhostBudgetScaleBound;
         public float startY;
         public byte color;
         public Vector2 FinalSize;

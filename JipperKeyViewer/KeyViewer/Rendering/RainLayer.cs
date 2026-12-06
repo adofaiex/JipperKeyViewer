@@ -1135,6 +1135,38 @@ namespace JipperKeyViewer.KeyViewer.Rendering
     /// </summary>
     public class GhostRainLayer : MaskableGraphic
     {
+        internal const int MaxBorderTilesPerAxis = 32;
+        internal const int MaxAtlasTilesPerAxis = 256;
+        internal TileBudget tileBudget;
+
+        // Bound all growth phases, including a large rect returning from fallback to tiling
+        // as it shrinks. One extra tile covers floating-point edge rounding.
+        internal readonly struct TileBudget
+        {
+            private readonly Vector4 border;
+            private readonly float tileW, tileH;
+            private readonly bool single, present;
+            public TileBudget(Vector4 border, float tileW, float tileH, bool single)
+            {
+                this.border = border; this.tileW = tileW; this.tileH = tileH;
+                this.single = single; present = true;
+            }
+            internal int MaxSourceVertices(float width, float height)
+            {
+                if (!present) return 0;
+                if (single) return 4;
+                bool bordered = border.x > 0 || border.y > 0 || border.z > 0 || border.w > 0;
+                int cap = bordered ? MaxBorderTilesPerAxis : MaxAtlasTilesPerAxis;
+                int x = Tiles(Mathf.Max(0f, width - border.x - border.z), tileW, cap);
+                int y = Tiles(Mathf.Max(0f, height - border.y - border.w), tileH, cap);
+                return bordered ? (x + 2) * (y + 2) * 4 : x * y * 4;
+            }
+            private static int Tiles(float extent, float step, int cap)
+            {
+                if (!RainLayer.IsFinite(extent) || !RainLayer.IsFinite(step) || step <= 0f) return cap;
+                return Mathf.Clamp((int)Mathf.Min(cap, Mathf.Ceil(extent / step)) + 1, 1, cap);
+            }
+        }
         internal RainSystem System;
 
         /// <summary>True when the last rebuild actually emitted ghost geometry. Latched so the
@@ -1145,7 +1177,28 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         internal bool HadGhostGeometry;
         private bool warnedVertexBudget;
 
-        public Sprite Sprite { get; set; }
+        private Sprite sprite;
+        public Sprite Sprite
+        {
+            get => sprite;
+            set
+            {
+                sprite = value;
+                tileBudget = default;
+                if (value == null) return;
+                Rect tr = value.textureRect;
+                Vector4 b = value.border;
+                float ppu = value.pixelsPerUnit > 0f ? 100f / value.pixelsPerUnit : 1f;
+                float tw = (tr.width - b.x - b.z) * ppu;
+                float th = (tr.height - b.y - b.w) * ppu;
+                bool bordered = b.x > 0 || b.y > 0 || b.z > 0 || b.w > 0;
+                bool single = bordered && (tw <= 0f || th <= 0f)
+                    || !bordered && RainLayer.IsStandaloneRect(value);
+                if (!RainLayer.IsFinite(tw) || tw <= 0f) tw = tr.width > 0f ? tr.width : 1f;
+                if (!RainLayer.IsFinite(th) || th <= 0f) th = tr.height > 0f ? tr.height : 1f;
+                tileBudget = new TileBudget(b * ppu, tw, th, single);
+            }
+        }
         private KvRainEntryFade entryFade;
 
         protected override void OnDestroy()
@@ -1341,7 +1394,6 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             // freeze the main thread or allocate millions of vertices.
             // 可替换鬼雨贴图配合大自定义节点会把一滴雨变成无界嵌套平铺循环。带边框路径此前完全没
             // 上限；遇到病态平铺数量时退化为一个拉伸四边形，保留可见鬼雨并防止主线程卡死/顶点爆炸。
-            const long maxGhostTilesPerAxis = 32;
             // A zero/negative tile count means the borders swallowed the whole rect (the default
             // GhostRain border is 11 px on every side, 22 px total), which happens routinely while
             // a drop is still growing. That is NOT a reason to skip the method: the four corner
@@ -1353,7 +1405,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             // 雨唯一的画法，提前返回会让鬼雨彻底消失——每次生成都丢掉最初几帧。中心平铺与边框
             // 条带需要正的平铺数，四角不需要。
             bool hasTiles = nTilesW > 0 && nTilesH > 0;
-            if (hasTiles && (nTilesW > maxGhostTilesPerAxis || nTilesH > maxGhostTilesPerAxis))
+            if (hasTiles && (nTilesW > MaxBorderTilesPerAxis || nTilesH > MaxBorderTilesPerAxis))
             {
                 RainLayer.AddQuad(vh, r.xMin, r.xMax, r.yMin, r.yMax, oL, oR, oB, oT, c, c);
                 return;
@@ -1417,14 +1469,13 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             // 的，故显式限制迭代次数而不是信任几何。
             if (!RainLayer.IsFinite(tileW) || tileW <= 0f) tileW = r.width > 0f ? r.width : 1f;
             if (!RainLayer.IsFinite(tileH) || tileH <= 0f) tileH = r.height > 0f ? r.height : 1f;
-            const int maxTilesPerAxis = 256;
             float x = r.xMin;
-            for (int tx = 0; x < r.xMax - 0.01f && tx < maxTilesPerAxis; tx++)
+            for (int tx = 0; x < r.xMax - 0.01f && tx < MaxAtlasTilesPerAxis; tx++)
             {
                 float wTile = Mathf.Min(tileW, r.xMax - x);
                 float uu1 = u0 + (u1 - u0) * (wTile / tileW);
                 float y = r.yMin;
-                for (int ty = 0; y < r.yMax - 0.01f && ty < maxTilesPerAxis; ty++)
+                for (int ty = 0; y < r.yMax - 0.01f && ty < MaxAtlasTilesPerAxis; ty++)
                 {
                     float hTile = Mathf.Min(tileH, r.yMax - y);
                     float vv1 = v0 + (v1 - v0) * (hTile / tileH);

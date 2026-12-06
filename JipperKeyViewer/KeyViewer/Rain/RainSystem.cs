@@ -50,6 +50,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
         private readonly Stack<RawRain> rawRainPool = new Stack<RawRain>();
         private readonly List<int> rainActiveKeys = new List<int>();
         private readonly HashSet<int> rainActiveSet = new HashSet<int>();
+        private readonly List<RawRain> ghostBudgetDrops = new List<RawRain>();
 
         private const int MAX_RAWRAIN_POOL_SIZE = 60;
         /// <summary>Ceiling on LIVE drops per key. The pool cap above bounds REUSE, not the number
@@ -96,6 +97,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
         private bool cachedRainGlowToggle;
         private int cachedRainGlowNodeCount = -1;
         private bool cachedEntryFadeEnabled;
+        private bool entryFadeBudgetPossible;
         private bool geometryBudgetDirty = true;
 
         internal void InvalidateGeometryBudget() => geometryBudgetDirty = true;
@@ -348,6 +350,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
             }
             worstRainVertsPerDrop = RainVertsPerDrop(dottedPossible, glowPossible, roundedPossible)
                 * (entryFadePossible ? KvRainEntryFade.VertexBudgetMultiplier : 1);
+            entryFadeBudgetPossible = entryFadePossible;
             // Record the gate inputs LAST — if this body throws midway the next frame retries it.
             // 最后记录缓存门输入——本体中途抛出时下一帧会重试。
             cachedDottedToggle = settings.Data.EnableRainDotted;
@@ -780,6 +783,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
             bool hadActiveKeys = rainActiveKeys.Count != 0;
             rainActiveKeys.Clear();
             rainActiveSet.Clear();
+            ghostBudgetDrops.Clear();
             // Disabling rain is checked from Update every frame. Once the first clear has retired all
             // drops, subsequent frames must be a true no-op: walking every key/rainList and dirtying
             // both merged meshes here recreated a full uGUI rebuild storm while rain was disabled.
@@ -1190,6 +1194,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 r.isGhost = false;
                 r.growing = false;
                 r.FinalSize = default;
+                r.GhostBudgetNode = null;
+                r.GhostBudgetScaleBound = 0f;
                 r.rect = default;
                 r.mainColor = Color.white;
                 r.ColorTop = Color.white;
@@ -1241,6 +1247,9 @@ namespace JipperKeyViewer.KeyViewer.Rain
 
         public void ReturnRawRain(RawRain r)
         {
+            if (r.isGhost) ghostBudgetDrops.Remove(r);
+            r.GhostBudgetNode = null;
+            r.GhostBudgetScaleBound = 0f;
             // The death bookkeeping happens BEFORE the pool early-out: a record dropped because
             // the pool is full is just as dead as one that is pooled, and missing the decrement
             // would permanently tighten the global vertex budget (rain would slowly stop spawning
@@ -1545,6 +1554,17 @@ namespace JipperKeyViewer.KeyViewer.Rain
             rawRain.growing = true;
             rawRain.direction = ResolveRainDirection(key, isGhost);
             ApplyNodeRainPressParams(rawRain, key, isGhost);
+
+            if (isGhost)
+            {
+                rawRain.GhostBudgetNode = key.CustomNode;
+                rawRain.GhostBudgetScaleBound = Layer != null ? Layer.GetKeyScale(key.shapeSlot) : 1f;
+                if (!CanAdmitGhostEntryDrop(rawRain, key.CustomNode))
+                {
+                    DiscardUncountedRain(rawRain);
+                    return;
+                }
+            }
             if (!isGhost)
             {
                 ApplyRainSpriteList(rawRain, key);
@@ -1582,6 +1602,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
             }
             key.rainList.Add(rawRain);
             liveRainDropCount++;
+            if (isGhost) ghostBudgetDrops.Add(rawRain);
             if (!ReferenceEquals(rawRain.sprite, null)) liveSpriteDropCount++;
 
             if (!rainActiveSet.Contains(keyIndex))
@@ -1611,6 +1632,52 @@ namespace JipperKeyViewer.KeyViewer.Rain
             rain.dotted = false;
             rain.dotLength = 0f;
             rain.gapLength = 0f;
+        }
+
+        // Ghost bodies have their own mesh. Derive its weighted cost from live records at
+        // admission (not every frame), so removal and live setting edits cannot stale a ledger.
+        private bool CanAdmitGhostEntryDrop(RawRain candidate, FmNode node)
+        {
+            if (!entryFadeBudgetPossible || ReferenceEquals(GhostLayer, null)) return true;
+            long used = GhostEntryVertexCost(candidate, node);
+            foreach (RawRain rain in ghostBudgetDrops)
+            {
+                used += GhostEntryVertexCost(rain, rain.GhostBudgetNode);
+                if (used > RainMeshVertBudget) return false;
+            }
+            return used <= RainMeshVertBudget;
+        }
+
+        private int GhostEntryVertexCost(RawRain rain, FmNode node)
+        {
+            float scale = Mathf.Max(1f, Mathf.Max(rain.scaleF, rain.GhostBudgetScaleBound));
+            if (settings.Data.EnablePressAnimationOnRain && settings.Data.EnablePressAnimation
+                && (node == null || node.PressAnimEnabled))
+            {
+                float target = node != null && node.UseCustomPressAnim ? node.PressAnimScale : settings.Data.PressAnimationScale;
+                // AnimateKeyScale uses clamped Mathf.Lerp, so easing cannot exceed its endpoints.
+                scale = Mathf.Max(scale, target);
+            }
+            rain.GhostBudgetScaleBound = scale;
+            float track = rain.NodeHeight > 0f ? rain.NodeHeight : ghostRowHeights[RowFromRainByte(rain.color)];
+            // UpdateLocation grows until startY + travelled reaches the track end. A negative
+            // start therefore permits a longer body than the nominal track, even before release.
+            float height = Mathf.Max(Mathf.Max(rain.trackHeight, rain.FinalSize.y), track + Mathf.Max(0f, -rain.startY));
+            height = Mathf.Max(height, rain.sizeDelta?.y ?? 0f);
+            float width = Mathf.Max(1f, Mathf.Max(rain.NodeWidth, rain.FinalSize.x)) * scale;
+            height *= scale;
+            bool horizontal = rain.direction == 2 || rain.direction == 3;
+            int source = GhostLayer.tileBudget.MaxSourceVertices(horizontal ? height : width, horizontal ? width : height);
+            return source * (ResolveRainEntryFade(node, settings.Data) > 0f ? KvRainEntryFade.VertexBudgetMultiplier : 1);
+        }
+
+        private void DiscardUncountedRain(RawRain rain)
+        {
+            // Never use ReturnRawRain here: no live-count increment or registration occurred.
+            rain.removed = true;
+            rain.GhostBudgetNode = null;
+            rain.GhostBudgetScaleBound = 0f;
+            if (rawRainPool.Count < MAX_RAWRAIN_POOL_SIZE) rawRainPool.Push(rain);
         }
 
         /// <summary>Pick the ordered rain image for a new drop. Node lists win over the global

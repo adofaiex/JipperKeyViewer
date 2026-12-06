@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Reflection.Emit;
 using JipperKeyViewer.KeyViewer;
 using JipperKeyViewer.KeyViewer.Settings;
 using Newtonsoft.Json;
@@ -69,6 +70,22 @@ internal static partial class Program
             && positionInstructions.Any(i => i.member is FieldInfo f && f.Name == "customValueBasePos")
             && !Calls(Method(type, "ApplyFixedStatTextOffsets"), "get_anchoredPosition"),
             "fixed refresh reads both neutral bases and never adds to the already-shifted rect");
+        var resolverCalls = positionInstructions.Select((instruction, index) => (instruction, index))
+            .Where(item => item.instruction.member?.Name == "ResolveFixedStatTextOffset")
+            .Select(item => item.index).ToArray();
+        Check(resolverCalls.Length == 2, "fixed refresh resolves the two text objects separately");
+        int labelCall = resolverCalls[0], valueCall = resolverCalls[1];
+        Check(labelCall >= 5
+            && positionInstructions[labelCall - 5].opcode == OpCodes.Ldarg_2
+            && positionInstructions[labelCall - 4].opcode == OpCodes.Ldarg_1
+            && positionInstructions[labelCall - 3].member?.Name == "value"
+            && positionInstructions[labelCall - 2].opcode == OpCodes.Ldnull
+            && positionInstructions[labelCall - 1].member?.Name == "op_Equality",
+            "label resolver takes Key.value == null so value-only panels choose their value offset (IL data flow)");
+        Check(valueCall >= 2
+            && positionInstructions[valueCall - 2].opcode == OpCodes.Ldarg_2
+            && positionInstructions[valueCall - 1].opcode == OpCodes.Ldc_I4_1,
+            "second text resolver always takes the value selector (IL data flow)");
         Check(EditorReviewInstructions(Method(type, "CreateCustomKey"))
             .Any(i => i.member is FieldInfo f && f.DeclaringType == typeof(FmNode) && f.Name == "IndependentStatTextPositions"),
             "FreeMake creation uses the node split switch, not the fixed-layout switch");
