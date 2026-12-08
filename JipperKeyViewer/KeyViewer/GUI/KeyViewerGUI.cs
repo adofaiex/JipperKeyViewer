@@ -48,6 +48,7 @@ namespace JipperKeyViewer.KeyViewer
                     DrawLayoutSection();
                     if (KeyViewer.IsFullKeyboard)
                         DrawFullKeyboardKpsTotalSection();
+                    if (!IsCustomLayout) DrawStatTextPositionSection();
                     break;
                 case 2:
                     DrawFontSection();

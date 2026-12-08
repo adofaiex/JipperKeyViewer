@@ -916,7 +916,7 @@ namespace JipperKeyViewer.KeyViewer
         /// <param name="slim">Use slim style (for KPS/Total display) / 使用窄样式（用于 KPS/Total 显示）</param>
         /// <param name="count">Show press count text / 显示按下计数文本</param>
         /// <param name="hideLabel">Hide label text, center value (non-slim KPS/Total only) / 隐藏标签文字，数值居中（仅非 slim 的 KPS/Total）</param>
-        private Key CreateKey(int i, float x, float y, float sizeX, int raining, bool slim = false, bool count = true, float sizeY = 0f, bool isFootKey = false, bool hideLabel = false, bool? forceCentered = null, bool? forceStacked = null, int? explicitShapeSlot = null)
+        private Key CreateKey(int i, float x, float y, float sizeX, int raining, bool slim = false, bool count = true, float sizeY = 0f, bool isFootKey = false, bool hideLabel = false, bool? forceCentered = null, bool? forceStacked = null, int? explicitShapeSlot = null, bool? independentStatPositions = null)
         {
             // Custom nodes own their count visibility (node.HideCount) — the global hide-main-count
             // toggle is a fixed-layout control and used to strip the value texts of every custom
@@ -992,7 +992,15 @@ namespace JipperKeyViewer.KeyViewer
             }
             else if (centeredText)
             {
-                key.text = CreateKeyText(visuals, sizeX, slim, false, settings, true, false, pki); // single merged
+                key.text = CreateKeyText(visuals, sizeX, slim, false, settings, true, false, pki);
+                key.statSingleLineSeparated = StatUsesSeparatedSingleLine(centeredText, stackedText,
+                    independentStatPositions ?? (!IsCustomLayout && settings.Data.IndependentStatTextPositions));
+                if (key.statSingleLineSeparated)
+                {
+                    key.value = CreateCountText(visuals, sizeX, slim, settings, false, pki);
+                    ConfigureSeparatedStatText(key.text, sizeX, false);
+                    ConfigureSeparatedStatText(key.value, sizeX, true);
+                }
             }
             else if (hideLabel)
             {
@@ -1008,10 +1016,51 @@ namespace JipperKeyViewer.KeyViewer
             {
                 key.text = CreateKeyText(visuals, sizeX, slim, false, settings, false, false, pki, isFootKey);
             }
+            if (i == -1 || i == -2)
+            {
+                key.customTextBasePos = key.text.rectTransform.anchoredPosition;
+                if (key.value != null) key.customValueBasePos = key.value.rectTransform.anchoredPosition;
+            }
             UpdateKeyText(key, i);
             SetupRainContainer(key, raining, sizeX);
             ApplyKeyColors(key, i, raining);
             return key;
+        }
+
+        private static void ConfigureSeparatedStatText(TextMeshProUGUI text, float width, bool value)
+        {
+            RectTransform rt = text.rectTransform;
+            rt.anchorMin = rt.anchorMax = rt.pivot = new Vector2(0.5f, 0.5f);
+            rt.sizeDelta = new Vector2(Mathf.Max(1f, width * 0.5f - 2f), 32f);
+            rt.anchoredPosition = new Vector2(SeparatedStatTextBaseX(width, value), 0f);
+            text.alignment = TextAlignmentOptions.Center;
+        }
+
+        internal static float SeparatedStatTextBaseX(float width, bool value)
+            => (value ? 1f : -1f) * width * 0.25f;
+
+        internal static bool StatUsesSeparatedSingleLine(bool centered, bool stacked, bool independent)
+            => centered && !stacked && independent;
+
+        internal static Vector2 ResolveFixedStatTextOffset(ProfileData data, bool kps, bool value)
+        {
+            if (data == null || !data.IndependentStatTextPositions) return Vector2.zero;
+            Vector2 offset = kps ? (value ? data.KpsValueOffset : data.KpsLabelOffset)
+                : (value ? data.TotalValueOffset : data.TotalLabelOffset);
+            return new Vector2(SanitizeStatTextOffset(offset.x), SanitizeStatTextOffset(offset.y));
+        }
+
+        internal static float SanitizeStatTextOffset(float value)
+            => float.IsNaN(value) || float.IsInfinity(value) ? 0f : Mathf.Clamp(value, -200f, 200f);
+
+        private void ApplyFixedStatTextOffsets(Key key, bool kps)
+        {
+            if (key.text != null)
+                key.text.rectTransform.anchoredPosition = key.customTextBasePos
+                    + ResolveFixedStatTextOffset(Settings.Data, kps, key.value == null);
+            if (key.value != null)
+                key.value.rectTransform.anchoredPosition = key.customValueBasePos
+                    + ResolveFixedStatTextOffset(Settings.Data, kps, true);
         }
 
         /// <summary>Child GameObject filling the SizeObject rect (bottom-left origin) / 填满 SizeObject 矩形的子物体（左下原点）</summary>
@@ -1267,7 +1316,7 @@ namespace JipperKeyViewer.KeyViewer
                     }
                     key.text.text = label;
                 }
-                else if (centered)
+                else if (centered && !key.statSingleLineSeparated)
                 {
                     if (key.value != null) key.value.gameObject.SetActive(false);
                     key.text.text = label + " " + valueStr;
@@ -1282,6 +1331,7 @@ namespace JipperKeyViewer.KeyViewer
                     key.text.text = label;
                 }
             }
+            if (node == null && !IsCustomLayout) ApplyFixedStatTextOffsets(key, isKps);
         }
 
         /// <summary>Refresh only the label text (called after user changes KPS/Total custom label) / 仅刷新标签文本（用户修改 KPS/Total 自定义标签后调用）</summary>

@@ -25,6 +25,7 @@ namespace JipperKeyViewer.KeyViewer
         public TextMeshProUGUI text;
         /// <summary>Press count text / 按键计数文本</summary>
         public TextMeshProUGUI value;
+        public bool statSingleLineSeparated;
         /// <summary>Slot index in the merged KeyShapeLayer (-1 = none) / 合并 KeyShapeLayer 中的槽位索引（-1 = 无）</summary>
         public int shapeSlot = -1;
         /// <summary>Key box size (width, height) for layer/text positioning / 按键框尺寸（宽，高），用于图层与文本定位</summary>

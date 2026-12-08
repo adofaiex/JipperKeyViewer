@@ -1168,6 +1168,15 @@ namespace JipperKeyViewer.KeyViewer
             SaveSettingsFromGui();
         }
 
+        // Entrance fade is read live; keep current drops and avoid a key-layer rebuild.
+        private void EditorRainEntryPropertyChanged()
+        {
+            editorInPlaceRefresh = true;
+            rainSystem?.InvalidateGeometryBudget();
+            PushEditorHistoryNudge();
+            SaveSettingsFromGui();
+        }
+
         private void RequestEditorRebuild()
         {
             if (KeyViewerObject != null && IsCustomLayout) ResetKeyViewer();
@@ -3437,6 +3446,11 @@ namespace JipperKeyViewer.KeyViewer
             // CustomText、PressedText、CountInTotal、PerKeyKps 的消费完全一致）。
             if (first.NodeType == 1 || first.NodeType == 2)
             {
+                DrawEditorToggle(I18n.Tr("stat_independent_positions"), first.IndependentStatTextPositions, v =>
+                {
+                    foreach (FmNode n in editorSelection)
+                        if (n.NodeType == 1 || n.NodeType == 2) n.IndependentStatTextPositions = v;
+                }, "stat_position_help");
                 // Stat panels have their own runtime label; unlike key nodes they do not use
                 // PressedText/CountInTotal/PerKeyKps. / 统计面板拥有独立运行时标签；不同于按键节点，
                 // 不显示按压文案、CountInTotal 或 PerKeyKps。
@@ -3990,6 +4004,21 @@ namespace JipperKeyViewer.KeyViewer
                     foreach (FmNode n in editorSelection) n.RainOffsetY = Mathf.Clamp(v, -2000f, 2000f);
                     EditorPropertyChanged();
                 }, "fm_help_rain_params");
+                DrawEditorToggle(I18n.Tr("fm_rain_entry_custom"), first.UseCustomRainEntryFade, v =>
+                {
+                    foreach (FmNode n in editorSelection)
+                    {
+                        n.UseCustomRainEntryFade = v;
+                        if (v) n.TrailEntryFadePx = Settings.Data.RainEntryFadePx;
+                    }
+                    EditorRainEntryPropertyChanged();
+                }, "fm_help_rain_entry");
+                if (first.UseCustomRainEntryFade)
+                    DrawEditorFloatField(I18n.Tr("rain_entry_fade"), "fme_tefp_" + first.Id, n => n.TrailEntryFadePx, v =>
+                    {
+                        foreach (FmNode n in editorSelection) n.TrailEntryFadePx = Mathf.Clamp(v, 0f, 500f);
+                        EditorRainEntryPropertyChanged();
+                    }, "fm_help_rain_entry");
                 // Per-node trail-top fade + release fade (the Rain tab's 顶部渐隐/松开淡出 sunk
                 // to the node). / 节点级顶部渐隐与松开淡出（雨线页对应设置下沉到节点）。
                 DrawEditorToggle(I18n.Tr("fm_rain_fade_custom"), first.UseCustomRainFade, v =>

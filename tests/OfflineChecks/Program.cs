@@ -160,6 +160,10 @@ internal static partial class Program
     {
         FontSelectionRegressions();
         RenderingRegressions();
+            RainEntryFadeRegressions();
+            RainEntryBudgetRegressions();
+            GhostEntryBudgetRegressions();
+        StatTextPositionRegressions();
         var bucket = Method(typeof(KeyViewer), "GetBlurFontSizeBucket").CreateDelegate<Func<float, int>>();
         var factor = Method(typeof(KeyViewer), "GetForegroundBlurFactor").CreateDelegate<Func<float, int, float>>();
         Check(bucket(8f) == bucket(11f) && Math.Abs(factor(4f, bucket(11f)) - 1.32f) < 1e-5f,

@@ -176,6 +176,7 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public float RainDotLength = 12f;
         public float RainGapLength = 8f;
         public float RainFadePx = 40f;
+        public float RainEntryFadePx = 0f;
         public bool EnableRainGlow;
         public bool RainGlowFollowBody = true;
         public Color RainGlowColor = Color.white;
@@ -363,6 +364,12 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public float FullKeyboardKpsTotalSize = 150f;
         // Center the KPS / Total text+value (stacked, centered) instead of left-label / right-number / 居中显示 KPS/Total（上下堆叠居中）而非左文本右数值（仅 slim 布局生效，含全键盘）
         public bool KpsTotalCentered = false;
+        // Opt-in: old profiles keep their merged single-line text and original positions.
+        public bool IndependentStatTextPositions;
+        public Vector2 KpsLabelOffset;
+        public Vector2 KpsValueOffset;
+        public Vector2 TotalLabelOffset;
+        public Vector2 TotalValueOffset;
         // Stack KPS/Total label and value vertically when centered is enabled / 居中模式下将标签和数值上下堆叠
         public bool KpsTotalStackedWhenCentered = false;
         public Color[] PerKeyBackground;
@@ -1667,6 +1674,8 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public bool UseCustomRainFade;
         public bool TrailFadeEnabled = true;
         public float TrailFadePx = 50f;
+        public bool UseCustomRainEntryFade;
+        public float TrailEntryFadePx = 0f;
         public bool ReleaseFadeEnabled;
         public float ReleaseFadeDuration = 0.5f;
         public float CounterAnimDurationMs = 300f;
@@ -1690,6 +1699,7 @@ namespace JipperKeyViewer.KeyViewer.Settings
         /// <summary>Independent label text offset in pixels / 标签文字独立偏移（像素）</summary>
         public float LabelOffsetX;
         public float LabelOffsetY;
+        public bool IndependentStatTextPositions;
         public float LabelRotation;
         public float CountRotation;
         public float LabelScale = 1f;

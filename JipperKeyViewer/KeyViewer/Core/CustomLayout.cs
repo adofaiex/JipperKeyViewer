@@ -706,6 +706,8 @@ namespace JipperKeyViewer.KeyViewer
                 node.GhostRainOffsetX = float.IsNaN(node.GhostRainOffsetX) ? 0f : Mathf.Clamp(node.GhostRainOffsetX, -2000f, 2000f);
                 node.GhostRainOffsetY = float.IsNaN(node.GhostRainOffsetY) ? 0f : Mathf.Clamp(node.GhostRainOffsetY, -2000f, 2000f);
                 node.TrailFadePx = float.IsNaN(node.TrailFadePx) ? 50f : Mathf.Clamp(node.TrailFadePx, 0f, 500f);
+                node.TrailEntryFadePx = float.IsNaN(node.TrailEntryFadePx) || float.IsInfinity(node.TrailEntryFadePx)
+                    ? 0f : Mathf.Clamp(node.TrailEntryFadePx, 0f, 500f);
                 node.ReleaseFadeDuration = float.IsNaN(node.ReleaseFadeDuration) ? 0.5f : Mathf.Clamp(node.ReleaseFadeDuration, 0f, 5f);
             }
             // Per-GROUP caps: each layer group (and the ungrouped bucket) gets its own key-like
@@ -1257,7 +1259,7 @@ namespace JipperKeyViewer.KeyViewer
                 //（SetKpsTotalDisplay 等）。文本模式来自 StatTextMode——节点的布局覆盖
                 //（UseCustomStatLayout）或全局开关。
                 StatTextMode(node, out bool statSlim, out bool statCentered, out bool statStacked, out bool statHideLabel);
-                key = CreateKey(node.NodeType == 1 ? -1 : -2, node.X, cy, node.Width, -1, statSlim, true, node.Height, false, statHideLabel, statCentered, statStacked, customStatSlotCursor++);
+                key = CreateKey(node.NodeType == 1 ? -1 : -2, node.X, cy, node.Width, -1, statSlim, true, node.Height, false, statHideLabel, statCentered, statStacked, customStatSlotCursor++, node.IndependentStatTextPositions);
             }
             else
             {
