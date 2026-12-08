@@ -17,23 +17,21 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [string]$Version
+    [string]$Version,
+    [string]$GitHubOutput
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = $Version.TrimStart('v', 'V')
-# A prerelease version keeps its suffix verbatim in Info.json / [MelonInfo] / the release tag, but
-# AssemblyVersion can only carry four numbers — so the numeric core feeds the assemblies and the
-# whole string feeds everything else. Without this, cutting e.g. 1.7.3-alpha.1 (the exact form the
-# release workflow's own "Detect prerelease" step looks for) throws here and fails the release job.
-# 预览版后缀原样保留在 Info.json / [MelonInfo] / release tag 中，但程序集版本号只能装 4 段数字——
-# 故数字主干供程序集使用、完整字符串供其它位置使用。缺了这一步，打 1.7.3-alpha.1（正是发布工作流
-# 「Detect prerelease」那一步识别的形态）会在此抛错，直接让发布作业失败。
-if ($Version -notmatch '^(?<core>\d+(\.\d+){1,3})(?<pre>-(alpha|beta|rc|pre|dev)(\.\d+)?)?$') {
+$releaseTag = $Version
+# The tag is used verbatim for the download URL. Mod metadata omits the optional v prefix,
+# and assembly attributes use only the numeric core.
+# 下载地址保留原始标签。模组版本去掉可选的 v 前缀，程序集版本使用数字主干。
+if ($releaseTag -notmatch '\A[vV]?(?<core>[0-9]+(\.[0-9]+){1,3})(?<pre>-(alpha|beta|rc|pre|dev)(\.[0-9]+)?)?\z') {
     throw "Invalid version: '$Version' (expected e.g. 1.7.1 or 1.7.3-alpha.1)"
 }
 $coreVersion = $Matches['core']
 $isPrerelease = [bool]$Matches['pre']
+$Version = $coreVersion + $Matches['pre']
 # Assembly versions allow exactly 4 numeric parts — pad shorter inputs to 4 and reject 5+.
 # 程序集版本号只允许 4 段数字——不足补 0，超过 4 段报错。
 $parts = @($coreVersion.Split('.'))
@@ -98,8 +96,13 @@ if ($isPrerelease) {
 } else {
     Update-File 'Repository.json' { param($t)
         $t -replace '("Version"\s*:\s*")[^"]+(")', ('${1}' + $Version + '${2}') `
-           -replace '(releases/download/)[^/]+(/)', ('${1}' + $Version + '${2}')
+          -replace '(releases/download/)[^/]+(/)', ('${1}' + $releaseTag + '${2}')
     }
 }
 
-Write-Host "Version set to $Version everywhere."
+if ($GitHubOutput) {
+    @("tag=$releaseTag", "version=$Version", "is_prerelease=$($isPrerelease.ToString().ToLowerInvariant())") |
+        Out-File -LiteralPath $GitHubOutput -Encoding utf8 -Append
+}
+
+Write-Host "Mod version $Version for release tag $releaseTag."

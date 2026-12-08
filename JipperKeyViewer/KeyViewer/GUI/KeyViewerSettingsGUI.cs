@@ -617,6 +617,7 @@ namespace JipperKeyViewer.KeyViewer
                 Settings.Data.Count[i] = 0;
             foreach (FmNode node in Settings.Data.CustomNodes)
                 if (node != null) node.Count = 0;
+            if (IsCustomLayout) RecalculateCustomTotalCount();
             ClearKpsTimers();
             if (Keys != null)
                 for (int i = 0; i < Keys.Length; i++)

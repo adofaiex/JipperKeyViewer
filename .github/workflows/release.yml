@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number (e.g. 1.5.1). Tag v{version} will be created.'
+        description: 'Release tag (e.g. 1.7.3 or v1.7.3-alpha.2)'
         required: true
       release_notes:
         description: 'Release notes (Markdown). Copy template from .github/RELEASE_TEMPLATE.md'
@@ -43,28 +43,6 @@ jobs:
       - name: Restore NuGet packages
         run: dotnet restore JipperKeyViewer.slnx
 
-      - name: Set version
-        id: ver
-        shell: pwsh
-        run: |
-          if ("${{ github.event.inputs.version }}") {
-            $v = "${{ github.event.inputs.version }}"
-          } else {
-            $v = "${{ github.ref_name }}"
-          }
-          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "Version: $v"
-
-      - name: Detect prerelease
-        id: pre
-        shell: pwsh
-        run: |
-          if ("${{ steps.ver.outputs.version }}" -match '-(pre|rc|alpha|beta|dev)') {
-            "is_prerelease=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          } else {
-            "is_prerelease=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          }
-
       # Patch the version into the sources before building: the projects deliberately keep the
       # hand-written AssemblyInfo.cs as the single version source (GenerateAssemblyInfo=false,
       # msbuild's /p:Version stays ignored), and the version also lives in Info.json /
@@ -73,8 +51,11 @@ jobs:
       #（GenerateAssemblyInfo=false，/p:Version 依然无效），版本号还存在于
       # Info.json / Repository.json / [MelonInfo]。打 tag 发版前本地也可运行同一脚本。
       - name: Apply version to sources
+        id: ver
+        env:
+          RELEASE_TAG: ${{ inputs.version || github.ref_name }}
         shell: pwsh
-        run: ./tools/SetVersion.ps1 -Version "${{ steps.ver.outputs.version }}"
+        run: ./tools/SetVersion.ps1 -Version $env:RELEASE_TAG -GitHubOutput $env:GITHUB_OUTPUT
 
       # ========== Build (single variant) ==========
 
@@ -107,9 +88,6 @@ jobs:
           Copy-Item bin\JipperKeyViewer.Loader.UMM.dll $dist\
           Copy-Item bin\JipperKeyViewer.Loader.Melon.dll $dist\
           Copy-Item JipperKeyViewer\Info.json $dist\
-          $info = Get-Content $dist\Info.json -Raw | ConvertFrom-Json
-          $info.Version = '${{ steps.ver.outputs.version }}'
-          $info | ConvertTo-Json | Set-Content $dist\Info.json -Encoding utf8
 
       - name: Prepare release body
         id: body
@@ -135,9 +113,9 @@ jobs:
         if: steps.body.outputs.has_body == '1'
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.inputs.version }}
+          tag_name: ${{ steps.ver.outputs.tag }}
           body_path: dist/release-body.md
-          prerelease: ${{ steps.pre.outputs.is_prerelease == 'true' }}
+          prerelease: ${{ steps.ver.outputs.is_prerelease == 'true' }}
           files: |
             dist/JipperKeyViewer.zip
         env:
@@ -147,9 +125,9 @@ jobs:
         if: steps.body.outputs.has_body == '0'
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ steps.ver.outputs.tag }}
           generate_release_notes: true
-          prerelease: ${{ steps.pre.outputs.is_prerelease == 'true' }}
+          prerelease: ${{ steps.ver.outputs.is_prerelease == 'true' }}
           body: |
             ---
             **Build Date**: ${{ steps.body.outputs.date }}

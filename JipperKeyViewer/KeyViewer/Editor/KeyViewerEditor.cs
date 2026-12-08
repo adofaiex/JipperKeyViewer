@@ -638,16 +638,16 @@ namespace JipperKeyViewer.KeyViewer
         /// <summary>Clear the whole canvas (undoable). / 清空整个画布（可撤销）。</summary>
         private void EditorWipeCanvas()
         {
-            if (Settings.Data.CustomNodes.Count == 0) return;
-            foreach (FmNode node in Settings.Data.CustomNodes)
+            List<FmNode> nodes = Settings.Data.CustomNodes;
+            if (nodes.Count == 0) return;
+            var removedCounts = new Dictionary<int, int>(nodes.Count);
+            foreach (FmNode node in nodes)
             {
                 ClearCaptureForNode(node);
+                if (node != null) removedCounts[node.Id] = node.Count;
             }
             Settings.Data.CustomNodes = new List<FmNode>();
-            EnsureCustomNodes(); // wipe every group too — no members survive / 连组一并清——无成员存活
-            editorSelection.Clear();
-            PushEditorHistory(false);
-            EditorMutated();
+            CommitEditorDeletion(EditorHistory.CountEdit.ForDeletedNodes(removedCounts));
         }
 
         /// <summary>Seed a node's per-node rain shadow from its selected rain row's settings. /
@@ -841,17 +841,17 @@ namespace JipperKeyViewer.KeyViewer
                 if (removed != null) removedCounts[removed.Id] = removed.Count;
                 Settings.Data.CustomNodes.Remove(removed);
             }
+            CommitEditorDeletion(EditorHistory.CountEdit.ForDeletedNodes(removedCounts));
+        }
+
+        private void CommitEditorDeletion(EditorHistory.CountEdit counts)
+        {
             editorSelection.Clear();
-            // Prune groups that just lost their last member. /
-            // 剔除刚刚失去全部成员的组。
+            // Prune groups that just lost their last member. / 剔除刚刚失去全部成员的组。
             EnsureCustomNodes();
             try
             {
-                string snapshot = SnapshotEditorDocument();
-                if (removedCounts.Count > 0)
-                    editorHistory.PushCountEdit(snapshot, EditorHistory.CountEdit.ForDeletedNodes(removedCounts));
-                else
-                    editorHistory.Push(snapshot);
+                editorHistory.PushCountEdit(SnapshotEditorDocument(), counts);
             }
             catch (Exception e)
             {
@@ -1119,6 +1119,7 @@ namespace JipperKeyViewer.KeyViewer
                     if (keyLike && KeyLikeCountInGroup(template.GroupId) >= CustomKeyNodeCap) continue;
                     if (!keyLike && UnboundImageCountInGroup(template.GroupId) >= 8) continue;
                     FmNode copy = template.Clone();
+                    copy.Count = 0;
                     copy.Id = Settings.Data.CustomNodeNextId++;
                     copy.X += dx * i;
                     copy.Y += dy * i;
@@ -2354,24 +2355,9 @@ namespace JipperKeyViewer.KeyViewer
                     EditorMutated();
                 }
                 GUI.enabled = true;
-                if (GUILayout.Button(new GUIContent("✕", I18n.Tr("fm_gtip_del")), GUILayout.Width(30f)))
+                if (GUILayout.Button(new GUIContent("✕", I18n.Tr("fm_gtip_del")), GUILayout.Width(30f))
+                    && EditorDeleteGroup(i))
                 {
-                    string deadId = g.Id;
-                    groups.RemoveAt(i);
-                    foreach (FmNode n in Settings.Data.CustomNodes)
-                        if (n != null && n.GroupId == deadId) n.GroupId = "";
-                    if (fmActiveGroupId == deadId) fmActiveGroupId = "";
-                    PushEditorHistory(false);
-                    EditorMutated();
-                    // Close the row BEFORE leaving the loop: the old bare `break` skipped the
-                    // EndHorizontal below, so everything drawn afterwards in this pass (the
-                    // add-group button, EndScrollView, DragWindow) was laid out inside a stray
-                    // group — mismatched-LayoutGroup errors and a mangled panel on every group
-                    // delete. This was the only unbalanced Begin/End pair in the file.
-                    // 必须先闭合该行再跳出：过去裸 `break` 跳过了下面的 EndHorizontal，本次 pass
-                    // 之后绘制的一切（加组按钮、EndScrollView、DragWindow）都被排进一个游离的
-                    // 布局组——每次删组都报 mismatched-LayoutGroup、面板下缘错乱。这是全文件唯一
-                    // 一处不配对的 Begin/End。
                     GUILayout.EndHorizontal();
                     break;
                 }
@@ -2396,6 +2382,29 @@ namespace JipperKeyViewer.KeyViewer
                 PushEditorHistory(false);
                 SaveSettingsFromGui();
             }
+        }
+
+        private bool EditorDeleteGroup(int index)
+        {
+            List<FmLayerGroup> groups = Settings.Data.LayerGroups;
+            string groupId = groups[index].Id;
+            int keyCount = KeyLikeCountInGroup("") + KeyLikeCountInGroup(groupId);
+            int imageCount = UnboundImageCountInGroup("") + UnboundImageCountInGroup(groupId);
+            // A group delete only ungroups its members. Reject a merge that a later load would
+            // trim, which could otherwise remove even nodes that were outside the deleted group.
+            // 删组只移出成员。提前拒绝加载时会被裁剪的合并，避免误删原本不在该组里的节点。
+            if (keyCount > CustomKeyNodeCap || imageCount > 8)
+            {
+                Loader.Warning("KeyViewer: group deletion refused — its nodes would exceed the ungrouped node cap");
+                return false;
+            }
+            groups.RemoveAt(index);
+            foreach (FmNode node in Settings.Data.CustomNodes)
+                if (node != null && node.GroupId == groupId) node.GroupId = "";
+            if (fmActiveGroupId == groupId) fmActiveGroupId = "";
+            PushEditorHistory(false);
+            EditorMutated();
+            return true;
         }
 
         /// <summary>Incremental drag with a snap correction on top: the accumulated delta is the

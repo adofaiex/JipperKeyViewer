@@ -26,6 +26,7 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using Newtonsoft.Json;
@@ -357,6 +358,8 @@ namespace JipperKeyViewer.KeyViewer
             public string OutputPath;
             public string SettingsJson;
             public string InfoJson;
+            public string ImagesRoot;
+            public string FontsRoot;
             public Dictionary<string, string> Assets;
             public string FontFile;
             public long TextBytes;
@@ -405,25 +408,25 @@ namespace JipperKeyViewer.KeyViewer
             ProfileData data;
             try
             {
-                data = JsonConvert.DeserializeObject<ProfileData>(json, ProfileData.ProfileSerializer);
+                data = ReadProfileDocument(json);
             }
             catch (Exception e)
             {
                 Loader.Error($"KeyViewer: cannot export profile '{profileName}': {e.Message}");
                 return null;
             }
-            if (data == null) return null;
-            data.SyncArraysFromLists();
-
             // Rewrite asset references to bare file names and collect the files to bundle. Done on
             // the DESERIALIZED COPY, never on Settings.Data — mutating the live settings would point
             // the running overlay at nothing the moment the user exports. / 把资源引用改写为纯文件名
             // 并收集待打包文件。改动只作用于「反序列化出的副本」，绝不作用于 Settings.Data——改
             // 实时设置会让用户一按导出，正在运行的覆盖层就指向空。
+            string modPath = Loader.ResolveModPath();
+            string imagesRoot = Path.GetFullPath(Path.Combine(modPath, "CustomImages"));
+            string fontsRoot = Path.GetFullPath(Path.Combine(modPath, "CustomFont"));
             Dictionary<string, string> assets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                CollectPackageAssets(data, assets);
+                CollectPackageAssets(data, imagesRoot, assets);
             }
             catch (Exception e)
             {
@@ -442,7 +445,7 @@ namespace JipperKeyViewer.KeyViewer
                 && fontList != null
                 && data.FontIndex >= 0 && data.FontIndex < fontList.Count)
                 fontSelection = fontList[data.FontIndex].name; // legacy profiles that never stored FontName / 从未写过 FontName 的旧配置
-            string fontFile = FindCustomFontFile(fontSelection);
+            string fontFile = FindCustomFontFile(fontSelection, fontsRoot);
             if (fontFile != null) data.FontName = fontSelection;
             string settingsJson;
             string infoJson;
@@ -481,6 +484,8 @@ namespace JipperKeyViewer.KeyViewer
                 OutputPath = Path.Combine(PackagesDir, SanitizeFileName(profileName) + PackageExtension),
                 SettingsJson = settingsJson,
                 InfoJson = infoJson,
+                ImagesRoot = imagesRoot,
+                FontsRoot = fontsRoot,
                 Assets = assets,
                 FontFile = fontFile,
                 TextBytes = expandedBytes
@@ -504,9 +509,11 @@ namespace JipperKeyViewer.KeyViewer
                     WriteEntry(archive, PackageInfoEntry, plan.InfoJson);
                     byte[] buffer = plan.Assets.Count != 0 || plan.FontFile != null ? new byte[64 * 1024] : null;
                     foreach (KeyValuePair<string, string> pair in plan.Assets)
-                        WriteFileEntry(archive, PackageAssetsPrefix + pair.Key, pair.Value, buffer, ref total, cancellation);
+                        WriteFileEntry(archive, PackageAssetsPrefix + pair.Key, plan.ImagesRoot, pair.Value,
+                            buffer, ref total, cancellation);
                     if (plan.FontFile != null)
-                        WriteFileEntry(archive, PackageFontsPrefix + Path.GetFileName(plan.FontFile), plan.FontFile, buffer, ref total, cancellation);
+                        WriteFileEntry(archive, PackageFontsPrefix + Path.GetFileName(plan.FontFile), plan.FontsRoot,
+                            plan.FontFile, buffer, ref total, cancellation);
                 }
                 if (new FileInfo(tempPath).Length > MaxPackageFileBytes)
                     throw new InvalidDataException($"Package file exceeds {MaxPackageFileBytes} bytes");
@@ -544,27 +551,27 @@ namespace JipperKeyViewer.KeyViewer
             public void Dispose() { try { File.Delete(tempPath); } catch { } }
         }
 
-        private static void CollectPackageAssets(ProfileData data, Dictionary<string, string> assets)
+        private static void CollectPackageAssets(ProfileData data, string imagesRoot, Dictionary<string, string> assets)
         {
             void CollectRainSprites(List<RainSpriteConfig> sprites)
             {
                 if (sprites == null) return;
                 foreach (RainSpriteConfig sprite in sprites)
-                    if (sprite != null) sprite.Path = CollectAsset(sprite.Path, assets);
+                    if (sprite != null) sprite.Path = CollectAsset(sprite.Path, imagesRoot, assets);
             }
 
             // Include saved styles even when their switches are off: they can be enabled later.
             // 开关暂时关闭的样式也打包，避免接收方重新启用时丢图。
-            data.OutlineImagePath = CollectAsset(data.OutlineImagePath, assets);
+            data.OutlineImagePath = CollectAsset(data.OutlineImagePath, imagesRoot, assets);
             CollectRainSprites(data.RainSprites);
             if (data.CustomNodes == null) return;
             foreach (FmNode node in data.CustomNodes)
             {
                 if (node == null) continue;
-                node.ImagePath = CollectAsset(node.ImagePath, assets);
-                node.ImagePathPressed = CollectAsset(node.ImagePathPressed, assets);
-                node.VideoPath = CollectAsset(node.VideoPath, assets);
-                node.OutlineImagePath = CollectAsset(node.OutlineImagePath, assets);
+                node.ImagePath = CollectAsset(node.ImagePath, imagesRoot, assets);
+                node.ImagePathPressed = CollectAsset(node.ImagePathPressed, imagesRoot, assets);
+                node.VideoPath = CollectAsset(node.VideoPath, imagesRoot, assets);
+                node.OutlineImagePath = CollectAsset(node.OutlineImagePath, imagesRoot, assets);
                 CollectRainSprites(node.RainSprites);
             }
         }
@@ -575,31 +582,13 @@ namespace JipperKeyViewer.KeyViewer
         /// recipient cannot possibly have. / 把一处资源引用改写为纯文件名并登记源文件。任何无法
         /// 打包的内容一律**置空**：可分享的 .jkv 既不该携带泄露导出方本机目录结构的引用，也不该
         /// 悄悄指向接收方根本不可能拥有的资源。</summary>
-        private static string CollectAsset(string path, Dictionary<string, string> assets)
+        private static string CollectAsset(string path, string imagesRoot, Dictionary<string, string> assets)
         {
             if (string.IsNullOrWhiteSpace(path)) return path ?? "";
-            // An ABSOLUTE path means the user pointed the node at a file somewhere on their
-            // machine. Keeping the path string was intentional (so the export still round-trips),
-            // but two things are not: bundling the file's CONTENT would copy e.g.
-            // C:\Users\<user>\Desktop\private.png into a shareable .jkv, and keeping the string
-            // leaks the exporter's username and directory layout to every recipient. Blank it.
-            // 绝对路径意味着用户把节点指向了机器上某个文件。保留路径字符串是有意的（导出仍可往返），
-            // 但有两件事不是：打包文件**内容**会把 C:\Users\<用户>\Desktop\private.png 复制进可
-            // 分享的 .jkv；保留字符串则把导出方的用户名与目录结构泄露给每个接收方。置空。
-            if (Path.IsPathRooted(path))
-            {
-                Loader.Warning($"KeyViewer: export dropped the reference to '{path}' — absolute paths are neither bundled nor shared");
-                return "";
-            }
-            string resolved = ResolveCustomImagePath(path);
-            // An unresolvable relative path is written back VERBATIM into the package's
-            // settings.json, leaking the local directory layout. Blank it instead; the receiving
-            // side then shows the documented "image not found" placeholder.
-            // 解析不到的相对路径会被**原样**写进包内 settings.json，泄露本机目录结构。改为置空，
-            // 接收方会显示有文档说明的"图片未找到"占位。
+            string resolved = FindPackageExportResource(imagesRoot, path, PackageAssetsPrefix);
             if (resolved == null)
             {
-                Loader.Warning($"KeyViewer: export could not resolve '{path}' — the reference is dropped and no file is bundled");
+                Loader.Warning($"KeyViewer: export did not find an eligible CustomImages file for '{path}'");
                 return "";
             }
             string fileName = Path.GetFileName(resolved);
@@ -610,9 +599,9 @@ namespace JipperKeyViewer.KeyViewer
             // 同一文件经不同相对路径引用可去重；不同文件同名则不能静默合并，否则接收方会引用错资源。
             if (assets.TryGetValue(fileName, out string existing))
             {
-                string a = Path.GetFullPath(existing);
-                string b = Path.GetFullPath(resolved);
-                if (!string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
+                StringComparison comparison = Path.DirectorySeparatorChar == '\\'
+                    ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                if (!string.Equals(existing, resolved, comparison))
                     throw new InvalidDataException($"Asset basename collision: {existing} and {resolved}");
                 return fileName;
             }
@@ -620,40 +609,45 @@ namespace JipperKeyViewer.KeyViewer
             return fileName;
         }
 
+        private static string FindPackageExportResource(string root, string path, string prefix)
+        {
+            try
+            {
+                string relative = path.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+                if (Path.IsPathRooted(relative) || relative.IndexOf(':') >= 0) return null;
+                // Export is intentionally confined to the resource directory even if the local
+                // runtime can resolve files elsewhere. / 导出只从资源目录取文件。
+                string fullPath = GetSafePackageTargetPath(root, relative);
+                GetSafePackageRelativePath(prefix + Path.GetFileName(fullPath), prefix);
+                return File.Exists(fullPath) ? fullPath : null;
+            }
+            catch (Exception e) when (e is ArgumentException || e is InvalidDataException || e is IOException
+                || e is UnauthorizedAccessException || e is NotSupportedException)
+            {
+                return null;
+            }
+        }
+
         /// <summary>Resolve a "Custom: name" font selection to its file under CustomFont\ (either
         /// extension tried). Non-custom selections and missing files return null — the caller then
         /// bundles nothing. / 把「Custom: 名称」的字体选择解析为 CustomFont\ 下的文件（尝试两种
         /// 扩展名）。非自定义选择或缺文件返回 null——调用方即不打包字体。</summary>
-        private static string FindCustomFontFile(string fontSelection)
+        private static string FindCustomFontFile(string fontSelection, string fontsRoot)
         {
             if (string.IsNullOrWhiteSpace(fontSelection)) return null;
             const string customPrefix = "Custom: ";
             if (!fontSelection.StartsWith(customPrefix, StringComparison.Ordinal)) return null;
             string name = fontSelection.Substring(customPrefix.Length).Trim();
             if (string.IsNullOrEmpty(name)) return null;
-            // FontName is a plain JSON string inside the profile, and a profile can arrive from a
-            // .jkv — so it is attacker-controlled. It is concatenated straight into a path here, so
-            // "Custom: ..\..\..\Users\<user>\Documents\secret" would have made the EXPORT read that
-            // file and copy it into the package. Keep the name to a bare file name.
-            // FontName 是配置里的普通 JSON 字符串，而配置可以来自 .jkv——即攻击者可控。此处直接
-            // 拼进路径，"Custom: ..\..\..\Users\<用户>\Documents\secret" 会让**导出**读出该文件
-            // 并打进包里。限定为纯文件名。
-            if (name.IndexOfAny(new[] { '/', '\\', ':', '*', '?', '"', '<', '>', '|' }) >= 0
-                || name.Contains(".."))
+            // The font catalogue names files in the root CustomFont directory by their stems.
+            // 字体列表用 CustomFont 顶层文件的主文件名表示字体。
+            if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name.IndexOfAny(new[] { '/', '\\', ':' }) >= 0)
             {
                 Loader.Warning($"KeyViewer: export skipped the font '{fontSelection}' — the name is not a plain file name");
                 return null;
             }
-            try
-            {
-                string dir = Path.Combine(Loader.ResolveModPath(), "CustomFont");
-                string ttf = Path.Combine(dir, name + ".ttf");
-                if (File.Exists(ttf)) return ttf;
-                string otf = Path.Combine(dir, name + ".otf");
-                if (File.Exists(otf)) return otf;
-            }
-            catch (Exception) { /* an unreadable mod path just means no font bundled / 模组路径不可读仅意味着不打包字体 */ }
-            return null;
+            return FindPackageExportResource(fontsRoot, name + ".ttf", PackageFontsPrefix)
+                ?? FindPackageExportResource(fontsRoot, name + ".otf", PackageFontsPrefix);
         }
 
         private static void WriteEntry(ZipArchive archive, string name, string content)
@@ -666,10 +660,12 @@ namespace JipperKeyViewer.KeyViewer
                 w.Write(content ?? "");
         }
 
-        private static void WriteFileEntry(ZipArchive archive, string name, string sourcePath,
+        private static void WriteFileEntry(ZipArchive archive, string name, string sourceRoot, string sourcePath,
             byte[] buffer, ref long total, CancellationToken cancellation)
         {
             cancellation.ThrowIfCancellationRequested();
+            // A source can change into a link after the plan was built on the game thread.
+            GetSafePackageTargetPath(sourceRoot, sourcePath);
             using (FileStream source = File.OpenRead(sourcePath))
             {
                 if (source.Length > MaxPackageEntryBytes || source.Length > MaxPackageExpandedBytes - total)
@@ -719,9 +715,37 @@ namespace JipperKeyViewer.KeyViewer
 
         /// <summary>Prepare a package in the background, then install and activate it on the game thread.
         /// / 后台准备配置包，再在游戏线程安装资源和激活配置。</summary>
+        private sealed class PendingPackageMigration
+        {
+            public readonly string Name;
+            public readonly byte[] Identity;
+
+            public PendingPackageMigration(string name, byte[] identity)
+            {
+                Name = name;
+                Identity = identity;
+            }
+        }
+
+        private PendingPackageMigration pendingPackageMigration;
+
         private void BeginPackageImport(string packageName)
         {
             if (IsPackageBusy) return;
+            if (pendingPackageMigration != null) DismissProfileMigrationChoice();
+            BeginPackageImportCore(packageName, null);
+        }
+
+        private void ResumePackageMigration(ProfileMigrationChoice choice)
+        {
+            if (IsPackageBusy) return;
+            PendingPackageMigration pending = pendingPackageMigration;
+            DismissProfileMigrationChoice();
+            BeginPackageImportCore(pending.Name, choice, pending.Identity);
+        }
+
+        private void BeginPackageImportCore(string packageName, ProfileMigrationChoice? choice, byte[] expectedIdentity = null)
+        {
             if (metadataLoadError != null)
             {
                 packageMessage = string.Format(I18n.Tr("pkg_err_failed"), metadataLoadError);
@@ -732,12 +756,22 @@ namespace JipperKeyViewer.KeyViewer
             var settingsAtStart = Settings;
             var dataAtStart = Settings.Data;
             string profileAtStart = Settings.CurrentProfile;
-            StartPackageJob(token => PreparePackageImport(packagePath, modPath, token), pending =>
+            StartPackageJob(token => choice.HasValue
+                ? PreparePackageImportCore(packagePath, modPath, token, choice, expectedIdentity)
+                : PreparePackageImport(packagePath, modPath, token), pending =>
             {
                 if (!ReferenceEquals(Settings, settingsAtStart) || !ReferenceEquals(Settings.Data, dataAtStart)
                     || Settings.CurrentProfile != profileAtStart || Loader.ResolveModPath() != modPath)
                     return I18n.Tr("pkg_profile_changed");
-                return ApplyPackageImport(packageName, pending);
+                if (pending.MigrationIdentity != null)
+                {
+                    pendingPackageMigration = new PendingPackageMigration(packageName, pending.MigrationIdentity);
+                    pendingMigrationProfile = packageName + PackageExtension;
+                    migrationCopyChoice = ProfileMigrationChoice.KeepExisting;
+                    return "";
+                }
+                float destinationCanvasWidth = pending.Info?.CanvasWidth > 0f ? CanvasWidth : 0f;
+                return ApplyPackageImport(packageName, pending, destinationCanvasWidth);
             }, "pkg_err_failed");
         }
 
@@ -747,10 +781,15 @@ namespace JipperKeyViewer.KeyViewer
             public KvPackageInfo Info;
             public PackageImportTransaction Transaction;
             public List<string> Warnings;
-            public void Dispose() => Transaction.Dispose();
+            public byte[] MigrationIdentity;
+            public void Dispose() => Transaction?.Dispose();
         }
 
         private static PreparedPackageImport PreparePackageImport(string packagePath, string modPath, CancellationToken cancellation)
+            => PreparePackageImportCore(packagePath, modPath, cancellation, null, null);
+
+        private static PreparedPackageImport PreparePackageImportCore(string packagePath, string modPath,
+            CancellationToken cancellation, ProfileMigrationChoice? choice, byte[] expectedIdentity)
         {
             PackageImportTransaction transaction = null;
             try
@@ -760,37 +799,17 @@ namespace JipperKeyViewer.KeyViewer
                 {
                     if (stream.Length > MaxPackageFileBytes)
                         throw new InvalidDataException($"Package file exceeds {MaxPackageFileBytes} bytes");
+                    if (choice.HasValue && !ReadPackageIdentity(stream, cancellation).SequenceEqual(expectedIdentity))
+                        throw new InvalidDataException(I18n.Tr("pkg_source_changed"));
                     using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
                     ValidatePackageArchive(archive);
                     ZipArchiveEntry settingsEntry = archive.Entries.FirstOrDefault(e =>
                         string.Equals((e.FullName ?? "").Replace('\\', '/'), PackageSettingsEntry, StringComparison.OrdinalIgnoreCase));
                     if (settingsEntry == null) throw new InvalidDataException("Package settings.json is missing");
                     string json = ReadPackageEntryTextCore(settingsEntry, MaxPackageSettingsBytes, cancellation, out long settingsBytes);
-                    // Root-object property, not a substring: a truncated settings.json that merely
-                    // contains the literal "Count" somewhere (a node label, a path) passed this gate,
-                    // and PopulateObject then left the CONSTRUCTOR defaults in place — a silently
-                    // empty profile reported as a successful import. KeyViewer already has the
-                    // correct helper, written for exactly this class of bug.
-                    // 必须按根对象属性判定而非子串：被截断的 settings.json 只要某处（节点文字、
-                    // 路径）含字面量 "Count" 就能通过该闸门，而 PopulateObject 随后留下**构造默认值**
-                    // ——静默产出一份空白配置并报告"导入成功"。KeyViewer 已有为这类问题写的
-                    // 正确实现。
-                    if (!HasRootProperty(json, "Count"))
-                        throw new InvalidDataException("Package settings has no Count field");
-
                     // Detached DTO and value-type fields only. Unity objects are touched at apply.
-                    var imported = new ProfileData();
-                    JsonConvert.PopulateObject(json, imported, ProfileData.ProfileSerializer);
                     var warnings = new List<string>();
-                    imported.SyncArraysFromLists(warnings.Add);
-                    if (imported.Count == null || imported.Count.Length > MaxKeySlots)
-                        throw new InvalidDataException("Package Count array is invalid");
-                    if (imported.Count.Length != MaxKeySlots)
-                    {
-                        int[] c = new int[MaxKeySlots];
-                        Array.Copy(imported.Count, c, Math.Min(imported.Count.Length, MaxKeySlots));
-                        imported.Count = c;
-                    }
+                    var imported = ReadProfileDocumentCore(json, out ProfilePanelPositions positions, warnings.Add);
                     // Element caps, matching the DmNote importer. EnsureCustomNodes' limits are
                     // PER GROUP, so a package that simply declares hundreds of distinct GroupIds
                     // walked straight past them: the group lookup is a full list scan, giving
@@ -806,12 +825,23 @@ namespace JipperKeyViewer.KeyViewer
                     if (imported.LayerGroups != null && imported.LayerGroups.Count > MaxPackageGroups)
                         throw new InvalidDataException($"Package has {imported.LayerGroups.Count} layer groups (limit {MaxPackageGroups})");
 
-                    // Interpret the original field presence before serialization adds defaults.
-                    // Unknown provenance must be rejected before installing any resource.
-                    RequireProfileMigrationOrigin(imported, HasRootProperty(json, "FullKpsPosition"));
-                    ApplyProfileValueMigrations(imported, HasRootProperty(json, "FullKpsPosition"));
-                    imported.DataVersion = Math.Max(imported.DataVersion, KeyViewerSettings.CurrentVersion);
                     KvPackageInfo info = ReadPackageInfo(archive, cancellation, out long infoBytes);
+                    // A 1.7.2 header identifies the exporter; it cannot settle either migration.
+                    // 1.7.2 的包头仅说明导出版本，两项迁移仍需分别确认。
+                    bool needsLegacyChoice = ProfileMigrationNeedsChoice(imported, positions)
+                        && string.Equals(info?.ModVersion, "1.7.2.0", StringComparison.Ordinal);
+                    if (needsLegacyChoice)
+                    {
+                        if (!choice.HasValue)
+                            return new PreparedPackageImport { MigrationIdentity = ReadPackageIdentity(stream, cancellation) };
+                        ApplyProfileMigrationChoice(imported, positions, choice.Value);
+                    }
+                    else
+                    {
+                        if (choice.HasValue) throw new InvalidDataException(I18n.Tr("pkg_source_changed"));
+                        RequireProfileMigrationOrigin(imported, positions);
+                        ApplyProfileValueMigrations(imported, positions);
+                    }
                     transaction = new PackageImportTransaction(modPath, settingsBytes + infoBytes);
                     StagePackageResources(archive, transaction, modPath, cancellation);
                     cancellation.ThrowIfCancellationRequested();
@@ -825,7 +855,28 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
-        private string ApplyPackageImport(string packageName, PreparedPackageImport pending)
+        private static byte[] ReadPackageIdentity(FileStream stream, CancellationToken cancellation)
+        {
+            // Bind choices to the exact archive, including its resources. / 选择只适用于同一份完整包。
+            long position = stream.Position;
+            stream.Position = 0;
+            using (var hash = SHA256.Create())
+            {
+                var buffer = new byte[64 * 1024];
+                while (true)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    int read = stream.Read(buffer, 0, buffer.Length);
+                    if (read == 0) break;
+                    hash.TransformBlock(buffer, 0, read, buffer, 0);
+                }
+                hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                stream.Position = position;
+                return hash.Hash;
+            }
+        }
+
+        private string ApplyPackageImport(string packageName, PreparedPackageImport pending, float destinationCanvasWidth)
         {
             var imported = pending.Data;
             var info = pending.Info;
@@ -835,7 +886,7 @@ namespace JipperKeyViewer.KeyViewer
             {
                 if (metadataLoadError != null) throw new IOException(metadataLoadError);
                 foreach (string warning in pending.Warnings) Loader.Warning(warning);
-                AdaptPackageToResolution(imported, info);
+                AdaptPackageToResolution(imported, info, destinationCanvasWidth);
                 string baseName = string.IsNullOrWhiteSpace(info?.Name) ? packageName : info.Name;
                 string newName = MakeUniqueProfileName(baseName);
 
@@ -1001,7 +1052,7 @@ namespace JipperKeyViewer.KeyViewer
             string target = Path.GetFullPath(Path.Combine(rootFull, relative));
             string rootPrefix = rootFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                 + Path.DirectorySeparatorChar;
-            if (!target.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+            if (!target.StartsWith(rootPrefix, StringComparison.Ordinal))
                 throw new InvalidDataException($"Package entry escapes its target directory: {relative}");
 
             // Checking the file alone misses a linked CustomImages/CustomFonts root (including
@@ -1019,7 +1070,7 @@ namespace JipperKeyViewer.KeyViewer
                 catch (FileNotFoundException) { }
                 catch (DirectoryNotFoundException) { }
                 if (string.Equals(current.TrimEnd(Path.DirectorySeparatorChar), rootBoundary,
-                    StringComparison.OrdinalIgnoreCase)) break;
+                    StringComparison.Ordinal)) break;
                 current = Path.GetDirectoryName(current);
             }
             return target;
@@ -1098,11 +1149,11 @@ namespace JipperKeyViewer.KeyViewer
 
         /// <summary>Rescale the imported layout from the export-time aspect ratio to the current one.
         /// / 把导入的布局从导出时的宽高比缩放到当前宽高比。</summary>
-        private void AdaptPackageToResolution(ProfileData data, KvPackageInfo info)
+        private static void AdaptPackageToResolution(ProfileData data, KvPackageInfo info, float canvasWidth)
         {
-            if (data?.CustomNodes == null || info == null) return;
-            if (info.CanvasWidth <= 0f || Mathf.Approximately(info.CanvasWidth, CanvasWidth)) return;
-            float scale = CanvasWidth / info.CanvasWidth;
+            if (data?.CustomNodes == null || info == null || info.CanvasWidth <= 0f
+                || Mathf.Approximately(info.CanvasWidth, canvasWidth)) return;
+            float scale = canvasWidth / info.CanvasWidth;
             if (float.IsNaN(scale) || float.IsInfinity(scale) || scale <= 0f) return;
             // Clamp: a corrupt CanvasWidth (say 1e-6) would otherwise fling every node off-canvas,
             // and a layout that far out of range has no correct interpretation to preserve. /

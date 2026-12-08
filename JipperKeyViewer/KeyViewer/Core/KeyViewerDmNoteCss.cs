@@ -859,7 +859,7 @@ namespace JipperKeyViewer.KeyViewer
             try
             {
                 string dir = Path.GetDirectoryName(presetPath);
-                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return embedded;
                 string sameName = Path.Combine(dir, Path.GetFileNameWithoutExtension(presetPath) + ".css");
                 if (File.Exists(sameName))
                 {

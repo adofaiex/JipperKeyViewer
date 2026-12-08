@@ -178,6 +178,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         public void SetKeyScale(int keyIndex, float scale)
         {
             if (rainScales == null || keyIndex < 0 || keyIndex >= rainScales.Length) return;
+            scale = IsFinite(scale) ? Mathf.Max(0f, scale) : 1f;
             if (rainScales[keyIndex] == scale) return;
             rainScales[keyIndex] = scale;
             MarkDirty();
@@ -282,14 +283,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
 
         private bool EmitDrop(VertexHelper vh, RawRain rain, bool drawMain, bool buildPlan)
         {
-            if (buildPlan)
-            {
-                bool spriteBody = drawMain && rain.sprite != null && !(rain.dotted && rain.dotLength > 0.5f);
-                if (!spriteBody) return batchPlan.Add(null, rain, drawMain, RainDrawPart.All);
-                if ((rain.glowEnabled || rain.shadowEnabled || rain.outlineEnabled)
-                    && !batchPlan.Add(null, rain, drawMain, RainDrawPart.Effects)) return false;
-                return batchPlan.Add(rain.sprite.texture, rain, drawMain, RainDrawPart.Body);
-            }
+            if (buildPlan) return batchPlan.AddDrop(rain, drawMain);
             DrawDrop(vh, rain, drawMain);
             if (HasVertexCapacity(vh.currentVertCount)) return true;
             WarnVertexBudget();
@@ -344,7 +338,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             // / NaN 能通过所有 `<=` 比较，坏矩形/缩放会把 NaN 顶点写进共享 mesh，一个坏雨滴就会
             // 污染整块雨滴画布。无穷同样致命而此前被漏掉：守卫只对 scaleF 测了 IsInfinity，
             // 故无限宽会产出 xMin=-Inf / xMax=+Inf 并被 AddQuad 写进共享 mesh。
-            if (!IsFiniteRect(r) || !IsFinite(rain.scaleF)) return;
+            if (!IsFiniteRect(r) || !IsFinite(rain.scaleF) || rain.scaleF <= 0f) return;
             float baseA = rain.isGhost && !drawMain ? rain.alpha : rain.mainColor.a * rain.alpha;
             // Direction-aware trail geometry. The motion model ALWAYS grows the rect along the
             // drop's travel axis, but the gradient params (dNear/dFar/trackHeight/fadePx) and the
@@ -378,7 +372,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             {
                 Color sc = rain.shadowColor;
                 sc.a *= baseA;
-                if (rain.dotted && rain.dotLength > 0.5f)
+                if (rain.HasDottedTrail)
                     DrawDottedRainRect(vh, rain, new Rect(r.xMin + rain.shadowOffsetX * sf, r.yMin + rain.shadowOffsetY * sf,
                         r.width, r.height), sc, sc, simple, horizontal, reversed);
                 else
@@ -400,7 +394,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 // 精灵完全遮住。宽度必须为正才可能形成描边。
                 if (ow > 0.01f)
                 {
-                    if (rain.dotted && rain.dotLength > 0.5f)
+                    if (rain.HasDottedTrail)
                     {
                         // Dotted outline: segment the EXPANDED rect and let the dotted body (drawn
                         // next) cover its middle, which yields a dotted ring. Going through the
@@ -420,16 +414,14 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             }
             if (drawMain && part != RainDrawPart.Effects)
             {
-                if (rain.sprite != null)
+                if (rain.HasSpriteBody)
                 {
-                    if (rain.dotted && rain.dotLength > 0.5f)
-                        return;
                     DrawSpriteDrop(vh, rain, r, baseA);
                     return;
                 }
                 Color cb = rain.mainColor; cb.a = baseA;
                 Color ct = rain.ColorTop; ct.a = baseA;
-                if (rain.dotted && rain.dotLength > 0.5f)
+                if (rain.HasDottedTrail)
                     DrawDottedRainBody(vh, rain, r, cb, ct, simple, horizontal, reversed);
                 else
                     DrawRainQuad(vh, r.xMin, r.xMax, r.yMin, r.yMax, h, cb, ct,
@@ -1312,7 +1304,8 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                     // （所有键、所有雨滴）在本次会话余下时间里全部搞坏。AddTiled 更糟：它的
                     // `while (x < r.xMax - 0.01f)` 循环**没有迭代上限**，xMax 为无穷时永不退出，
                     // 不断撑大 VertexHelper 直到进程卡死。
-                    if (!RainLayer.IsFiniteRect(r) || !RainLayer.IsFinite(rain.scaleF)) continue;
+                    if (!RainLayer.IsFiniteRect(r) || r.width <= 0f || r.height <= 0f
+                        || !RainLayer.IsFinite(rain.scaleF) || rain.scaleF <= 0f) continue;
                     // A real drop is about to be emitted — raise the latch so the NEXT MarkDirty
                     // knows this layer still has content worth clearing.
                     // 即将发出真实雨滴——抬起闩锁，使下一次 MarkDirty 知道本层仍有需清空的内容。
@@ -1379,12 +1372,13 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             float oL, float iL, float iR, float oR, float oB, float iB, float iT, float oT)
         {
             float cbx = bx + bz;
-            if (r.width < cbx && cbx > 0f) { float k = r.width / cbx; bx *= k; bz *= k; }
             float cby = by + bw;
-            if (r.height < cby && cby > 0f) { float k = r.height / cby; by *= k; bw *= k; }
-            float xMin = bx, xMax = r.width - bz, yMin = by, yMax = r.height - bw;
-            if (xMax < xMin) xMax = xMin;
-            if (yMax < yMin) yMax = yMin;
+            bool squeezeX = cbx > 0f && r.width <= cbx;
+            bool squeezeY = cby > 0f && r.height <= cby;
+            float xMin = squeezeX ? r.width * (bx / cbx) : bx;
+            float yMin = squeezeY ? r.height * (by / cby) : by;
+            float xMax = squeezeX ? xMin : r.width - bz;
+            float yMax = squeezeY ? yMin : r.height - bw;
             long nTilesW = (long)Mathf.Ceil((xMax - xMin) / tileW);
             long nTilesH = (long)Mathf.Ceil((yMax - yMin) / tileH);
             // A user-replaceable ghost sprite and a large custom node can otherwise turn one drop
@@ -1394,28 +1388,17 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             // freeze the main thread or allocate millions of vertices.
             // 可替换鬼雨贴图配合大自定义节点会把一滴雨变成无界嵌套平铺循环。带边框路径此前完全没
             // 上限；遇到病态平铺数量时退化为一个拉伸四边形，保留可见鬼雨并防止主线程卡死/顶点爆炸。
-            // A zero/negative tile count means the borders swallowed the whole rect (the default
-            // GhostRain border is 11 px on every side, 22 px total), which happens routinely while
-            // a drop is still growing. That is NOT a reason to skip the method: the four corner
-            // quads below are the ONLY way this drop gets drawn in that state, and returning early
-            // made the ghost vanish outright — dropping its first frames on every spawn. The
-            // center tiling and the border strips need positive counts; the corners never do.
-            // 平铺数为零/负说明边框吃掉了整个矩形（默认鬼雨四边各 11px、合计 22px），而这在雨滴
-            // 生长过程中是常事。这**不是**跳过整个方法的理由：下面的四角四边形在该状态下是这滴
-            // 雨唯一的画法，提前返回会让鬼雨彻底消失——每次生成都丢掉最初几帧。中心平铺与边框
-            // 条带需要正的平铺数，四角不需要。
-            bool hasTiles = nTilesW > 0 && nTilesH > 0;
-            if (hasTiles && (nTilesW > MaxBorderTilesPerAxis || nTilesH > MaxBorderTilesPerAxis))
+            // A squeezed axis has no center tiles. The other axis still has its own border strips.
+            // 一根轴被边框挤满时中心没有平铺，另一根轴仍需画自己的边条。
+            if (nTilesW > MaxBorderTilesPerAxis || nTilesH > MaxBorderTilesPerAxis)
             {
                 RainLayer.AddQuad(vh, r.xMin, r.xMax, r.yMin, r.yMax, oL, oR, oB, oT, c, c);
                 return;
             }
             float px = r.xMin, py = r.yMin;
 
-            if (hasTiles)
-            {
             // Center tiles / 中心平铺
-            for (long j = 0; j < nTilesH; j++)
+            for (long j = 0; nTilesW > 0 && j < nTilesH; j++)
             {
                 float y1 = yMin + j * tileH, y2 = y1 + tileH;
                 float vClip = iT;
@@ -1447,7 +1430,6 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 if (x2 > xMax) { uClip = iL + (iR - iL) * (xMax - x1) / (x2 - x1); x2 = xMax; }
                 RainLayer.AddQuad(vh, px + x1, px + x2, py, py + yMin, iL, uClip, oB, iB, c, c);
                 RainLayer.AddQuad(vh, px + x1, px + x2, py + yMax, py + r.height, iL, uClip, iT, oT, c, c);
-            }
             }
             // Corners / 四角
             RainLayer.AddQuad(vh, px, px + xMin, py, py + yMin, oL, iL, oB, iB, c, c);

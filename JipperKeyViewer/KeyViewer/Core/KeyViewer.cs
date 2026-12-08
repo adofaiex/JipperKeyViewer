@@ -294,8 +294,7 @@ namespace JipperKeyViewer.KeyViewer
         /// <summary>True while any key is held — drives the overlay-wide press transform /
         /// 任一按键按住时为真——驱动覆盖层整体按下变换</summary>
         bool overlayPressAny;
-        /// <summary>UnscaledTime of the last overlay press-state edge (stateless tween anchor) /
-        /// 覆盖层按压状态最近一次边沿的 UnscaledTime（无状态补间锚点）</summary>
+        /// <summary>Unscaled time at the last overlay press-state edge. / 整体按压状态最近切换的时刻。</summary>
         float overlayPressEdgeTime;
         /// <summary>Local-space centre of the overlay's key content (bounding box of all key rects,
         /// in PressObject space). The press transform rotates/scales around THIS point, not the
@@ -850,10 +849,9 @@ namespace JipperKeyViewer.KeyViewer
         {
             Settings = new KeyViewerSettings();
             metadataLoadError = profileLoadError = null;
-            pendingMigrationProfile = null;
+            DismissProfileMigrationChoice();
             lastSaveError = null;
             createMetadataOnly = false;
-            curProfileHasFullKpsPos = false;
             string json;
             try
             {
@@ -1068,8 +1066,11 @@ namespace JipperKeyViewer.KeyViewer
                 Settings.CurrentProfile = "Default";
                 Settings.ProfileNames = new[] { "Default" };
             }
+            // v2 inline settings predate both full-keyboard panels. Resolve foot slots and stamp
+            // the new panel defaults before writing the first split profile.
+            // v2 早于两块全键盘统计面板，首次拆档前完成脚键迁移并为新坐标盖戳。
+            ApplyProfileValueMigrations(Settings.Data, default);
             EnsureSettingsArrays();
-            if (Settings.Data.DataVersion < 3) Settings.Data.DataVersion = 3;
             try
             {
                 // The v2 document has real inline data, but cannot replace an existing v3 file
@@ -1094,80 +1095,8 @@ namespace JipperKeyViewer.KeyViewer
         {
             Loader.Log("Migrating settings v3 → v4: FootKeyBase fixed to 24");
             Settings.Version = 4;
-            var d = Settings.Data;
-            bool needsFootShift = d.DataVersion < 4;
-
-            if (d.KeyViewerStyle == KeyviewerStyle.Key24 || !needsFootShift)
-            {
-                // The current profile needs no shift, but the OTHER profile files still do — the
-                // early return used to skip MigrateAllProfileFiles entirely, and since the meta
-                // Version gate never re-runs the migration, their foot-key counts stayed on the
-                // old 20-base slots forever (permanently zeroed foot counters after the switch).
-                // 当前配置无需平移,但其余 Profile 文件仍需要——早退曾整体跳过
-                // MigrateAllProfileFiles,而 meta Version 门控不会再补跑,它们的脚键计数
-                // 永远留在旧的 20 基线槽位(切换后脚键计数永久为零)。
-                if (d.DataVersion < 4) d.DataVersion = 4;
-                SaveCurrentProfile();
-                if (!MigrateAllProfileFiles())
-                {
-                    Settings.Version = 3; // keep the old meta gate so failed profiles retry next launch
-                    return;
-                }
-                SaveMetaOnly();
-                return;
-            }
-
-            // FootKeySize, not a third inline copy of the same mapping — see the note in
-            // MigrateFootSlots. Both migration copies answering 0 for a style the layout already
-            // supports is how the foot-slot shift would silently stop happening.
-            // 用 FootKeySize，而非同一映射的第三份内联拷贝——见 MigrateFootSlots 处的说明。
-            // 两份迁移拷贝对布局早已支持的样式都答 0，脚键槽位平移就会那样静默地不再发生。
-            int footSize = FootKeySize(d.FootKeyViewerStyle);
-            if (footSize == 0)
-            {
-                // footSize == 0 means "no shift to do" for an OFF foot layout — but ALSO for a
-                // style this build does not know (FootKeySize answers 0 for both, which is the
-                // mapping-sharing comment above about). Only the first case may consume the gate:
-                // for an unrecognised style this would stamp DataVersion=4 with the v3-era counters
-                // still on slots 20.., and nothing could ever shift them afterwards. MigrateFootSlots
-                // already draws exactly that distinction, so ask it instead of re-deciding here.
-                //
-                // footSize == 0 既表示「脚键布局为 Off、无需平移」，**也**表示「本构建不认识的样式」
-                //（FootKeySize 对两者都答 0——正是上方那份共用映射的说明所指）。只有前者才允许消耗
-                // 闸门：若是无法识别的样式，这里会盖上 DataVersion=4，而 v3 时代的计数仍停在
-                // 20.. 槽位上，此后永远没人能再平移它们。MigrateFootSlots 已经精确区分了这两种
-                // 情况，故此处交给它判断，而不是重新决策一遍。
-                MigrateFootSlots(d);
-                SaveCurrentProfile();
-                if (!MigrateAllProfileFiles())
-                {
-                    Settings.Version = 3; // keep the old meta gate so failed profiles retry next launch
-                    return;
-                }
-                SaveMetaOnly();
-                return;
-            }
-
-            if (needsFootShift)
-            {
-            // The SHARED shift (MigrateFootSlots), not an inline copy. The inline version shifted
-            // WITHOUT resizing first: a 16-foot-key v3 profile carries Count[36]/38-entry colour
-            // arrays (the 36-era shape), so Array.Copy ran past the end — an exception that
-            // aborted the whole v3→v4 migration — and with footSize 12 it silently dropped the
-            // tail slots that the shared helper's EnsureColorArray/EnsureRainColorArray resize
-            // fills. Same profile, two different results depending on which path reached it
-            // (compat audit core F5). The shared helper carries the identical gap-only clear and
-            // the deferred-marker gate for unrecognised styles.
-            // 用**共享**的平移（MigrateFootSlots），而非内联拷贝。内联版平移前**不做定长**：
-            // 16 脚键的 v3 配置带着 Count[36]/38 长的颜色数组（36 时代形态），Array.Copy 会越界
-            // ——抛出异常并中止整个 v3→v4 迁移；footSize 为 12 时又静默丢掉共享助手里由
-            // EnsureColorArray/EnsureRainColorArray 定长补足的尾部槽位。同一份配置，因到达路径
-            // 不同而结果不同（兼容审计 core F5）。共享助手带有完全相同的「仅清间隙」逻辑与
-            // 「不认识样式」的推迟标记闸门。
-            MigrateFootSlots(d);
-            }
-            if (d.DataVersion < 4) d.DataVersion = 4;
-
+            // LoadProfile settled the active document. The remaining profiles need the batch pass.
+            // 活动配置已由 LoadProfile 迁移，其余配置仍需批量处理。
             SaveCurrentProfile();
             if (!MigrateAllProfileFiles())
             {
@@ -1184,7 +1113,7 @@ namespace JipperKeyViewer.KeyViewer
             // Existing 8K-24K + foot-key profiles load unchanged.
             Settings.Version = 5;
             EnsureSettingsArrays();
-            if (Settings.Data.DataVersion < 5) Settings.Data.DataVersion = 5;
+            // The active document has already resolved value migrations during LoadProfile.
             try
             {
                 SaveCurrentProfile();
@@ -1206,64 +1135,12 @@ namespace JipperKeyViewer.KeyViewer
         /// <summary>Flip a normalized position to the mod-wide Y convention (0=top, 1=bottom). / 将归一化位置翻转为全 Mod 的 Y 约定(0=顶,1=底)。</summary>
         private static Vector2 FlipYConvention(Vector2 v) => new Vector2(v.x, Mathf.Clamp01(1f - v.y));
 
-        /// <summary>Does the profile JSON carry this field as a property of the ROOT object? A
-        /// substring search over the whole file also matches node text, image paths and key binds,
-        /// which can make a pre-field profile look like a post-field one and get its constructor
-        /// defaults flipped (irreversibly). Falls back to a substring check only when the document
-        /// will not parse, so a merely malformed file still gets the old lenient treatment. /
-        /// Profile JSON 的**根对象**是否带有该字段？对整份文件做子串搜索还会命中节点文字、图片
-        /// 路径与按键名，可能让字段出现前的配置看起来像出现后的，进而把构造默认值翻转（不可逆）。
-        /// 仅在文档无法解析时回退到子串判断，使"仅仅是格式损坏"的文件仍走原有的宽松处理。</summary>
-        private static bool HasRootProperty(string json, string propertyName)
-        {
-            if (string.IsNullOrEmpty(json)) return false;
-            try
-            {
-                var root = Newtonsoft.Json.Linq.JObject.Parse(json);
-                return root[propertyName] != null;
-            }
-            catch (Exception)
-            {
-                return json.IndexOf(propertyName, StringComparison.Ordinal) >= 0;
-            }
-        }
-
         private void MigrateV5toV6(int metaVersionOnDisk)
         {
-            // The full-keyboard KPS/Total boxes were the ONLY place using Y=1=top; they now follow
-            // the mod-wide convention (0=top, 1=bottom) like the main/foot position sliders. Stored
-            // values are flipped once so existing placements keep their on-screen position.
-            //
-            // Which profiles carry the field is decided by the ON-DISK meta version COMBINED with
-            // per-file content: FullKpsPosition shipped with the v5-era full-keyboard feature, so
-            // profiles written by v5 binaries always contain it (JsonUtility serializes every
-            // field), while v4-and-older profiles never do. Two traps a version-only gate misses:
-            // (1) a DORMANT secondary profile that a v4 user never re-saved after upgrading to a
-            //     v5 binary is still v4-form on disk (field absent → ctor default would be flipped);
-            // (2) earlier migrations in this same load (V3→V4/V4→V5) rewrite files with the field
-            //     present at its ctor default — which is exactly why the content check alone is
-            //     not enough either and the version gate must stay.
-            // The current profile additionally requires a fully successful disk load: a meta=5
-            // user whose file was just REBUILT with defaults (LoadProfileFromMeta's recovery
-            // branch) must not have those fresh defaults flipped.
-            //
-            // 哪些 Profile 带有该字段由"磁盘上的 meta 版本 + 逐文件内容"联合决定:
-            // FullKpsPosition 随 v5 时代的全键盘功能发布,v5 二进制写入的 Profile 必然含它
-            //(JsonUtility 序列化所有字段),v4 及更早必然不含。仅按版本判断会漏两个坑:
-            //(1)休眠的次要 Profile——v4 用户升级到 v5 二进制后从未保存过的那个文件在磁盘上
-            //    仍是 v4 形态(字段缺失 → 构造默认值会被错误翻转);
-            //(2)本次加载中更早的迁移(V3→V4/V4→V5)会以"字段存在但为构造默认值"重写文件——
-            //    这正是仅按内容判断也不够、版本门必须保留的原因。
-            // 当前 Profile 额外要求"完全成功地从磁盘加载":meta=5 但文件刚被恢复分支用默认值
-            // 重建(LoadProfileFromMeta)时,不能翻转这些新鲜默认值。
+            // LoadProfile settled the active document from its original bytes before any write.
+            // 活动配置已在写盘前按原始文件完成迁移。
             Loader.Log("Migrating settings v5 → v6: full-keyboard KPS/Total Y convention flip");
             Settings.Version = 6;
-            if (Settings.Data.DataVersion < 6 && metaVersionOnDisk >= 5 && curProfileHasFullKpsPos)
-            {
-                Settings.Data.FullKpsPosition = FlipYConvention(Settings.Data.FullKpsPosition);
-                Settings.Data.FullTotalPosition = FlipYConvention(Settings.Data.FullTotalPosition);
-            }
-            if (Settings.Data.DataVersion < 6) Settings.Data.DataVersion = 6;
             SaveCurrentProfile();
 
             // Batch-flip the other profile files the same way — the meta Version gate never
@@ -1306,20 +1183,13 @@ namespace JipperKeyViewer.KeyViewer
                             continue;
                         }
                         string raw = File.ReadAllText(path);
-                        // Root-object property check, not a substring search. A FreeMake node's
-                        // custom label, image path or key bind containing the literal text
-                        // "FullKpsPosition" used to make a genuinely v4-form file look like v5, and
-                        // its CONSTRUCTOR DEFAULTS were then flipped and stamped DataVersion=6 —
-                        // an irreversible, silent misplacement.
-                        // 必须判断根对象属性而非子串。FreeMake 节点的自定义文字、图片路径或按键名
-                        // 中出现字面量 "FullKpsPosition" 时，真正 v4 形态的文件会被误判为 v5，
-                        // 其**构造默认值**被翻转并盖上 DataVersion=6——不可逆且静默的错位。
-                        if (!HasRootProperty(raw, "FullKpsPosition")) continue; // dormant v4-form file / 休眠的 v4 形态文件
-                        var pd = ReadProfileDocument(raw);
+                        if (!HasRootProperty(raw, nameof(ProfileData.FullKpsPosition))
+                            && !HasRootProperty(raw, nameof(ProfileData.FullTotalPosition))) continue;
+                        var pd = ReadProfileDocumentCore(raw, out ProfilePanelPositions positions, Loader.Warning);
                         RestoreMigrationStampsFromSidecar(name, pd);
                         if (pd.DataVersion >= 6) continue;
-                        RequireProfileMigrationOrigin(pd, hasFullKpsPosition: true);
-                        ApplyProfileValueMigrations(pd, hasFullKpsPosition: true);
+                        RequireProfileMigrationOrigin(pd, positions);
+                        ApplyProfileValueMigrations(pd, positions);
                         pd.SyncListsToArrays();
                         WriteAllTextSafe(path, JsonConvert.SerializeObject(pd, Formatting.Indented, ProfileData.ProfileSerializer));
                     }
@@ -1536,8 +1406,7 @@ namespace JipperKeyViewer.KeyViewer
                         Loader.Log($"KeyViewer: profile '{name}' has no file on disk; nothing to migrate to v4");
                         continue;
                     }
-                    string json = File.ReadAllText(path);
-                    var pd = ReadProfileDocument(json);
+                    var pd = ReadProfileDocumentCore(File.ReadAllText(path), out ProfilePanelPositions positions, Loader.Warning);
                     // Same two-part gate as MigrateFootSlots, so a profile whose shift was
                     // DEFERRED is still visited once this build understands the style — that is
                     // literally the promise the deferral makes. Gating on DataVersion alone skipped
@@ -1553,11 +1422,11 @@ namespace JipperKeyViewer.KeyViewer
                     // 管不到的一个角落：从旧备份恢复的 meta 会重新打开这扇批量闸，而降级会话恰好
                     // 剥掉了活动配置的文件内版本戳。
                     RestoreMigrationStampsFromSidecar(name, pd);
-                    RequireProfileMigrationOrigin(pd, HasRootProperty(json, "FullKpsPosition"));
+                    if (pd.DataVersion >= 4 && !pd.FootSlotsMigrationDeferred) continue;
+                    RequireProfileMigrationOrigin(pd, positions);
                     // Settle both value migrations before serializing constructor-added position
                     // fields, so a later pass cannot flip defaults. / 写入新增坐标字段前完成两项值迁移。
-                    ApplyProfileValueMigrations(pd, HasRootProperty(json, "FullKpsPosition"));
-                    pd.DataVersion = Math.Max(pd.DataVersion, KeyViewerSettings.CurrentVersion);
+                    ApplyProfileValueMigrations(pd, positions);
                     pd.SyncListsToArrays();
                     WriteAllTextSafe(path, JsonConvert.SerializeObject(pd, Formatting.Indented, ProfileData.ProfileSerializer));
                 }
@@ -1822,7 +1691,7 @@ namespace JipperKeyViewer.KeyViewer
             // Deferred callbacks from a replaced component must not save the new shared Settings
             // using this component's old read-error guards or GUI state.
             // 已被替代组件的延迟回调不可用旧实例的读取保护或界面状态保存新实例的共享配置。
-            if (!ReferenceEquals(instance, this)) return;
+            if (hostDestroyPending || !ReferenceEquals(instance, this)) return;
             try
             {
                 SaveSettingsCore();
@@ -1840,6 +1709,16 @@ namespace JipperKeyViewer.KeyViewer
                 lastSaveError = e.Message;
                 Loader.Error($"Failed to save settings: {e.Message}");
             }
+        }
+
+        private bool hostDestroyPending;
+
+        internal void PrepareForHostDestroy()
+        {
+            if (hostDestroyPending) return;
+            // Destroy is deferred. A late OnDestroy may run after the loader and its paths are cleared.
+            if (ComponentInitialized) SaveSettings();
+            hostDestroyPending = true;
         }
 
         private void SaveSettingsCore()
@@ -2234,7 +2113,7 @@ namespace JipperKeyViewer.KeyViewer
                 SaveCurrentProfileFile(replaceExisting: false);
                 SaveMetaOnly();
                 profileLoadError = null;
-                pendingMigrationProfile = null;
+                DismissProfileMigrationChoice();
                 saved = true;
             }, () =>
             {
@@ -2286,13 +2165,6 @@ namespace JipperKeyViewer.KeyViewer
         /// <summary>
         /// Load a named profile into Settings.Data / 加载指定配置到 Settings.Data
         /// </summary>
-        /// <remarks>On a fully successful load, records whether the disk JSON carried the
-        /// full-keyboard position fields (v5→v6 needs this: only genuinely stored values may be
-        /// flipped; ctor defaults must stay untouched).</remarks>
-        /// <remarks>完全成功加载时记录磁盘 JSON 是否带全键盘位置字段(v5→v6 需要:只有真实
-        /// 存储的值才可翻转;构造默认值必须保持不动)。</remarks>
-        private bool curProfileHasFullKpsPos;
-
         private bool LoadProfile(string name, out string loadError)
         {
             string profilePath = GetProfilePath(name);
@@ -2317,7 +2189,7 @@ namespace JipperKeyViewer.KeyViewer
                 // .jkv 导入器在第 40 轮就学到了这一点，用的是同一个助手。
                 // Parse into a fresh document; retain complete short legacy Count arrays by padding.
                 // 使用新实例解析；合法旧版短 Count 数组只补长，不借用上一份配置的内容。
-                ProfileData pd = ReadProfileDocument(json);
+                ProfileData pd = ReadProfileDocumentCore(json, out ProfilePanelPositions positions, Loader.Warning);
                 // C1: a downgrade session (1.7.2 rewrites the active profile unstamped) strips the
                 // in-file migration markers while the meta stays at Version 6 — without this the
                 // lazy migrations below would re-run on the same file a second time and corrupt it
@@ -2339,7 +2211,6 @@ namespace JipperKeyViewer.KeyViewer
                 // Record field presence ONLY on the fully-successful path — the v5→v6 flip may
                 // touch stored values, never rebuild/ctor defaults. / 仅在完全成功路径记录字段
                 // 存在性——v5→v6 翻转只可作用于存储值,绝不可作用于重建/构造默认值。
-                bool hasFullKpsPos = HasRootProperty(json, "FullKpsPosition");
                 // Same story for the v5→v6 Y-convention flip, and symmetric with MigrateFootSlots
                 // above: a v5-form profile arriving after the meta was upgraded would never see the
                 // one-shot version pass, and SaveCurrentProfile would then stamp DataVersion=6 onto
@@ -2349,10 +2220,9 @@ namespace JipperKeyViewer.KeyViewer
                 // 到达的 v5 形态配置永远看不到那次一次性升级，而 SaveCurrentProfile 随后会给它盖上
                 // DataVersion=6——把旧的 KPS/Total Y 约定永久锁死。仅在字段确实存在时翻转，
                 // 绝不触碰构造默认值。
-                RequireProfileMigrationOrigin(pd, hasFullKpsPos);
-                ApplyProfileValueMigrations(pd, hasFullKpsPos);
+                RequireProfileMigrationOrigin(pd, positions);
+                ApplyProfileValueMigrations(pd, positions);
                 Settings.Data = pd;
-                curProfileHasFullKpsPos = hasFullKpsPos;
                 return true;
             }
             catch (Exception e)
@@ -2376,7 +2246,6 @@ namespace JipperKeyViewer.KeyViewer
             if (newName == Settings.CurrentProfile && profileLoadError == null) return true;
             string oldName = Settings.CurrentProfile;
             ProfileData oldData = Settings.Data;
-            bool oldHasFullKpsPos = curProfileHasFullKpsPos;
             string oldLoadError = profileLoadError;
             try
             {
@@ -2435,7 +2304,6 @@ namespace JipperKeyViewer.KeyViewer
                 // 即使切换途中磁盘已不可读，也恢复原来的内存配置。
                 Settings.CurrentProfile = oldName;
                 Settings.Data = oldData;
-                curProfileHasFullKpsPos = oldHasFullKpsPos;
                 profileLoadError = oldLoadError;
                 lastSaveError = e.Message;
                 Loader.Error($"KeyViewer: switching to profile '{newName}' failed ({e.Message}); rolling back to '{oldName}'");
@@ -2462,7 +2330,7 @@ namespace JipperKeyViewer.KeyViewer
             // importer to delete the profile that settings.json now names.
             try { ResetEditorHistoryForProfileSwitch(); }
             catch (Exception e) { Loader.Error($"KeyViewer: could not reset the profile editor: {e.Message}"); }
-            pendingMigrationProfile = null;
+            DismissProfileMigrationChoice();
             return true;
         }
 

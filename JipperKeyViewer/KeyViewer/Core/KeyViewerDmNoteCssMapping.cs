@@ -21,10 +21,7 @@ namespace JipperKeyViewer.KeyViewer
         /// <summary>font-weight at or above this is bold in CSS. / 该值及以上视为 CSS 粗体。</summary>
         private const int BoldWeight = 600;
 
-        /// <summary>Apply a parsed theme to one node. `jsonSupplied` decides, per property, whether
-        /// the JSON already answered — a null there means the CSS is the fallback source of truth.
-        /// 把解析出的主题应用到单个节点。`jsonSupplied` 逐属性说明 JSON 是否已给出答案。
-        /// </summary>
+        /// <summary>Apply stylesheet defaults to one node before overlaying its JSON fields.</summary>
         public static void Apply(FmNode node, DmNoteCssTheme theme, string className, bool useCustomCss)
         {
             if (node == null || theme == null || !useCustomCss || !theme.HasAny) return;
@@ -95,6 +92,7 @@ namespace JipperKeyViewer.KeyViewer
                 node.BorderThickness = Mathf.Clamp(width, 0f, 20f);
                 if (border != null) node.Outline = border;
                 if (borderActive != null) node.OutlinePressed = borderActive;
+                node.UseCustomColor |= border != null || borderActive != null;
             }
 
             float radius = DmNoteCss.ParsePx(idle.Get("--key-radius"), float.NaN);
@@ -141,6 +139,7 @@ namespace JipperKeyViewer.KeyViewer
             float[] textActive = DmNoteCss.ParseColor(active.Get("--key-text-color"));
             if (text != null || textActive != null)
             {
+                node.UseCustomColor = true;
                 if (text != null)
                 {
                     node.TextColor = text;

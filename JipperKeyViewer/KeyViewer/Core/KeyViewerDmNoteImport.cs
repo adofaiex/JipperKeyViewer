@@ -479,23 +479,15 @@ namespace JipperKeyViewer.KeyViewer
                 string name = names != null && i < names.Count ? names[i]?.ToString() : "";
                 int nodeType = stat ? ResolveDmNoteStatType(raw, name, result.Warnings) : 0;
                 if (stat && nodeType == 0) continue; // unsupported KPS avg/max panels
-                FmNode node = BuildDmNoteNode(raw, name, nodeType, nextId++, result.Warnings);
-                if (node != null)
-                {
-                    // CSS is the FALLBACK source: the JSON wins wherever it actually supplied a
-                    // value, and the stylesheet only fills the nulls. That is why this runs after
-                    // the JSON mapping rather than instead of it. / CSS 是**回退**来源：JSON 真正给出
-                    // 值的地方以 JSON 为准，样式表只填补 null。故此处在 JSON 映射**之后**运行。
-                    DmNoteCssMapping.Apply(node, result.CssTheme, ReadString(raw, raw, "className", ""),
-                        result.UseCustomCss);
-                    result.Nodes.Add(node);
-                }
+                FmNode node = BuildDmNoteNode(raw, name, nodeType, nextId++, result);
+                if (node != null) result.Nodes.Add(node);
             }
         }
 
         private static FmNode BuildDmNoteNode(JObject raw, string keyName, int nodeType, int id,
-            DmNoteWarnings warnings)
+            DmNoteImportDocument result)
         {
+            DmNoteWarnings warnings = result.Warnings;
             JObject position = raw["position"] as JObject ?? raw;
             // A present-but-unparseable geometry field ("width":"abc") used to fall back to the
             // default 60x60, producing a plausible-looking but WRONG node. Treat it like missing
@@ -539,26 +531,32 @@ namespace JipperKeyViewer.KeyViewer
                 RainAlignment = ResolveDmNoteAlign(ReadString(raw, position, "noteAlignment", "center")),
                 RainOffsetX = Mathf.Clamp(ReadNumber(raw, position, "noteOffsetX", 0f), -500f, 500f),
                 RainOffsetY = Mathf.Clamp(ReadNumber(raw, position, "noteOffsetY", 0f), -500f, 500f),
-                CornerRadius = Mathf.Clamp(ReadNumber(raw, position, "borderRadius", 0f), 0f, 100f),
-                BorderThickness = Mathf.Clamp(ReadNumber(raw, position, "borderWidth", 0f), 0f, 20f),
-                FontSize = Mathf.Max(0f, ReadNumber(raw, position, "fontSize", nodeType == 0 ? 18f : 16f)),
-                CountFontSize = Mathf.Max(0f, ReadNumber(raw, position, "counterFontSize", 16f)),
+                FontSize = nodeType == 0 ? 18f : 16f,
+                CountFontSize = 16f,
                 CountShowWhilePressed = ReadBool(raw, "quartzCounterShowWhilePressed", true),
-                // UseCustomCountFontStyle is set by ApplyDmNoteFontStyles below, which decides it
-                // from whether the counter object actually carries style keys. Setting it true here
-                // was a dead assignment overwritten four lines later — and had it survived, every
-                // imported node would have claimed a count-font override it did not have.
-                // 该标志由下方 ApplyDmNoteFontStyles 依据 counter 对象是否真的带样式键来决定。此处
-                // 设 true 是死赋值，四行后即被覆盖——若真活下来，每个导入节点都会声称自己有一个
-                // 并不存在的计数字体覆盖。
             };
 
+            // Stylesheets supply defaults. A parsed JSON property overrides its own field and state.
+            DmNoteCssMapping.Apply(node, result.CssTheme, ReadString(raw, position, "className", ""), result.UseCustomCss);
+            node.CornerRadius = Mathf.Clamp(ReadNumber(raw, position, "borderRadius", node.CornerRadius), 0f, 100f);
+            float borderWidth = ReadNumber(raw, position, "borderWidth", float.NaN);
+            if (IsFinite(borderWidth)) node.BorderThickness = Mathf.Clamp(borderWidth, 0f, 20f);
+            node.FontSize = Mathf.Max(0f, ReadNumber(raw, position, "fontSize", node.FontSize));
+            node.CountFontSize = Mathf.Max(0f, ReadNumber(raw, position, "counterFontSize", node.CountFontSize));
             ApplyDmNoteColors(node, raw, position);
+            if (borderWidth == 0f)
+            {
+                // A FreeMake thickness of zero uses the sprite border. Transparent colors express DmNote's no-border value.
+                node.UseCustomColor = true;
+                node.UseOutlineGradient = false;
+                node.Outline = TransparentDmNoteColor(node.Outline);
+                node.OutlinePressed = TransparentDmNoteColor(node.OutlinePressed ?? node.Outline);
+            }
             ApplyDmNoteFontStyles(node, raw, position);
             ApplyDmNoteRain(node, raw, position, warnings);
-            JObject counter = (raw["counter"] ?? position["counter"]) as JObject;
-            if (counter?["fontSize"] != null)
-                node.CountFontSize = Mathf.Clamp(ReadNumber(counter, counter, "fontSize", 16f), 0f, 200f);
+            JObject counter = ReadDmNoteToken(raw, position, "counter") as JObject;
+            float counterSize = ReadNumber(counter, null, "fontSize", float.NaN);
+            if (IsFinite(counterSize)) node.CountFontSize = Mathf.Clamp(counterSize, 0f, 200f);
             if (counter?["animation"] is JObject animation)
             {
                 node.CounterAnimEnabled = ReadBool(animation, "enabled", true);
@@ -575,8 +573,8 @@ namespace JipperKeyViewer.KeyViewer
                     node.CounterAnimBezier = curve;
                 }
             }
-            float pressScale = ReadNumber(raw, position, "quartzPressScale", 1f);
-            if (Math.Abs(pressScale - 1f) > 0.001f)
+            float pressScale = ReadNumber(raw, position, "quartzPressScale", float.NaN);
+            if (IsFinite(pressScale))
             {
                 node.UseCustomPressAnim = true;
                 node.PressAnimScale = Mathf.Clamp(pressScale, 0.25f, 2f);
@@ -596,44 +594,16 @@ namespace JipperKeyViewer.KeyViewer
 
         private static void ApplyDmNoteColors(FmNode node, JObject raw, JObject position)
         {
-            bool hasBg = HasAnyToken(raw, position, "backgroundColor", "activeBackgroundColor");
-            bool hasOutline = HasAnyToken(raw, position, "borderColor", "activeBorderColor");
-            bool hasText = HasAnyToken(raw, position, "fontColor", "activeFontColor");
-            Color bg = ReadColor(raw, position, "backgroundColor", Color.white);
-            Color activeBg = ReadColor(raw, position, "activeBackgroundColor", bg);
-            Color outline = ReadColor(raw, position, "borderColor", Color.white);
-            Color activeOutline = ReadColor(raw, position, "activeBorderColor", outline);
-            Color text = ReadColor(raw, position, "fontColor", Color.white);
-            Color activeText = ReadColor(raw, position, "activeFontColor", text);
-            if (ReadBool(raw, position, "idleTransparent", false)) bg.a = 0f;
-            if (ReadBool(raw, position, "activeTransparent", false)) activeBg.a = 0f;
-            node.UseCustomColor = hasBg || hasOutline || hasText;
-            if (hasBg)
-            {
-                node.Bg = DmColorArray(bg);
-                node.BgPressed = DmColorArray(activeBg);
-            }
-            if (hasOutline)
-            {
-                node.Outline = DmColorArray(outline);
-                node.OutlinePressed = DmColorArray(activeOutline);
-            }
-            if (hasText)
-            {
-                node.TextColor = DmColorArray(text);
-                node.TextColorPressed = DmColorArray(activeText);
-                // Never write a 0 here. The DmNote text colour is frequently absent (`fontColor:
-                // null` in most presets), and a colour object like {"type":"gradient", …} that
-                // ReadColor cannot reduce falls back too — and a 0 alpha landing in TextOpacity
-                // renders as a key with no label at all. See KeyViewer.EffectiveTextOpacity.
-                // 这里**绝不**写入 0。DmNote 的文字颜色经常是缺的（多数预设里就是 `fontColor: null`），
-                // 而 `{"type":"gradient", …}` 这类 ReadColor 无法归约的颜色对象同样会落到回退值；
-                // alpha 0 一旦写进 TextOpacity，渲染出来就是一个完全没有标签的按键。
-                // 见 KeyViewer.EffectiveTextOpacity。
-                node.TextOpacity = Mathf.Clamp01(text.a) <= 0f ? 1f : text.a;
-            }
-            if (ReadBool(raw, "noteEffectEnabled", true)) node.RainEnabled = true;
-
+            MergeDmNoteColors(raw, position, "backgroundColor", "activeBackgroundColor", ref node.Bg, ref node.BgPressed);
+            MergeDmNoteColors(raw, position, "borderColor", "activeBorderColor", ref node.Outline, ref node.OutlinePressed);
+            if (ReadBool(raw, position, "idleTransparent", false))
+                node.Bg = TransparentDmNoteColor(node.Bg);
+            if (ReadBool(raw, position, "activeTransparent", false))
+                node.BgPressed = TransparentDmNoteColor(node.BgPressed ?? node.Bg);
+            if (MergeDmNoteColors(raw, position, "fontColor", "activeFontColor", ref node.TextColor, ref node.TextColorPressed))
+                node.TextOpacity = 1f; // JSON alpha lives on its individual state colour.
+            node.UseCustomColor |= node.Bg != null || node.BgPressed != null || node.Outline != null
+                || node.OutlinePressed != null || node.TextColor != null || node.TextColorPressed != null;
             if (TryReadGradient(raw, position, "backgroundGradient", out Color top, out Color bottom))
             {
                 node.UseBackgroundGradient = true;
@@ -652,38 +622,56 @@ namespace JipperKeyViewer.KeyViewer
                 node.TextGradientLeft = DmColorArray(top);
                 node.TextGradientRight = DmColorArray(bottom);
             }
-            JObject counter = (raw["counter"] ?? position["counter"]) as JObject;
+            JObject counter = ReadDmNoteToken(raw, position, "counter") as JObject;
             JObject fill = counter?["fill"] as JObject;
-            if (fill != null)
+            if (MergeDmNoteColors(fill, null, "idle", "active", ref node.CountTextColor, ref node.CountTextColorPressed))
             {
                 node.UseCustomCountTextColor = true;
-                node.CountTextColor = DmColorArray(ReadColor(fill, fill, "idle", text));
-                node.CountTextColorPressed = DmColorArray(ReadColor(fill, fill, "active", activeText));
+                node.CountTextOpacity = 1f;
             }
+        }
+
+        private static float[] TransparentDmNoteColor(float[] source)
+            => source == null ? new[] { 1f, 1f, 1f, 0f } : new[] { source[0], source[1], source[2], 0f };
+
+        private static bool MergeDmNoteColors(JObject outer, JObject inner, string idleName, string activeName,
+            ref float[] idle, ref float[] active)
+        {
+            bool hasIdle = TryReadColor(outer, inner, idleName, out Color idleColor);
+            bool hasActive = TryReadColor(outer, inner, activeName, out Color activeColor);
+            if (hasIdle) idle = DmColorArray(idleColor);
+            if (hasActive) active = DmColorArray(activeColor);
+            else if (hasIdle && active == null) active = idle;
+            return hasIdle || hasActive;
         }
 
         private static void ApplyDmNoteFontStyles(FmNode node, JObject raw, JObject position)
         {
-            node.FontStyleFlags = ResolveDmNoteFontFlags(raw, position);
-            JObject counter = (raw["counter"] ?? position["counter"]) as JObject;
-            bool hasCounterStyle = counter != null && HasAnyToken(counter, counter,
+            node.FontStyleFlags = ResolveDmNoteFontFlags(raw, position, node.FontStyleFlags);
+            bool hasLabelStyle = HasAnyToken(raw, position,
                 "fontWeight", "fontItalic", "fontUnderline", "fontStrikethrough", "fontLowercase",
                 "fontUppercase", "fontSmallCaps");
-            node.UseCustomCountFontStyle = hasCounterStyle;
-            node.CountFontStyleFlags = hasCounterStyle ? ResolveDmNoteFontFlags(counter, null) : node.FontStyleFlags;
+            JObject counter = ReadDmNoteToken(raw, position, "counter") as JObject;
+            bool hasCounterStyle = HasAnyToken(counter, null,
+                "fontWeight", "fontItalic", "fontUnderline", "fontStrikethrough", "fontLowercase",
+                "fontUppercase", "fontSmallCaps");
+            int countFallback = node.UseCustomCountFontStyle ? node.CountFontStyleFlags : node.FontStyleFlags;
+            node.CountFontStyleFlags = ResolveDmNoteFontFlags(counter, null, countFallback);
+            node.UseCustomCountFontStyle |= hasCounterStyle;
+            node.UseCustomTextStyle |= hasLabelStyle || node.UseCustomCountFontStyle;
         }
 
-        private static int ResolveDmNoteFontFlags(JObject p, JObject inner)
+        private static int ResolveDmNoteFontFlags(JObject p, JObject inner, int fallback)
         {
             int flags = 0;
-            float weight = ReadNumber(p, inner, "fontWeight", 400f);
+            float weight = ReadNumber(p, inner, "fontWeight", (fallback & 1) != 0 ? 700f : 400f);
             if (weight >= 600f) flags |= 1;
-            if (ReadBool(p, inner, "fontItalic", false)) flags |= 2;
-            if (ReadBool(p, inner, "fontUnderline", false)) flags |= 4;
-            if (ReadBool(p, inner, "fontStrikethrough", false)) flags |= 64;
-            if (ReadBool(p, inner, "fontLowercase", false)) flags |= 8;
-            if (ReadBool(p, inner, "fontUppercase", false)) flags |= 16;
-            if (ReadBool(p, inner, "fontSmallCaps", false)) flags |= 32;
+            if (ReadBool(p, inner, "fontItalic", (fallback & 2) != 0)) flags |= 2;
+            if (ReadBool(p, inner, "fontUnderline", (fallback & 4) != 0)) flags |= 4;
+            if (ReadBool(p, inner, "fontStrikethrough", (fallback & 64) != 0)) flags |= 64;
+            if (ReadBool(p, inner, "fontLowercase", (fallback & 8) != 0)) flags |= 8;
+            if (ReadBool(p, inner, "fontUppercase", (fallback & 16) != 0)) flags |= 16;
+            if (ReadBool(p, inner, "fontSmallCaps", (fallback & 32) != 0)) flags |= 32;
             return flags;
         }
 
@@ -714,6 +702,13 @@ namespace JipperKeyViewer.KeyViewer
                 node.UseCustomRainColor = true;
             }
             if (TryReadGradient(raw, position, "noteGradient", out Color gradientTop, out Color gradientBottom))
+            {
+                top = gradientTop;
+                bottom = gradientBottom;
+                node.UseCustomRainColor = true;
+            }
+            else if (ReadDmNoteToken(raw, position, "noteColor") is JObject gradient &&
+                TryReadGradientStops(gradient, out gradientTop, out gradientBottom))
             {
                 top = gradientTop;
                 bottom = gradientBottom;
@@ -850,22 +845,19 @@ namespace JipperKeyViewer.KeyViewer
         private static string ResolveDmNoteKeyName(string value)
         {
             if (string.IsNullOrWhiteSpace(value)) return "";
-            if (int.TryParse(value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int numeric))
+            string label = value.Trim();
+            // DmNote names the main number row with single digits and uses multi-digit VK labels too.
+            if (label.Length == 1 && label[0] >= '0' && label[0] <= '9')
+                return ((KeyCode)((int)KeyCode.Alpha0 + label[0] - '0')).ToString();
+            if (int.TryParse(label, NumberStyles.Integer, CultureInfo.InvariantCulture, out int numeric))
             {
                 KeyCode numericKey = ResolveDmNumericKey(numeric);
                 if (numericKey != KeyCode.None) return numericKey.ToString();
-                // A single digit is not a virtual-key code — it is DM Note's label for a MAIN row
-                // digit, produced by keyboard_key_to_global(Digit1) and friends. It must be tried
-                // BEFORE the virtual-key table, because "1" is 0x01, which matches no key there and
-                // resolved to nothing: every main-row number key in an imported preset came out
-                // unbound.  单个数字**不是**虚拟键码，而是 keyboard_key_to_global(Digit1) 等给出的
-                // **主**键盘数字标签。它必须在虚拟键码表**之前**处理——因为 "1" 是 0x01，在那张表里
-                // 不匹配任何键，于是解析为空：导入后所有主键盘数字键都没有绑定。
                 if (numeric >= 0 && numeric <= 9)
                     return ((KeyCode)((int)KeyCode.Alpha0 + numeric)).ToString();
                 return "";
             }
-            string normalized = new string(value.Trim().Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
+            string normalized = new string(label.Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
             if (normalized.StartsWith("KEY", StringComparison.Ordinal) && normalized.Length > 3)
                 normalized = normalized.Substring(3);
             if (normalized.StartsWith("DIGIT", StringComparison.Ordinal) && normalized.Length > 5)
@@ -1039,46 +1031,40 @@ namespace JipperKeyViewer.KeyViewer
             => TryReadGradient(p, null, name, out top, out bottom);
 
         private static bool TryReadGradient(JObject outer, JObject inner, string name, out Color top, out Color bottom)
+            => TryReadGradientStops(ReadDmNoteToken(outer, inner, name) as JObject, out top, out bottom);
+
+        private static bool TryReadGradientStops(JObject gradient, out Color top, out Color bottom)
         {
-            top = bottom = Color.white;
-            if (!((outer?[name] ?? inner?[name]) is JObject gradient)) return false;
-            top = ReadColor(gradient, gradient, "top", Color.white);
-            bottom = ReadColor(gradient, gradient, "bottom", top);
-            return true;
+            bool hasTop = TryReadColor(gradient, "top", out top);
+            bool hasBottom = TryReadColor(gradient, "bottom", out bottom);
+            if (!hasBottom) bottom = top;
+            return hasTop || hasBottom;
         }
 
         private static Color ReadColor(JObject outer, JObject inner, string name, Color fallback)
-        {
-            JToken token = outer?[name] ?? inner?[name];
-            if (token == null || token.Type == JTokenType.Null) return fallback;
-            if (token is JObject obj)
-            {
-                if (obj["color"] != null) return ParseColorToken(obj["color"], fallback);
-                if (obj["value"] != null) return ParseColorToken(obj["value"], fallback);
-                return ReadColor(obj, obj, "fill", fallback);
-            }
-            return ParseColorToken(token, fallback);
-        }
+            => TryReadColor(outer, inner, name, out Color color) ? color : fallback;
 
         private static bool TryReadColor(JObject p, string name, out Color color)
             => TryReadColor(p, null, name, out color);
 
         private static bool TryReadColor(JObject outer, JObject inner, string name, out Color color)
         {
+            Color missing = new Color(float.NaN, 0f, 0f, 0f);
+            color = ParseColorToken(outer?[name], missing);
+            if (IsFinite(color.r)) return true;
+            if (!ReferenceEquals(outer, inner)) color = ParseColorToken(inner?[name], missing);
+            if (IsFinite(color.r)) return true;
             color = Color.white;
-            JToken token = outer?[name] ?? inner?[name];
-            if (token == null) return false;
-            color = ParseColorToken(token, Color.white);
-            return true;
+            return false;
         }
 
         private static Color ParseColorToken(JToken token, Color fallback)
         {
+            if (token == null || token.Type == JTokenType.Null) return fallback;
             if (token is JObject obj)
             {
-                if (obj["color"] != null) return ParseColorToken(obj["color"], fallback);
-                if (obj["value"] != null) return ParseColorToken(obj["value"], fallback);
-                return fallback;
+                return ParseColorToken(ReadDmNoteToken(obj, null, "color")
+                    ?? ReadDmNoteToken(obj, null, "value") ?? obj["fill"], fallback);
             }
             if (token.Type == JTokenType.Integer || token.Type == JTokenType.Float)
             {
@@ -1086,49 +1072,11 @@ namespace JipperKeyViewer.KeyViewer
                 if (float.IsNaN(v) || float.IsInfinity(v)) return fallback;
                 return new Color(Mathf.Clamp01(v), Mathf.Clamp01(v), Mathf.Clamp01(v), 1f);
             }
-            string text = token.ToString().Trim();
-            if (text.StartsWith("#", StringComparison.Ordinal)
-                && TryParseHexColor(text, out Color html)) return html;
-            if (text.StartsWith("rgba", StringComparison.OrdinalIgnoreCase)
-                || text.StartsWith("rgb", StringComparison.OrdinalIgnoreCase))
-            {
-                string inner = text.Substring(text.IndexOf('(') + 1).TrimEnd(')');
-                string[] parts = inner.Split(',');
-                if (parts.Length >= 3
-                    && float.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float r)
-                    && float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float g)
-                    && float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float b))
-                {
-                    float a = parts.Length > 3 && float.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) ? parsed : 1f;
-                    // rgb()/rgba() components are 0-255 (or percentages); without clamping,
-                    // rgba(300,0,0,2) produced an out-of-gamut colour that reached the mesh vertices.
-                    // rgb()/rgba() 分量为 0-255，不钳制会让 rgba(300,0,0,2) 产生超范围颜色写进顶点色。
-                    return new Color(Mathf.Clamp01(r / 255f), Mathf.Clamp01(g / 255f), Mathf.Clamp01(b / 255f),
-                        Mathf.Clamp01(a));
-                }
-            }
-            return fallback;
-        }
-
-        private static bool TryParseHexColor(string text, out Color color)
-        {
-            color = Color.white;
-            string hex = text.TrimStart('#');
-            if (hex.Length == 3 || hex.Length == 4)
-            {
-                string expanded = "";
-                for (int i = 0; i < hex.Length; i++) expanded += hex[i].ToString() + hex[i];
-                hex = expanded;
-            }
-            if (hex.Length != 6 && hex.Length != 8) return false;
-            if (!int.TryParse(hex.Substring(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int r)) return false;
-            if (!int.TryParse(hex.Substring(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int g)) return false;
-            if (!int.TryParse(hex.Substring(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int b)) return false;
-            int a = 255;
-            if (hex.Length == 8
-                && !int.TryParse(hex.Substring(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out a)) return false;
-            color = new Color(r / 255f, g / 255f, b / 255f, a / 255f);
-            return true;
+            float[] channels = DmNoteCss.ParseColor(token.ToString());
+            if (channels == null || !IsFinite(channels[0]) || !IsFinite(channels[1])
+                || !IsFinite(channels[2]) || !IsFinite(channels[3])) return fallback;
+            return new Color(Mathf.Clamp01(channels[0]), Mathf.Clamp01(channels[1]),
+                Mathf.Clamp01(channels[2]), Mathf.Clamp01(channels[3]));
         }
 
         /// <summary>Read the first present alias from outer/inner, else the last argument (default).
@@ -1143,7 +1091,7 @@ namespace JipperKeyViewer.KeyViewer
             {
                 string name = namesAndDefault[i] as string;
                 if (string.IsNullOrEmpty(name)) continue;
-                JToken token = outer?[name] ?? inner?[name];
+                JToken token = ReadDmNoteToken(outer, inner, name);
                 if (token == null || token.Type == JTokenType.Null) continue;
                 try
                 {
@@ -1162,7 +1110,7 @@ namespace JipperKeyViewer.KeyViewer
         {
             for (int i = 0; i < names.Length; i++)
             {
-                JToken token = outer?[names[i]] ?? inner?[names[i]];
+                JToken token = ReadDmNoteToken(outer, inner, names[i]);
                 if (token == null || token.Type == JTokenType.Null) continue;
                 float value;
                 try { value = token.Value<float>(); }
@@ -1177,7 +1125,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private static bool ReadBool(JObject outer, JObject inner, string name, bool fallback)
         {
-            JToken token = outer?[name] ?? inner?[name];
+            JToken token = ReadDmNoteToken(outer, inner, name);
             if (token == null || token.Type == JTokenType.Null) return fallback;
             if (token.Type == JTokenType.Boolean) return token.Value<bool>();
             if (token.Type == JTokenType.Integer || token.Type == JTokenType.Float) return token.Value<float>() != 0f;
@@ -1187,8 +1135,15 @@ namespace JipperKeyViewer.KeyViewer
         private static bool HasAnyToken(JObject outer, JObject inner, params string[] names)
         {
             for (int i = 0; i < names.Length; i++)
-                if (outer?[names[i]] != null || inner?[names[i]] != null) return true;
+                if (ReadDmNoteToken(outer, inner, names[i]) != null) return true;
             return false;
+        }
+
+        private static JToken ReadDmNoteToken(JObject outer, JObject inner, string name)
+        {
+            JToken token = outer?[name];
+            if (token == null || token.Type == JTokenType.Null) token = inner?[name];
+            return token?.Type == JTokenType.Null ? null : token;
         }
 
         private static int ResolveDmNoteSide(string value)
@@ -1203,7 +1158,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private static string ReadString(JObject outer, JObject inner, string name, string fallback)
         {
-            JToken token = outer?[name] ?? inner?[name];
+            JToken token = ReadDmNoteToken(outer, inner, name);
             return token == null || token.Type == JTokenType.Null ? fallback : token.ToString();
         }
 

@@ -139,8 +139,13 @@ namespace JipperKeyViewer
         internal static void DisableKeyViewer()
         {
             if (KeyViewerGO == null) return;
-            GameObject.Destroy(KeyViewerGO);
+            GameObject host = KeyViewerGO;
+            var component = host.GetComponent<KeyViewer.KeyViewer>();
+            if (component != null) component.PrepareForHostDestroy();
             KeyViewerGO = null;
+            // Shut down the active component while its loader still owns the settings paths.
+            host.SetActive(false);
+            GameObject.Destroy(host);
         }
 
         /// <summary>Full teardown, for a loader UNLOAD or reload. DisableKeyViewer alone was not
