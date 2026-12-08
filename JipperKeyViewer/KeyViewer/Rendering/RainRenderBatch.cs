@@ -56,6 +56,14 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             });
             return true;
         }
+
+        internal bool AddDrop(RawRain drop, bool drawMain)
+        {
+            if (!drawMain || !drop.HasSpriteBody) return Add(null, drop, drawMain, RainDrawPart.All);
+            if ((drop.glowEnabled || drop.shadowEnabled || drop.outlineEnabled)
+                && !Add(null, drop, true, RainDrawPart.Effects)) return false;
+            return Add(drop.sprite.texture, drop, true, RainDrawPart.Body);
+        }
     }
 
     /// <summary>One reusable transparent texture run with a persistent renderer texture binding.</summary>

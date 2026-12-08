@@ -1295,43 +1295,26 @@ namespace JipperKeyViewer.KeyViewer
             // override (UseCustomStatLayout) wins over the global toggles.
             // 固定布局与自定义面板节点共用同一模式解析——节点布局覆盖（UseCustomStatLayout）
             // 优先于全局开关。
-            StatTextMode(node, out bool slim, out bool centered, out bool stacked, out bool hideLabelMode);
-
-            // Hide label mode: value hidden, text already centered from CreateKey
-            // 隐藏标签模式：隐藏数值，文字已在 CreateKey 中居中
-            if (hideLabelMode)
+            StatTextMode(node, out _, out bool centered, out bool stacked, out bool valueOnly);
+            var (showLabel, showValue) = ResolveStatTextVisibility(node, valueOnly, key.isPressed);
+            bool separate = !valueOnly && (!centered || stacked || key.statSingleLineSeparated);
+            if (key.value != null)
             {
-                if (key.value != null)
-                    key.value.gameObject.SetActive(false);
-                key.text.text = valueStr;
+                key.value.gameObject.SetActive(separate && showValue);
+                if (separate) key.value.text = valueStr;
             }
-            else
-            {
-                if (stacked)
-                {
-                    if (key.value != null)
-                    {
-                        key.value.gameObject.SetActive(true);
-                        key.value.text = valueStr;
-                    }
-                    key.text.text = label;
-                }
-                else if (centered && !key.statSingleLineSeparated)
-                {
-                    if (key.value != null) key.value.gameObject.SetActive(false);
-                    key.text.text = label + " " + valueStr;
-                }
-                else
-                {
-                    if (key.value != null)
-                    {
-                        key.value.gameObject.SetActive(true);
-                        key.value.text = valueStr;
-                    }
-                    key.text.text = label;
-                }
-            }
+            key.text.gameObject.SetActive(showLabel || (!separate && showValue));
+            key.text.text = separate || (showLabel && !showValue) ? label
+                : showLabel ? label + " " + valueStr : valueStr;
             if (node == null && !IsCustomLayout) ApplyFixedStatTextOffsets(key, isKps);
+        }
+
+        private static (bool Label, bool Value) ResolveStatTextVisibility(FmNode node, bool valueOnly, bool pressed)
+        {
+            if (node == null) return (!valueOnly, true);
+            bool showLabel = !valueOnly && !node.HideLabel && (!pressed || !node.HideLabelWhilePressed);
+            bool showValue = !node.HideCount && (!pressed || node.CountShowWhilePressed);
+            return (showLabel, showValue);
         }
 
         /// <summary>Refresh only the label text (called after user changes KPS/Total custom label) / 仅刷新标签文本（用户修改 KPS/Total 自定义标签后调用）</summary>
@@ -1478,6 +1461,7 @@ namespace JipperKeyViewer.KeyViewer
         {
             overlayPressAny = false;
             overlayPressEdgeTime = 0f;
+            overlayPressFrom = overlayPressPose = OverlayPressPose.Rest;
             if (KeyViewerPressObject == null) return;
             RectTransform rt = (RectTransform)KeyViewerPressObject.transform;
             rt.localScale = Vector3.one;
@@ -1485,16 +1469,55 @@ namespace JipperKeyViewer.KeyViewer
             rt.anchoredPosition = Vector2.zero;
         }
 
-        /// <summary>Profile-level press transform for the WHOLE overlay: while any key is held,
-        /// the PressObject wrapper eases from identity to the configured rotation/offset/scale
-        /// and back on release — the reference mod's Profile VectorConfig. The tween is
-        /// STATELESS: only the edge time is stored, and the pose is recomputed each frame from
-        /// (now - edge) / duration through KvEasing, so rebuilds, layout switches and GUI edits
-        /// cannot desync a coroutine. / 覆盖层整体的 Profile 级按压变换：任一按键按住期间，
-        /// PressObject 包装层从恒等位姿缓动到配置的旋转/偏移/缩放，松开时缓回——对齐参考
-        /// 模组的 Profile 级 VectorConfig。补间是**无状态**的：只存边沿时间，每帧由
-        /// (now - edge) / duration 经 KvEasing 重算位姿，重建、切布局与 GUI 编辑都不可能让
-        /// 协程失步。</summary>
+        private readonly struct OverlayPressPose
+        {
+            public static OverlayPressPose Rest => new OverlayPressPose(Vector2.one, Vector3.zero, Vector2.zero);
+
+            public readonly Vector2 Scale;
+            public readonly Vector3 Rotation;
+            public readonly Vector2 Offset;
+
+            public OverlayPressPose(Vector2 scale, Vector3 rotation, Vector2 offset)
+            {
+                Scale = scale;
+                Rotation = rotation;
+                Offset = offset;
+            }
+
+            public static OverlayPressPose Interpolate(OverlayPressPose from, OverlayPressPose to, float weight)
+                => new OverlayPressPose(Vector2.LerpUnclamped(from.Scale, to.Scale, weight),
+                    Vector3.LerpUnclamped(from.Rotation, to.Rotation, weight),
+                    Vector2.LerpUnclamped(from.Offset, to.Offset, weight));
+        }
+
+        private OverlayPressPose overlayPressFrom = OverlayPressPose.Rest;
+        private OverlayPressPose overlayPressPose = OverlayPressPose.Rest;
+
+        private OverlayPressPose SampleOverlayPressPose(ProfileData data, bool pressed, float now)
+        {
+            if (pressed != overlayPressAny)
+            {
+                overlayPressFrom = overlayPressPose;
+                overlayPressAny = pressed;
+                overlayPressEdgeTime = now;
+            }
+            var target = pressed ? new OverlayPressPose(
+                new Vector2(Mathf.Clamp(SafeTransformValue(data.OverlayPressScaleX, 1f), 0.1f, 5f),
+                    Mathf.Clamp(SafeTransformValue(data.OverlayPressScaleY, 1f), 0.1f, 5f)),
+                new Vector3(Mathf.Clamp(SafeTransformValue(data.OverlayPressRotationX, 0f), -360f, 360f),
+                    Mathf.Clamp(SafeTransformValue(data.OverlayPressRotationY, 0f), -360f, 360f),
+                    Mathf.Clamp(SafeTransformValue(data.OverlayPressRotationZ, 0f), -360f, 360f)),
+                new Vector2(Mathf.Clamp(SafeTransformValue(data.OverlayPressOffsetX, 0f), -2000f, 2000f),
+                    Mathf.Clamp(SafeTransformValue(data.OverlayPressOffsetY, 0f), -2000f, 2000f))) : OverlayPressPose.Rest;
+            float duration = SafeTransformValue(pressed ? data.OverlayPressDurationMs : data.OverlayReleaseDurationMs, 0f);
+            float elapsed = now - overlayPressEdgeTime;
+            if (duration <= 0f || elapsed >= duration / 1000f)
+                return overlayPressPose = target;
+            string easing = pressed ? data.OverlayPressEasing : data.OverlayReleaseEasing;
+            return overlayPressPose = OverlayPressPose.Interpolate(overlayPressFrom, target,
+                Util.KvEasing.Ease(easing, elapsed / (duration / 1000f)));
+        }
+
         private void TickOverlayPressTransform()
         {
             if (KeyViewerPressObject == null) return;
@@ -1521,40 +1544,14 @@ namespace JipperKeyViewer.KeyViewer
                     if (k != null && k.isPressed) { any = true; break; }
                 }
             }
-            if (any != overlayPressAny)
-            {
-                overlayPressAny = any;
-                overlayPressEdgeTime = Time.unscaledTime;
-            }
-            string easeName = any ? d.OverlayPressEasing : d.OverlayReleaseEasing;
-            float durMs = any ? d.OverlayPressDurationMs : d.OverlayReleaseDurationMs;
-            if (float.IsNaN(durMs) || float.IsInfinity(durMs) || durMs < 0f) durMs = 0f;
-            float e;
-            if (durMs <= 0f)
-            {
-                // Zero duration = instant switch (matches the reference's invalid-EaseConfig
-                // shortcut). / 零时长 = 立即切换（对齐参考模组无效 EaseConfig 的捷径）。
-                e = 1f;
-            }
-            else
-            {
-                float t = (Time.unscaledTime - overlayPressEdgeTime) / (durMs / 1000f);
-                e = Util.KvEasing.Ease(easeName, t);
-            }
-            float sx = Mathf.Clamp(SafeTransformValue(any ? d.OverlayPressScaleX : 1f, 1f), 0.1f, 5f);
-            float sy = Mathf.Clamp(SafeTransformValue(any ? d.OverlayPressScaleY : 1f, 1f), 0.1f, 5f);
-            float rx = Mathf.Clamp(SafeTransformValue(any ? d.OverlayPressRotationX : 0f, 0f), -360f, 360f);
-            float ry = Mathf.Clamp(SafeTransformValue(any ? d.OverlayPressRotationY : 0f, 0f), -360f, 360f);
-            float rz = Mathf.Clamp(SafeTransformValue(any ? d.OverlayPressRotationZ : 0f, 0f), -360f, 360f);
-            float ox = Mathf.Clamp(SafeTransformValue(any ? d.OverlayPressOffsetX : 0f, 0f), -2000f, 2000f);
-            float oy = Mathf.Clamp(SafeTransformValue(any ? d.OverlayPressOffsetY : 0f, 0f), -2000f, 2000f);
+            OverlayPressPose pose = SampleOverlayPressPose(d, any, Time.unscaledTime);
             RectTransform pressRect = (RectTransform)KeyViewerPressObject.transform;
-            float scaleX = 1f + (sx - 1f) * e, scaleY = 1f + (sy - 1f) * e;
-            float rotZ = rz * e;
+            float scaleX = pose.Scale.x, scaleY = pose.Scale.y;
+            float rotZ = pose.Rotation.z;
             pressRect.localScale = new Vector3(scaleX, scaleY, 1f);
             // X/Y rotations flip the flat overlay; keep them, they read as a tilt. /
             // X/Y 旋转会让平面覆盖层翻面；保留，观感是倾斜。
-            pressRect.localEulerAngles = new Vector3(rx * e, ry * e, rotZ);
+            pressRect.localEulerAngles = pose.Rotation;
             // Pivot the rotation+scale on the overlay's content centre, not the RectTransform pivot
             // (which is the screen centre for this full-stretch wrapper). Transforming around a pivot
             // P shifts the object by P − M·P; add the configured offset on top. With no keys the
@@ -1587,11 +1584,11 @@ namespace JipperKeyViewer.KeyViewer
                 // 旋转 90° 时整个覆盖层飞出屏幕约 1500px。
                 float sizeScale = KeyViewerSizeObject != null ? KeyViewerSizeObject.transform.localScale.x : 1f;
                 Vector2 compensation = ComputePressPivotCompensation(c, pressRect.rect.size * 0.5f, sizeScale, scaleX, scaleY, rotZ);
-                pressRect.anchoredPosition = new Vector2(compensation.x + ox * e, compensation.y + oy * e);
+                pressRect.anchoredPosition = compensation + pose.Offset;
             }
             else
             {
-                pressRect.anchoredPosition = new Vector2(ox * e, oy * e);
+                pressRect.anchoredPosition = pose.Offset;
             }
         }
 

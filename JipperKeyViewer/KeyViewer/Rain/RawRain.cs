@@ -3,6 +3,17 @@ using UnityEngine;
 namespace JipperKeyViewer.KeyViewer.Rain
 
 {
+    [System.Flags]
+    internal enum RainPressChannels : byte
+    {
+        None = 0,
+        Width = 1,
+        Height = 2,
+        Speed = 4,
+        Color = 8,
+        Sprite = 16,
+    }
+
     /// <summary>
     /// Pooled rain-drop state: motion data updated by RainSystem, render data consumed by RainLayer.
     /// No GameObject — the merged layers read this directly every frame.
@@ -12,6 +23,11 @@ namespace JipperKeyViewer.KeyViewer.Rain
     public class RawRain
     {
         public float elapsedMs;
+        internal float DistanceTravelled;
+        internal RainPressChannels PressChannels;
+        internal float PressStartedAt;
+        internal float ReleaseStartedAt = -1f;
+        internal float IdleWidth, IdleHeight, IdleSpeed;
         /// <summary>Entrance soft-edge length in track pixels; zero preserves the legacy mesh.</summary>
         public float entryFadePx;
         internal Settings.FmNode GhostBudgetNode;
@@ -80,11 +96,11 @@ namespace JipperKeyViewer.KeyViewer.Rain
         /// 来自雨滴贴图列表的可选精灵覆盖；null = 旧矩形。</summary>
         public Sprite sprite;
         /// <summary>Per-node sprite transform (sprite drops only), sampled from the node's eased
-        /// press/release values at creation. Scale is a MULTIPLIER: 1 = natural size and is the
+        /// press/release values. Scale is a MULTIPLIER: 1 = natural size and is the
         /// neutral value the renderer tests against — 0 must never be the default here, or every
         /// sprite drop without a transform (ghost drops, nodes with the feature off) would be
         /// clamped to 5% in the transformed path. /
-        /// 逐滴贴图变换（仅贴图雨滴），创建时按节点缓动的按下/松开值取样。缩放是**乘数**：
+        /// 逐滴贴图变换（仅贴图雨滴），按节点缓动的按下/松开值取样。缩放是**乘数**：
         /// 1 = 原始尺寸，也是渲染器判定的中性值——默认值绝不能是 0，否则一切没有变换的贴图
         /// 雨滴（鬼雨、未开启该功能的节点）都会在变换路径里被钳到 5%。</summary>
         public float spriteScale = 1f;
@@ -103,13 +119,11 @@ namespace JipperKeyViewer.KeyViewer.Rain
         public bool dotted;
         public float dotLength;
         public float gapLength;
+        internal bool HasDottedTrail => dotted && dotLength > 0.5f;
+        internal bool HasSpriteBody => !HasDottedTrail && sprite != null;
         /// <summary>Resolved pre-blur level for sprite drops (0 = none, 1/2/3 ≈ radius 2/4/8 px).
-        /// Snapshot at creation like the other per-drop params: RainLayer samples the SOURCE
-        /// texture by this level, so drops created before the setting changed keep the texture
-        /// they were emitted with until they are recycled. / 贴图雨滴解析后的预模糊档位
-        /// （0 = 无，1/2/3 约对应半径 2/4/8 像素）。与其它逐滴参数一致，创建时快照：
-        /// RainLayer 按此档位采样源贴图，设置变更前创建的雨滴在其生命周期内保留创建时的贴图，
-        /// 回收后重新解析。</summary>
+        /// The sprite is selected at spawn and kept until recycling. / 贴图雨滴解析后的预模糊档位
+        /// （0 = 无，1/2/3 约对应半径 2/4/8 像素）。出生时选定贴图，回收前一直复用。</summary>
         public byte blurLevel;
 
         public RawRain(byte color)
@@ -121,7 +135,10 @@ namespace JipperKeyViewer.KeyViewer.Rain
         public bool UpdateLocation(bool updateSize, float speedFactor, float height, float deltaMs)
         {
             elapsedMs += deltaMs;
-            float y = elapsedMs * speedFactor;
+            // Integrate speed for animated drops so a release can slow a trail without moving its head backwards.
+            float y = (PressChannels & RainPressChannels.Speed) != 0
+                ? DistanceTravelled + deltaMs * speedFactor : elapsedMs * speedFactor;
+            DistanceTravelled = y;
             float dropY = startY + y;
             if (updateSize || FinalSize == default)
             {
@@ -137,6 +154,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 // 访问 KeyViewer.Settings。
                 FinalSize = new Vector2(Mathf.Max(NodeWidth, 1f), y);
             }
+            else if ((PressChannels & RainPressChannels.Width) != 0)
+                FinalSize.x = Mathf.Max(NodeWidth, 1f);
             if (dropY > height)
             {
                 float sizeY = FinalSize.y - dropY + height;
@@ -146,7 +165,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
             }
             else
             {
-                if (updateSize) sizeDelta = FinalSize;
+                if (updateSize || (PressChannels & (RainPressChannels.Width | RainPressChannels.Height)) != 0)
+                    sizeDelta = FinalSize;
                 anchoredPosition = new Vector2(0, dropY);
             }
             return true;

@@ -109,6 +109,7 @@ internal static partial class Program
 
     private static void Input()
     {
+        AuditInputAndDmNote();
         var type = typeof(KeyViewer);
         var viewer = (KeyViewer)RuntimeHelpers.GetUninitializedObject(type);
         type.GetField("groupTotals", Hidden)!.SetValue(viewer, new Dictionary<string, long>(StringComparer.Ordinal));
@@ -158,6 +159,8 @@ internal static partial class Program
 
     private static void Rendering()
     {
+        AuditRuntimeRendering();
+        FullAuditRainFixes();
         FontSelectionRegressions();
         RenderingRegressions();
             RainEntryFadeRegressions();
@@ -203,6 +206,7 @@ internal static partial class Program
 
     private static void Editor()
     {
+        FullAuditEditorFixes();
         EditorReviewRegressions();
         Type type = typeof(KeyViewer).Assembly.GetType("JipperKeyViewer.KeyViewer.Editor.EditorHistory", throwOnError: true)!;
         object history = Activator.CreateInstance(type, nonPublic: true)!;
@@ -585,6 +589,8 @@ internal static partial class Program
 
     private static void Storage()
     {
+        AuditHostShutdown();
+        FullAuditStorageFixes();
         var serializer = (JsonSerializerSettings)typeof(ProfileData).GetField("ProfileSerializer", Hidden)!.GetValue(null)!;
         var data = new ProfileData { TotalCount = int.MaxValue };
         data.CustomNodes.Add(new FmNode { Id = 1, NodeType = 0, Count = int.MaxValue });

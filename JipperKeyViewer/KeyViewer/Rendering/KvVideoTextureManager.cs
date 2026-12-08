@@ -21,6 +21,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using JipperKeyViewer.KeyViewer.Settings;
 using UnityEngine;
 using UnityEngine.Video;
 
@@ -95,6 +96,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         private static readonly Dictionary<int, Entry> entries = new Dictionary<int, Entry>();
         private static readonly List<int> staleBuffer = new List<int>();
         private static GameObject root;
+        private static ProfileData buildProfile;
         private static int generation;
 
         // Render textures snap to a 64px grid: nudging a node's size by a few pixels in the editor
@@ -114,9 +116,13 @@ namespace JipperKeyViewer.KeyViewer.Rendering
 
         private static readonly string[] SupportedExtensions = { ".mp4", ".mov", ".webm", ".avi", ".wmv", ".m4v" };
 
-        /// <summary>Open a build pass. Every GetOrCreate during it is stamped with the new
-        /// generation. / 开始一次构建。其间每次 GetOrCreate 都打上新代次标记。</summary>
-        public static void BeginBuild() => generation++;
+        public static void BeginBuild(ProfileData profile)
+        {
+            // Node IDs belong to one profile. Reclaim its budget before a different profile builds.
+            if (buildProfile != null && !ReferenceEquals(buildProfile, profile)) ReleaseAll();
+            buildProfile = profile;
+            generation++;
+        }
 
         /// <summary>Close a build pass and destroy every entry this pass did not touch (the node
         /// was deleted, hidden, unbound, or had its path/loop/size changed). / 结束构建并销毁本次
@@ -145,11 +151,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 // node is never passed to GetOrCreate, so the path-change branch cannot fire
                 // either, and this line ran BEFORE the staleness test below, so the tombstone was
                 // never reclaimed. Deleting a video node after it had failed therefore stranded a
-                // GameObject, a VideoPlayer and a dictionary entry for the rest of the session. It
-                // was worse than a leak, because NextId restarts per profile and a profile switch
-                // does not call ReleaseAll: a later profile's node with the same id inherits the
-                // tombstone, and the never-retry short-circuit then decides its fate by comparing
-                // path strings.
+                // GameObject, a VideoPlayer and a dictionary entry for the rest of the session.
                 // Failed 条目是墓碑而非活节点：OnVideoError 已释放其 RenderTexture 并归还预算份额，
                 // 而 GetOrCreate 的「不再重试」短路会重盖 LastGeneration，故永不重试。回收一个
                 // **仍被需要**的墓碑会抵消墓碑存在的两个目的——下次构建会直接回到
@@ -161,8 +163,6 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 // ——它**不是**，从来不是：被删除的节点不会传给 GetOrCreate，故路径变更分支同样不会
                 // 触发；而这一行又跑在下面的陈旧判定**之前**，故墓碑永不被回收。于是「一个视频节点先
                 // 失败、再被删除」会让 GameObject、VideoPlayer 与字典条目在本次会话余下时间里滞留。
-                // 这比单纯泄漏更糟：NextId 每配置从头计，而切换配置并不调 ReleaseAll——**后续配置**里
-                // 同 id 的节点会继承这个墓碑，「不再重试」短路随后按路径字符串决定它的命运。
                 if (e.Failed && e.LastGeneration == generation) continue;
                 if (e.Player == null || e.Texture == null || e.LastGeneration != generation)
                     staleBuffer.Add(pair.Key);
@@ -199,13 +199,14 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             }
         }
 
-        /// <summary>Destroy every player and render texture. Called from full teardown, never from
-        /// a layout rebuild. / 销毁全部播放器与渲染纹理。由完整拆解调用，绝不在布局重建时调用。</summary>
+        /// <summary>Destroy every player and render texture on teardown or a profile change. /
+        /// 在拆解或切换配置时销毁全部播放器与渲染纹理。</summary>
         public static void ReleaseAll()
         {
             foreach (KeyValuePair<int, Entry> pair in entries) DestroyEntry(pair.Value);
             entries.Clear();
             staleBuffer.Clear();
+            buildProfile = null;
             // DestroyEntry already returns each entry's budget, but reset outright: entries that
             // were destroyed by something other than this manager (a domain reload leaving a stale
             // counter) must not permanently shrink the budget.

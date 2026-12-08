@@ -350,11 +350,10 @@ namespace JipperKeyViewer.KeyViewer
         private void ProcessKeyGroup(KeyCode[] keyCodes, int baseIndex, long elapsedMs)
         {
             ProfileData d = Settings.Data;
-            int[] countArr = d.Count;
             bool rainEnabled = d.EnableRainEffect;
             bool enablePressAnim = d.EnablePressAnimation;
             float pressAnimScale = d.PressAnimationScale;
-            bool enablePerKeyKps = d.EnablePerKeyKps;
+            bool enablePerKeyKps = !IsFullKeyboard && d.EnablePerKeyKps;
             bool enableCountFmt = d.EnableCountFormatting;
             for (int i = 0; i < keyCodes.Length; i++)
             {
@@ -391,22 +390,11 @@ namespace JipperKeyViewer.KeyViewer
                     }
                     if (current)
                     {
-                        // d.Count and keyPressTimes are sized for MaxKeySlots (40). Full-keyboard keys (idx 0-104)
-                        // have no per-key count text, so only the shared TotalCount accumulates for them. / 全键盘主键无每键计数，仅累加 TotalCount
-                        if (idx < countArr.Length)
+                        if (RecordFixedPressCount(d, idx, out int count) && key.value != null && !enablePerKeyKps)
                         {
-                            int count = IncrementPressCount(countArr[idx]);
-                            if (count != countArr[idx])
-                            {
-                                countArr[idx] = count;
-                                if (key.value != null && !enablePerKeyKps)
-                                {
-                                    NumBuffer.Format(count, enableCountFmt, out var buf, out int off, out int len);
-                                    key.value.SetText(buf, off, len);
-                                }
-                            }
+                            NumBuffer.Format(count, enableCountFmt, out var buf, out int off, out int len);
+                            key.value.SetText(buf, off, len);
                         }
-                        d.TotalCount = IncrementPressCount(d.TotalCount);
                         PressTimes.Enqueue(elapsedMs);
                         // Gate per-key queues on the display toggle: the cleanup loop below is
                         // also gated, so with the feature off the queues used to grow forever
@@ -426,6 +414,21 @@ namespace JipperKeyViewer.KeyViewer
                     }
                 }
             }
+        }
+
+        private static bool RecordFixedPressCount(ProfileData data, int slot, out int count)
+        {
+            data.TotalCount = IncrementPressCount(data.TotalCount);
+            count = 0;
+            // 108K slots overlap the main and foot counts of the smaller layouts.
+            // 108K 槽位与常规布局的主键及脚键计数重叠。
+            int[] counts = data.Count;
+            if (data.KeyViewerStyle == KeyviewerStyle.Full108 || counts == null || (uint)slot >= (uint)counts.Length)
+                return false;
+            count = IncrementPressCount(counts[slot]);
+            if (count == counts[slot]) return false;
+            counts[slot] = count;
+            return true;
         }
 
         /// <summary>
@@ -785,10 +788,8 @@ namespace JipperKeyViewer.KeyViewer
                 if (keyShapeLayer == null || keyShapeLayer.Generation != generation) yield break;
                 elapsed += Time.unscaledDeltaTime;
                 float p = Mathf.Min(1f, elapsed / duration);
-                // Ease the NORMALIZED progress, then lerp: easing the lerp result instead would move
-                // the endpoint (an ease-out would land short of `target`). / 对「归一化进度」做缓动
-                // 再插值：若对插值结果做缓动，终点会偏移（ease-out 会停在不到 target 的位置）。
-                float s = Mathf.Lerp(startS, target, Util.KvEasing.Ease(easing, p));
+                // Back easing can overshoot either endpoint. / Back 缓动可以越过起点或终点。
+                float s = Mathf.LerpUnclamped(startS, target, Util.KvEasing.Ease(easing, p));
                 animTarget.localScale = new Vector3(s, s, 1);
                 // Image keys scale their RawImage visual alongside the text wrapper. /
                 // 图片按键的 RawImage 视觉与文本包裹层同步缩放。

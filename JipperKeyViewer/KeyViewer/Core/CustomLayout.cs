@@ -870,11 +870,7 @@ namespace JipperKeyViewer.KeyViewer
         private void InitializeCustomLayout()
         {
             List<FmNode> nodes = Settings.Data.CustomNodes;
-            // One video build pass: every player this pass uses is stamped, and players left over
-            // from the previous build (deleted / hidden / re-pathed nodes) are released at the end.
-            // / 一次视频构建：本次用到的播放器全部打标，上一次构建遗留的（节点被删/隐藏/改路径）
-            // 在末尾释放。
-            KvVideoTextureManager.BeginBuild();
+            KvVideoTextureManager.BeginBuild(Settings.Data);
             try
             {
             // Stat panels draw after the key slots, one shape slot each. /
@@ -1249,6 +1245,7 @@ namespace JipperKeyViewer.KeyViewer
             bool isStat = node.NodeType == 1 || node.NodeType == 2;
             bool isImage = node.NodeType == 3;
             byte rainByte = CustomRainRowByte(node);
+            bool statHideLabel = false;
             Key key;
             if (isStat)
             {
@@ -1258,7 +1255,7 @@ namespace JipperKeyViewer.KeyViewer
                 // toggles. / KPS/Total 面板使用专属 -1/-2 索引，使完整 KPS/Total 机制生效
                 //（SetKpsTotalDisplay 等）。文本模式来自 StatTextMode——节点的布局覆盖
                 //（UseCustomStatLayout）或全局开关。
-                StatTextMode(node, out bool statSlim, out bool statCentered, out bool statStacked, out bool statHideLabel);
+                StatTextMode(node, out bool statSlim, out bool statCentered, out bool statStacked, out statHideLabel);
                 key = CreateKey(node.NodeType == 1 ? -1 : -2, node.X, cy, node.Width, -1, statSlim, true, node.Height, false, statHideLabel, statCentered, statStacked, customStatSlotCursor++, node.IndependentStatTextPositions);
             }
             else
@@ -1333,10 +1330,13 @@ namespace JipperKeyViewer.KeyViewer
                     ? (FontStyles)node.CountFontStyleFlags
                     : nodeFontStyle;
             if (!isStat)
-                UpdateCustomKeyText(key, node); // stat labels are owned by SetKpsTotalDisplay / stat 标签由 SetKpsTotalDisplay 接管
+            {
+                UpdateCustomKeyLabel(key, node, false);
+                if (key.value != null) key.value.text = node.PerKeyKps ? "0" : FormatCount(node.Count, node);
+            }
             ApplyCustomShapeStyle(key, node);
             ApplyCustomTextStyles(key, node);
-            LayoutCustomTexts(key, node);
+            if (!statHideLabel) LayoutCustomTexts(key, node);
             ApplyCustomTextOffsets(key, node);
             ApplyCustomGlow(node, false);
             return key;
@@ -1484,56 +1484,45 @@ namespace JipperKeyViewer.KeyViewer
             RenderTexture video = string.IsNullOrWhiteSpace(node.VideoPath)
                 ? null
                 : KvVideoTextureManager.GetOrCreate(node.Id, node.VideoPath, node.VideoLoop, node.Width, node.Height);
-            if (video != null)
-            {
-                raw.texture = video;
-                raw.color = new Color(1f, 1f, 1f, Mathf.Clamp01(node.Opacity));
-                if (key != null)
-                {
-                    // Keep static textures alongside the video so a configured pressed image can
-                    // overlay the video and the normal image remains available as a fallback.
-                    // 有效视频仍保留静态常态/按压纹理，使按压图片能覆盖视频，正常图片也可回退。
-                    key.CustomVideoTexture = video;
-                    key.CustomTexNormal = KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePath));
-                    key.CustomTexPressed = KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePathPressed));
-                }
-            }
-            else
-            {
-                Texture2D normal = KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePath));
-                if (normal == null)
-                {
-                    raw.color = new Color(0.25f, 0.25f, 0.28f, 0.85f);
-                    if (!string.IsNullOrWhiteSpace(node.ImagePath) || !string.IsNullOrWhiteSpace(node.VideoPath))
-                        Loader.Warning($"KeyViewer: custom image/video '{node.ImagePath}{node.VideoPath}' not found, drew a placeholder");
-                }
-                else
-                {
-                    raw.texture = normal;
-                    raw.color = new Color(1f, 1f, 1f, Mathf.Clamp01(node.Opacity));
-                }
-                if (key != null)
-                {
-                    key.CustomVideoTexture = null;
-                    key.CustomTexNormal = normal;
-                    key.CustomTexPressed = KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePathPressed));
-                }
-                else if (normal != null)
-                {
-                    // Decoration images own their texture exclusively (nothing else references it),
-                    // so track it here — ReleaseCustomTextures destroys it on teardown. /
-                    // 装饰图片独占自己的贴图（无其它引用），在此登记——ReleaseCustomTextures
-                    // 在拆解时销毁它。
-                    customDecorationTextures.Add(normal);
-                }
-            }
+            Texture2D normal = video == null || key != null
+                ? KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePath)) : null;
+            if (video == null && normal == null &&
+                (!string.IsNullOrWhiteSpace(node.ImagePath) || !string.IsNullOrWhiteSpace(node.VideoPath)))
+                Loader.Warning($"KeyViewer: custom image/video '{node.ImagePath}{node.VideoPath}' not found, drew a placeholder");
+
             if (key != null)
             {
                 key.CustomImageRect = rt;
                 key.CustomImage = raw;
+                key.CustomVideoTexture = video;
+                key.CustomTexNormal = normal;
+                key.CustomTexPressed = KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePathPressed));
+                ApplyCustomKeyImage(key, node);
+            }
+            else
+            {
+                if (normal != null) customDecorationTextures.Add(normal);
+                SetCustomImageTexture(raw, video != null ? (Texture)video : normal, node.Opacity);
             }
             customImageRects[node] = rt;
             ApplyImageCornerGradient(node, raw);
+        }
+
+        private static Texture ResolveCustomKeyImage(Key key)
+        {
+            if (key.isPressed && key.CustomTexPressed != null) return key.CustomTexPressed;
+            return key.CustomVideoTexture != null ? (Texture)key.CustomVideoTexture : key.CustomTexNormal;
+        }
+
+        private static void ApplyCustomKeyImage(Key key, FmNode node)
+            => SetCustomImageTexture(key.CustomImage, ResolveCustomKeyImage(key), node.Opacity);
+
+        private static void SetCustomImageTexture(RawImage raw, Texture texture, float opacity)
+        {
+            raw.texture = texture;
+            float alpha = Mathf.Clamp01(opacity);
+            raw.color = texture != null ? new Color(1f, 1f, 1f, alpha)
+                : new Color(0.25f, 0.25f, 0.28f, 0.85f * alpha);
         }
 
         /// <summary>Attach/update/remove the four-corner gradient effect on an image node's
@@ -1807,7 +1796,11 @@ namespace JipperKeyViewer.KeyViewer
             if (node.NodeType == 3) return;
             keyShapeLayer.SetCornerRadius(key.shapeSlot, node.CornerRadius);
             keyShapeLayer.SetBorderThickness(key.shapeSlot, node.BorderThickness);
-            bool pressed = key.isPressed;
+        }
+
+        private void ApplyCustomBoxRotation(Key key, FmNode node, bool pressed)
+        {
+            if (keyShapeLayer == null || key.shapeSlot < 0) return;
             Vector3 rotation = pressed && node.UsePressedRotation
                 ? new Vector3(node.RotationXPressed, node.RotationYPressed, node.RotationZPressed)
                 : new Vector3(node.RotationX, node.RotationY, node.RotationZ);
@@ -1863,6 +1856,7 @@ namespace JipperKeyViewer.KeyViewer
                 Color ol = node.UseCustomColor ? NodeColor(node.Outline, d.Outline) : d.Outline;
                 Color olPressed = node.UseCustomColor ? NodeColor(node.OutlinePressed, d.OutlineClicked) : d.OutlineClicked;
                 SetShapeColors(key, pressed ? bgPressed : bg, pressed ? olPressed : ol);
+                ApplyCustomBoxRotation(key, node, pressed);
             }
             /// <summary>Per-node text colors (null arrays fall back to the globals). /
             /// 节点级文本颜色（数组为空回落全局）。</summary>
@@ -1925,6 +1919,7 @@ namespace JipperKeyViewer.KeyViewer
                 olP = ol;
             }
             SetShapeColors(key, pressed ? bgP : bg, pressed ? olP : ol);
+            ApplyCustomBoxRotation(key, node, pressed);
             // Per-node text colors on stat panels: base falls back to the dedicated Kps/Total
             // text color, the pressed variant to the node's own base (dedicated sets have no
             // pressed variant). / 面板节点的节点级文本颜色：常态回落专属 Kps/Total 文本色，
@@ -1951,20 +1946,13 @@ namespace JipperKeyViewer.KeyViewer
             ApplyCustomOutlineGradient(node, pressed);
         }
 
-        private void UpdateCustomKeyText(Key key, FmNode node)
-        {
-            UpdateCustomKeyText(key, node, false);
-        }
-
-        private void UpdateCustomKeyText(Key key, FmNode node, bool pressed)
+        private void UpdateCustomKeyLabel(Key key, FmNode node, bool pressed)
         {
             string label = pressed && !string.IsNullOrEmpty(node.PressedText) ? node.PressedText
                 : !string.IsNullOrEmpty(node.CustomText)
                     ? node.CustomText
                     : KeyToString(CustomNodeKeyCode(node));
             key.text.text = label;
-            if (key.value != null)
-                key.value.text = FormatCount(node.Count, node);
         }
 
         internal static KeyCode CustomNodeKeyCode(FmNode node)
@@ -2006,32 +1994,15 @@ namespace JipperKeyViewer.KeyViewer
                 // unbound decoration images load theirs only after a decoder failure.
                 Key key = node.RuntimeKey;
                 if (key != null) key.CustomVideoTexture = null;
-                Texture normal = key != null ? key.CustomTexNormal : null;
+                Texture2D normal = key != null ? key.CustomTexNormal : null;
                 if (normal == null)
                 {
-                    Texture2D loaded = KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePath));
-                    normal = loaded;
-                    // A DECORATION video node (no key) owns whatever it loads. Without registering
-                    // it, ReleaseCustomTextures — which only walks the Keys array and this list —
-                    // never destroyed it, leaking one GPU Texture2D per rebuild for the rest of
-                    // the session. The key-bound branch stores its textures on the Key instead.
-                    // 无键的**装饰**视频节点独占它加载的贴图。未登记时，ReleaseCustomTextures
-                    // （只遍历 Keys 数组与该列表）永远不会销毁它——此后每次布局重建都泄漏一张
-                    // GPU 贴图。带键分支则把贴图存在 Key 上。
-                    if (key == null && loaded != null) customDecorationTextures.Add(loaded);
+                    normal = KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePath));
+                    if (key != null) key.CustomTexNormal = normal;
+                    else if (normal != null) customDecorationTextures.Add(normal);
                 }
-                Texture fallback = key != null && key.isPressed && key.CustomTexPressed != null
-                    ? key.CustomTexPressed : normal;
-                if (fallback != null)
-                {
-                    raw.texture = fallback;
-                    raw.color = new Color(1f, 1f, 1f, Mathf.Clamp01(node.Opacity));
-                }
-                else
-                {
-                    raw.texture = null;
-                    raw.color = new Color(0.25f, 0.25f, 0.28f, 0.85f * Mathf.Clamp01(node.Opacity));
-                }
+                if (key != null) ApplyCustomKeyImage(key, node);
+                else SetCustomImageTexture(raw, normal, node.Opacity);
                 customVideoFallbackApplied.Add(node.Id);
                 pendingVideoFallbacks.Remove(node.Id);
             }
@@ -2115,7 +2086,7 @@ namespace JipperKeyViewer.KeyViewer
                         key.CustomKeyCode = CustomNodeKeyCode(node);
                         // Bindings changed → the on-screen label follows the new key. /
                         // 绑定变更 → 屏幕文本跟随新按键。
-                        UpdateCustomKeyText(key, node);
+                        UpdateCustomKeyLabel(key, node, key.isPressed);
                     }
                     bool current = key.CustomKeyCode != KeyCode.None && KeySource.GetKey(key.CustomKeyCode);
                     // First sight after a rebuild: seed from the physical reading with visuals
@@ -2126,8 +2097,7 @@ namespace JipperKeyViewer.KeyViewer
                     if (!key.PressStateSeeded)
                     {
                         key.PressStateSeeded = true;
-                        key.isPressed = current;
-                        ApplyCustomKeyColors(key, node, current);
+                        ApplyCustomKeyPressVisuals(key, node, current);
                     }
                     else if (current != key.isPressed)
                         ApplyCustomKeyEdge(key, node, current, nowMs, d);
@@ -2199,12 +2169,9 @@ namespace JipperKeyViewer.KeyViewer
                     if (statPressed != key.isPressed)
                     {
                         key.isPressed = statPressed;
-                        if (key.text != null)
-                            key.text.gameObject.SetActive(!node.HideLabel && (!statPressed || !node.HideLabelWhilePressed));
-                        if (key.value != null)
-                            key.value.gameObject.SetActive(!node.HideCount && (!statPressed || node.CountShowWhilePressed));
                         ApplyCustomPressedTextTransform(key, node, statPressed);
                         ApplyCustomSpecialColors(key, node, statPressed);
+                        RefreshCustomStatKey(key);
                     }
                 }
             }
@@ -2219,7 +2186,7 @@ namespace JipperKeyViewer.KeyViewer
             else rainSystem.ClearActiveDrops(Keys);
         }
 
-        private void ApplyCustomKeyEdge(Key key, FmNode node, bool down, long timeMs, ProfileData d)
+        private void ApplyCustomKeyPressVisuals(Key key, FmNode node, bool down)
         {
             key.isPressed = down;
             if (key.text != null)
@@ -2227,6 +2194,14 @@ namespace JipperKeyViewer.KeyViewer
             if (key.value != null)
                 key.value.gameObject.SetActive(!node.HideCount && (!down || node.CountShowWhilePressed));
             ApplyCustomPressedTextTransform(key, node, down);
+            if (key.CustomImage != null) ApplyCustomKeyImage(key, node);
+            ApplyCustomKeyColors(key, node, down);
+            if (!string.IsNullOrEmpty(node.PressedText)) UpdateCustomKeyLabel(key, node, down);
+        }
+
+        private void ApplyCustomKeyEdge(Key key, FmNode node, bool down, long timeMs, ProfileData d)
+        {
+            ApplyCustomKeyPressVisuals(key, node, down);
             // Press scale — the same animation the fixed layouts run from ProcessKeyGroup; the
             // custom input path used to skip it entirely, so 按压缩放 did nothing here. Per-node:
             // PressAnimEnabled opts out, UseCustomPressAnim overrides the global scale value.
@@ -2241,25 +2216,6 @@ namespace JipperKeyViewer.KeyViewer
                     StopCoroutine(key.currentAnim);
                 key.currentAnim = StartCoroutine(AnimateKeyScale(key, scaleTarget, PressAnimDurationFor(key)));
             }
-            // Image keys swap to the pressed texture first, while video keys restore their
-            // RenderTexture on release. / 图片按键先切换按压贴图；视频按键松开时恢复视频纹理。
-            if (key.CustomImage != null)
-            {
-                Texture target = down
-                    ? (Texture)(key.CustomTexPressed != null ? key.CustomTexPressed : key.CustomVideoTexture)
-                    : (Texture)(key.CustomVideoTexture != null ? key.CustomVideoTexture : key.CustomTexNormal);
-                key.CustomImage.texture = target;
-                // Re-apply the node opacity on the swapped texture — the texture swap above
-                // resets nothing, but the RawImage color was set only at creation; keep it
-                // authoritative here so an opacity edit mid-session holds. / 换贴图后重施节点
-                // 不透明度——RawImage 的 color 只在创建时设置过，此处保持其为权威值。
-                key.CustomImage.color = new Color(1f, 1f, 1f, Mathf.Clamp01(node.Opacity));
-            }
-            ApplyCustomKeyColors(key, node, down);
-            // Pressed-text swap: the label swaps while held, restores on
-            // release. / 按压文案切换（按压语义）：按住时替换标签，松开恢复。
-            if (!string.IsNullOrEmpty(node.PressedText))
-                UpdateCustomKeyText(key, node, down);
             if (!down)
             {
                 if (d.EnableRainEffect && node.RainEnabled)

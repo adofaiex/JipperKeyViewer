@@ -87,6 +87,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private void CancelPackageJob()
         {
+            if (pendingPackageMigration != null) DismissProfileMigrationChoice();
             IPackageJob job = packageJob;
             if (job == null) return;
             packageJob = null;
