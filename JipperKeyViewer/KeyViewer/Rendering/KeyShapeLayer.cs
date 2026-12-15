@@ -1,19 +1,15 @@
 // Merged key-box rendering / 按键框合并渲染
-// One Graphic per sprite (background / outline) draws every key box into a single mesh, replacing
-// the old per-key Background/Outline Image hierarchy. Slot state (rect / colors / press scale /
-// visibility) is owned by the background layer and shared by the outline layer, so a color or press
-// change rebuilds one small mesh instead of re-batching hundreds of CanvasRenderers.
-// 每张贴图一个 Graphic（背景/描边），把所有按键框画进单一 mesh，取代旧的每键 Background/Outline
-// Image 层级。槽位状态（矩形/颜色/按压缩放/可见性）由背景层持有并与描边层共享，颜色或按压变化
-// 只重建一个小 mesh，不再全画布重批。
+// A pair of Graphics shares the slot state for background and outline geometry. FreeMake
+// can split the pair at an icon's draw position; all runs still read the same slot arrays.
 
 using UnityEngine;
 using UnityEngine.UI;
+using JipperKeyViewer.KeyViewer.Settings;
 
 namespace JipperKeyViewer.KeyViewer.Rendering
 {
     /// <summary>
-    /// Draws all key boxes (9-sliced background or outline sprite) into one mesh / 将所有按键框（九宫格背景或描边贴图）绘制进单一 mesh
+    /// Draws one run of key boxes into a background or outline mesh / 将一段按键框画入背景或描边网格
     /// </summary>
     public class KeyShapeLayer : MaskableGraphic
     {
@@ -36,6 +32,9 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         // texture/Image per key, so rounded and 9-sliced boxes keep their exact geometry.
         // 背景 Mesh 的可选垂直渐变；使用顶点色而非每键贴图/Image，圆角与九宫格几何保持不变。
         private bool[] bgGradientEnabled;
+        private FmGradientPaint[] bgPaints, outlinePaints;
+        private KvGradientShapeSink gradientSink;
+        private int[] baseReservations;
         private Color[] bgGradientTops;
         private Color[] bgGradientBottoms;
         private bool[] outlineGradientEnabled;
@@ -73,6 +72,13 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         /// <summary>This layer draws the outline color set / 本层是否绘制描边颜色组</summary>
         private bool isOutline;
 
+        // Null in the usual two-mesh layout. An icon run draws just these actual shape slots
+        // (stat slots are not key-array indices). Only the state owner needs the reverse lookup.
+        private int[] drawSlots;
+        private KeyShapeLayer[] runBySlot;
+        private KeyShapeLayer nextRun;
+        internal bool HasDepthOrder => drawSlots != null;
+
         /// <summary>Bumped on every Init so stale press-animation coroutines can detect a rebuild / 每次 Init 递增，供按压动画协程检测重建</summary>
         public int Generation { get; private set; }
 
@@ -88,8 +94,10 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         private Mesh meshSinkBound;
         private MeshArraySink meshSink;
 
-        public KeyShapeLayer()
+        protected override void Awake()
         {
+            base.Awake();
+            // raycastTarget consults the Canvas, which is not yet available in a Graphic constructor.
             raycastTarget = false;
             // Route uGUI through its Mesh-based generation path instead of VertexHelper.
             //
@@ -148,6 +156,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             bgColors = new Color[slotCount];
             outlineColors = new Color[slotCount];
             bgGradientEnabled = new bool[slotCount];
+            bgPaints = outlinePaints = null;
             bgGradientTops = new Color[slotCount];
             bgGradientBottoms = new Color[slotCount];
             outlineGradientEnabled = new bool[slotCount];
@@ -174,36 +183,62 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 scales[i] = 1f;
             }
             count = slotCount;
+            // The old run GameObjects retire with the old TextLayer children on layout rebuild.
+            drawSlots = null;
+            if (outlineLayer != null) outlineLayer.drawSlots = null;
+            runBySlot = null;
+            nextRun = null;
             Generation++;
-            MarkDirty();
+            MarkPairDirty();
         }
 
         /// <summary>Wire the outline layer to this (owner) layer's state / 将描边层接到本（持有）层的状态上</summary>
         public void AttachOutlineLayer(KeyShapeLayer outline)
         {
             outlineLayer = outline;
-            outline.owner = this;
+            outline.owner = owner ?? this;
             outline.isOutline = true;
-            MarkDirty();
+            MarkPairDirty();
         }
 
+        internal void AttachNextRun(KeyShapeLayer background, KeyShapeLayer outline)
+        {
+            background.owner = owner ?? this;
+            background.AttachOutlineLayer(outline);
+            background.SetSprites(Sprite, outlineLayer.Sprite);
+            nextRun = background;
+        }
 
-
+        internal void SetDrawSlots(Key[] depthOrderedKeys, int start, int end)
+        {
+            KeyShapeLayer source = owner ?? this;
+            if (source.runBySlot == null) source.runBySlot = new KeyShapeLayer[source.count];
+            var slots = new int[end - start];
+            for (int i = start; i < end; i++)
+            {
+                int slot = depthOrderedKeys[i].shapeSlot;
+                slots[i - start] = slot;
+                source.runBySlot[slot] = this;
+            }
+            drawSlots = slots;
+            outlineLayer.drawSlots = slots;
+            MarkPairDirty();
+        }
 
         /// <summary>Set both layers' sprites (call on the owner) / 设置两层的贴图（在持有层上调用）</summary>
         public void SetSprites(Sprite background, Sprite outline)
         {
-            Sprite = background;
-            if (outlineLayer != null) outlineLayer.Sprite = outline;
-            // Texture changed — the material must rebind or the renderer keeps the white default
-            // (Image.sprite's setter does SetAllDirty for this reason) / 贴图变了必须重绑材质，
-            // 否则渲染器一直用白色默认贴图（Image.sprite 的 setter 调 SetAllDirty 的原因）
-            SetVerticesDirty();
-            SetMaterialDirty();
-            if (outlineLayer != null)
+            for (KeyShapeLayer run = this; run != null; run = run.nextRun)
             {
-                outlineLayer.SetVerticesDirty();
-                outlineLayer.SetMaterialDirty();
+                run.Sprite = background;
+                run.SetVerticesDirty();
+                run.SetMaterialDirty();
+                if (run.outlineLayer != null)
+                {
+                    run.outlineLayer.Sprite = outline;
+                    run.outlineLayer.SetVerticesDirty();
+                    run.outlineLayer.SetMaterialDirty();
+                }
             }
         }
 
@@ -214,7 +249,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         {
             if (slot < 0 || slot >= count) return;
             rects[slot] = new Rect(x, y, w, h);
-            MarkDirty();
+            MarkSlotDirty(slot);
         }
 
         public void SetColors(int slot, Color background, Color outline)
@@ -223,7 +258,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             if (bgColors[slot] == background && outlineColors[slot] == outline) return;
             bgColors[slot] = background;
             outlineColors[slot] = outline;
-            MarkDirty();
+            MarkSlotDirty(slot);
         }
 
         public void SetBackgroundGradient(int slot, bool enabled, Color top, Color bottom)
@@ -236,7 +271,21 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             bgGradientEnabled[slot] = enabled;
             bgGradientTops[slot] = enabled ? top : Color.white;
             bgGradientBottoms[slot] = enabled ? bottom : Color.white;
-            MarkDirty();
+            MarkSlotDirty(slot);
+        }
+
+        internal void SetGradientPaint(int slot, bool outline, FmGradientPaint paint)
+        {
+            if (slot < 0 || slot >= count) return;
+            ref FmGradientPaint[] paints = ref (outline ? ref outlinePaints : ref bgPaints);
+            if (paints == null)
+            {
+                if (paint == null) return;
+                paints = new FmGradientPaint[count];
+            }
+            if (ReferenceEquals(paints[slot], paint)) return;
+            paints[slot] = paint;
+            MarkSlotDirty(slot);
         }
 
         public void SetOutlineGradient(int slot, bool enabled, Color top, Color bottom)
@@ -249,7 +298,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             outlineGradientEnabled[slot] = enabled;
             outlineGradientTops[slot] = enabled ? top : Color.white;
             outlineGradientBottoms[slot] = enabled ? bottom : Color.white;
-            MarkDirty();
+            MarkSlotDirty(slot);
         }
 
         /// <summary>Per-side and per-corner border colours for one slot. A per-side ALPHA is the
@@ -272,7 +321,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 // 本来就是关闭状态时无事可做：写入端已在旧路径上。
                 if (!borderSideEnabled[slot]) return;
                 borderSideEnabled[slot] = false;
-                MarkDirty();
+                MarkSlotDirty(slot);
                 return;
             }
 
@@ -304,7 +353,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             borderCornerTopRights[slot] = cornerTopRight;
             borderCornerBottomRights[slot] = cornerBottomRight;
             borderCornerBottomLefts[slot] = cornerBottomLeft;
-            MarkDirty();
+            MarkSlotDirty(slot);
         }
 
         private static bool IsInvalidColor(Color color) =>
@@ -324,7 +373,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             if (slot < 0 || slot >= count) return;
             if (scales[slot] == scale) return;
             scales[slot] = scale;
-            MarkDirty();
+            MarkSlotDirty(slot);
         }
 
         /// <summary>Per-slot box rotation in degrees, XYZ; geometry rotates around the slot's
@@ -335,14 +384,14 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             if (slot < 0 || slot >= count) return;
             if (rotations[slot] == rotation) return;
             rotations[slot] = rotation;
-            MarkDirty();
+            MarkSlotDirty(slot);
         }
 
         public void SetVisible(int slot, bool visible)
         {
             if (slot < 0 || slot >= count) return;
             visibles[slot] = visible;
-            MarkDirty();
+            MarkSlotDirty(slot);
         }
 
         /// <summary>Per-slot corner radius in px (0 = the square 9-slice path) /
@@ -353,7 +402,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             radius = radius < 0f ? 0f : radius;
             if (cornerRadii[slot] == radius) return;
             cornerRadii[slot] = radius;
-            MarkDirty();
+            MarkSlotDirty(slot);
         }
 
         /// <summary>Per-slot border thickness in px (0 = follow the sprite's own 9-slice border) /
@@ -364,10 +413,16 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             thickness = thickness < 0f ? 0f : thickness;
             if (borderThicknesses[slot] == thickness) return;
             borderThicknesses[slot] = thickness;
-            MarkDirty();
+            MarkSlotDirty(slot);
         }
 
-        private void MarkDirty()
+        private void MarkSlotDirty(int slot)
+        {
+            if (runBySlot == null) MarkPairDirty();
+            else runBySlot[slot]?.MarkPairDirty();
+        }
+
+        private void MarkPairDirty()
         {
             SetVerticesDirty();
             if (outlineLayer != null) outlineLayer.SetVerticesDirty();
@@ -384,13 +439,13 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             DrawAll(new VertexHelperSink(vh));
         }
 
-        /// <summary>Mesh entry point (the path actually used: the constructor sets
+        /// <summary>Mesh entry point (the path actually used: Awake sets
         /// useLegacyMeshGeneration, so uGUI calls this instead of the VertexHelper overload).
         ///
         /// The Mesh is uGUI's cached worker mesh and is the same instance every rebuild, so the
         /// sink is cached alongside it and its arrays survive — a rebuild allocates nothing.
         ///
-        /// Mesh 入口（实际走的就是这条：构造函数设置了 useLegacyMeshGeneration，故 uGUI 调用本
+        /// Mesh 入口（实际走的就是这条：Awake 设置了 useLegacyMeshGeneration，故 uGUI 调用本
         /// 重载而非 VertexHelper 那个）。该 Mesh 是 uGUI 缓存的 worker mesh，每次重建都是同一个
         /// 实例，故写入器与之一起缓存、其数组得以存活——每次重建零分配。</summary>
         // CS0672 ("overrides an obsolete member") is expected and intended: this is the framework's
@@ -446,7 +501,22 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         /// / 单个槽位可新增顶点的宽上限（完整圆角环：外+内弧四边形、侧边四边形与中心填充
         /// 远低于此值）。闸在槽位绘制**之前**用它做检查。</summary>
         private const int KeyShapeWorstSlotVerts = 1024;
-        private static bool shapeBudgetWarned;
+        private static bool shapeBudgetWarned, paintBudgetWarned;
+
+        private int BaseSlotReservation(KeyShapeLayer src, int slot, int slicedVerts)
+        {
+            if (!src.visibles[slot]) return 0;
+            Rect rect = src.rects[slot];
+            float scale = src.scales[slot];
+            if (!(rect.width > 0f && rect.height > 0f && scale > 0f)) return 0;
+            if (src.cornerRadii[slot] > 0f)
+            {
+                float radius = Mathf.Min(src.cornerRadii[slot], .5f * Mathf.Min(rect.width * scale, rect.height * scale));
+                int points = 4 * (RoundedSegmentsFor(radius) + 1);
+                return isOutline ? 4 * points : 1 + points;
+            }
+            return isOutline && src.borderThicknesses[slot] > 0f ? 32 : slicedVerts;
+        }
 
         private void DrawAll(IKvMeshSink sink)
         {
@@ -454,8 +524,25 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             if (src.rects == null) return;
             Color[] colors = isOutline ? src.outlineColors : src.bgColors;
             int skippedOverBudget = 0;
-            for (int i = 0; i < src.count; i++)
+            int length = drawSlots?.Length ?? src.count;
+            FmGradientPaint[] paints = isOutline ? src.outlinePaints : src.bgPaints;
+            int reserved = 0;
+            if (paints != null)
             {
+                if (baseReservations == null || baseReservations.Length < length) baseReservations = new int[length];
+                int slicedVerts = Sprite == null || Sprite.border == Vector4.zero ? 4 : 36;
+                for (int j = 0; j < length; j++)
+                {
+                    int slot = drawSlots == null ? j : drawSlots[j];
+                    baseReservations[j] = BaseSlotReservation(src, slot, slicedVerts);
+                    reserved += baseReservations[j];
+                }
+            }
+            for (int index = 0; index < length; index++)
+            {
+                int baseVerts = paints == null ? KeyShapeWorstSlotVerts : baseReservations[index];
+                if (paints != null) reserved -= baseVerts;
+                int i = drawSlots == null ? index : drawSlots[index];
                 if (!src.visibles[i]) continue;
                 Rect r = src.rects[i];
                 if (r.width <= 0f || r.height <= 0f) continue;
@@ -482,7 +569,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 // is gone".
                 // 预算闸（见 KeyShapeVertBudget）：超出预算的槽位自尾部丢弃——槽位序即布局的
                 // 绘制序，故存活集合是文档的前段，观感是「远处的键没了」而非「全都没了」。
-                if (sink.VertexCount + KeyShapeWorstSlotVerts > KeyShapeVertBudget)
+                if (sink.VertexCount + baseVerts > KeyShapeVertBudget)
                 {
                     skippedOverBudget++;
                     continue;
@@ -550,6 +637,18 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 {
                     sBorderSideContext.Active = false;
                 }
+                var paint = sideColors ? null : paints?[i];
+                IKvMeshSink slotSink = sink;
+                if (paint != null)
+                {
+                    if (gradientSink == null) gradientSink = new KvGradientShapeSink();
+                    int limit = Mathf.Max(sink.VertexCount + baseVerts, KeyShapeVertBudget - reserved);
+                    gradientSink.Begin(sink, r, rotation, paint, limit);
+                    slotSink = gradientSink;
+                    rotation = Vector3.zero;
+                    top = bottom = Color.white;
+                    gradient = false;
+                }
                 if (radius > 0f)
                 {
                     // Outline ring drawn separately (slightly smaller quad below the filled one)
@@ -557,7 +656,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                     // 描边环单独绘制（填充块下方略小的块），使两层与九宫格路径保持同样的双
                     // mesh 结构。
                     float border = src.borderThicknesses[i];
-                    DrawRounded(sink, r, top, bottom, gradient, radius, border, rotation);
+                    DrawRounded(slotSink, r, top, bottom, gradient, radius, border, rotation);
                 }
                 else if (src.borderThicknesses[i] > 0f && isOutline)
                 {
@@ -569,11 +668,16 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                     // 直角键的自定义边框厚度：描边层改画指定厚度的直角环，取代贴图自带的
                     // 11px 九宫格边框。没有这个分支时 BorderThickness 对直角键完全无效——
                     // 只有圆角路径读它。背景层保持整块九宫格填充；环画在其外缘之上。
-                    DrawSquareRing(sink, r, top, bottom, gradient, src.borderThicknesses[i], rotation);
+                    DrawSquareRing(slotSink, r, top, bottom, gradient, src.borderThicknesses[i], rotation);
                 }
                 else
                 {
-                    DrawSliced(sink, r, top, bottom, gradient, Sprite, rotation);
+                    DrawSliced(slotSink, r, top, bottom, gradient, Sprite, rotation);
+                }
+                if (paint != null && !gradientSink.Finish() && !paintBudgetWarned)
+                {
+                    paintBudgetWarned = true;
+                    Loader.Warning("KeyViewer: reduced gradient detail to preserve key geometry within the shape mesh budget.");
                 }
                 // The palette is published for exactly one slot — clear it before the next one.
                 // 调色板只为一个槽位发布——在下一个槽位前清除。

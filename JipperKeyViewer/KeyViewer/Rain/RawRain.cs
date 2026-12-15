@@ -30,7 +30,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
         internal float IdleWidth, IdleHeight, IdleSpeed;
         /// <summary>Entrance soft-edge length in track pixels; zero preserves the legacy mesh.</summary>
         public float entryFadePx;
-        internal Settings.FmNode GhostBudgetNode;
+        internal Settings.FmNode BudgetNode;
+        internal int ReservedLayerVertices;
         internal float GhostBudgetScaleBound;
         public float startY;
         public byte color;
@@ -80,6 +81,13 @@ namespace JipperKeyViewer.KeyViewer.Rain
         public float fadeTimer;
         // Trail gradient params / 轨迹渐变参数
         public float dNear, dFar, trackHeight, fadePx;
+        internal bool PaintInTrackSpace;
+        internal Settings.FmGradientPaint BodyPaint;
+        internal float BodyPaintPressWeight;
+        internal Color PressedBodyBottom, PressedBodyTop;
+        internal bool DrawDetailedBody => BodyPaint != null && BodyPaintPressWeight != 1f;
+        internal float TrackRotation;
+        internal Vector2 TrackPivot;
         // Shadow / outline params (per drop, from row settings at creation) / 阴影/描边参数（创建时取自行设置）
         public bool shadowEnabled;
         public Color shadowColor;
@@ -90,8 +98,10 @@ namespace JipperKeyViewer.KeyViewer.Rain
         /// <summary>Optional Quartz-style soft glow emitted behind the drop body / 可选的 Quartz 风格雨滴柔光，绘制在本体之下</summary>
         public bool glowEnabled;
         public Color glowColor = Color.white;
+        internal Color? GlowColorTop;
         public float glowRange;
         public float glowOpacity = 0.7f;
+        internal float? spriteGlowCornerRadius;
         /// <summary>Optional per-drop sprite override from a rain image list; null = legacy quad. /
         /// 来自雨滴贴图列表的可选精灵覆盖；null = 旧矩形。</summary>
         public Sprite sprite;
@@ -135,11 +145,10 @@ namespace JipperKeyViewer.KeyViewer.Rain
         public bool UpdateLocation(bool updateSize, float speedFactor, float height, float deltaMs)
         {
             elapsedMs += deltaMs;
-            // Integrate speed for animated drops so a release can slow a trail without moving its head backwards.
-            float y = (PressChannels & RainPressChannels.Speed) != 0
-                ? DistanceTravelled + deltaMs * speedFactor : elapsedMs * speedFactor;
-            DistanceTravelled = y;
-            float dropY = startY + y;
+            // Both the row speed and a per-drop tween can change while this drop is in flight.
+            DistanceTravelled += deltaMs * speedFactor;
+            float y = DistanceTravelled;
+            float trackLength = height - startY;
             if (updateSize || FinalSize == default)
             {
                 // Width floor mirrors the speed/height floors in RainSystem: typed widths are
@@ -156,18 +165,19 @@ namespace JipperKeyViewer.KeyViewer.Rain
             }
             else if ((PressChannels & RainPressChannels.Width) != 0)
                 FinalSize.x = Mathf.Max(NodeWidth, 1f);
-            if (dropY > height)
+            // Compare in travel space, as admission does. Adding a large startY first
+            // can round a just-over-the-end head back onto the end and leave the body too long.
+            if (y > trackLength)
             {
-                float sizeY = FinalSize.y - dropY + height;
+                float sizeY = trackLength - (y - FinalSize.y);
                 if (sizeY < 0) return false;
                 sizeDelta = new Vector2(FinalSize.x, sizeY);
                 anchoredPosition = new Vector2(0, height);
             }
             else
             {
-                if (updateSize || (PressChannels & (RainPressChannels.Width | RainPressChannels.Height)) != 0)
-                    sizeDelta = FinalSize;
-                anchoredPosition = new Vector2(0, dropY);
+                sizeDelta = FinalSize;
+                anchoredPosition = new Vector2(0, Mathf.Min(height, startY + y));
             }
             return true;
         }

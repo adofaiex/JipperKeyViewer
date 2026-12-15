@@ -298,12 +298,11 @@ namespace JipperKeyViewer.KeyViewer
         float overlayPressEdgeTime;
         /// <summary>Local-space centre of the overlay's key content (bounding box of all key rects,
         /// in PressObject space). The press transform rotates/scales around THIS point, not the
-        /// screen centre — a left-aligned KeyViewer must pivot on its own body. (0,0) = the legacy
-        /// screen-centre behaviour, used as a safe fallback when no keys exist. /
+        /// screen centre — a left-aligned KeyViewer must pivot on its own body. Null when no keys exist. /
         /// 覆盖层按键内容的**本地空间**中心（所有按键矩形的包围盒，PressObject 空间内）。按下变换
-        /// 绕**这个点**旋转/缩放，而非屏幕中心——左对齐的 KeyViewer 必须绕自己的本体转。(0,0) =
-        /// 旧的屏幕中心行为，作为没有任何按键时的安全回退。</summary>
-        Vector2 overlayContentCenter;
+        /// 绕**这个点**旋转/缩放，而非屏幕中心。没有按键时，保留包装层的原始轴心。</summary>
+        Vector2? overlayContentCenter;
+        bool overlayCenterDirty = true;
         /// <summary>Quartz-style cached soft-glow layer for FreeMake nodes / FreeMake 节点缓存柔光层</summary>
         Transform keyGlowLayer;
         /// <summary>Cached glow Images for fixed-layout keys / 固定布局按键的缓存光效 Image</summary>
@@ -588,6 +587,7 @@ namespace JipperKeyViewer.KeyViewer
             bool stillOurs = ReferenceEquals(instance, this);
             if (stillOurs) instance = null; // stop loader GUI callbacks from running on the destroyed component / 阻止加载器 GUI 回调继续在已销毁组件上运行
             SceneManager.sceneLoaded -= OnSceneLoaded;
+            ClearLiveImages();
             rainSystem?.ClearAll(Keys);
             // The cross-rebuild image cache outlives every per-build teardown by design; without this
             // the cached PNG textures would outlive the component that hands them out. / 跨重建图片
@@ -843,14 +843,19 @@ namespace JipperKeyViewer.KeyViewer
         // 临时数据无权覆盖未能读入的文件。保护跟随当前文档，而不是文件名或最近一次保存错误。
         private string metadataLoadError;
         private string profileLoadError;
+        private bool activeProfileMissingAfterLoad;
         private bool createMetadataOnly;
 
         private void LoadSettings()
         {
             Settings = new KeyViewerSettings();
             metadataLoadError = profileLoadError = null;
+            activeProfileMissingAfterLoad = false;
             DismissProfileMigrationChoice();
             lastSaveError = null;
+            profileSaveError = null;
+            metadataSaveError = null;
+            guardedSaveErrors?.Clear();
             createMetadataOnly = false;
             string json;
             try
@@ -891,6 +896,11 @@ namespace JipperKeyViewer.KeyViewer
                 return;
             }
 
+            LoadSettingsProfiles();
+        }
+
+        private void LoadSettingsProfiles()
+        {
             settingsGuiTab = Mathf.Clamp(Settings.UiTab, 0, TabCount - 1);
             bool attemptedProfileLoad = false;
             try
@@ -914,13 +924,13 @@ namespace JipperKeyViewer.KeyViewer
                 if (Settings.Version <= 0) Settings.Version = KeyViewerSettings.CurrentVersion;
 
                 if (Settings.Version < 2) MigrateV1toV2();
-                if (Settings.Version < 3) MigrateV2toV3();
+                if (Settings.Version < 3 && !MigrateV2toV3()) return;
                 LoadProfileFromMeta();
                 attemptedProfileLoad = true;
                 if (profileLoadError != null) return;
-                if (Settings.Version < 4) MigrateV3toV4();
-                if (Settings.Version < 5) MigrateV4toV5();
-                if (Settings.Version < 6) MigrateV5toV6(metaVersionOnDisk);
+                if (Settings.Version < 4 && !MigrateV3toV4()) return;
+                if (Settings.Version < 5 && !MigrateV4toV5()) return;
+                if (Settings.Version < 6 && !MigrateV5toV6(metaVersionOnDisk)) return;
 
                 EnsureSettingsArrays();
                 // Startup diagnostic: makes stale-DLL / lost-config situations immediately
@@ -1051,96 +1061,61 @@ namespace JipperKeyViewer.KeyViewer
             if (Settings.Data.DataVersion < 2) Settings.Data.DataVersion = 2;
         }
 
-        private void MigrateV2toV3()
+        // A failed migration has no authority to publish later versions, even on a scene or quit save.
+        private bool TryMigrateSettings(int nextVersion, Action persist)
         {
-            Loader.Log("Migrating settings v2 → v3: creating Default profile");
-            Settings.Version = 3;
-            // Only synthesize the profile list when there is none. Unconditionally overwriting it
-            // meant that any later failure (a full disk makes SaveMetaOnly throw) made the next
-            // launch re-run this migration and wipe the user's profile list — the exact damage a
-            // retry is supposed to avoid.
-            // 仅在列表为空时补建。此前无条件覆盖：一旦后续失败（磁盘满时 SaveMetaOnly 抛异常），
-            // 下次启动重跑本迁移就会清空用户的配置列表——而重试本该避免这种破坏。
+            int previousVersion = Settings.Version;
+            Settings.Version = nextVersion;
+            try
+            {
+                persist();
+                return true;
+            }
+            catch (Exception e)
+            {
+                Settings.Version = previousVersion;
+                metadataLoadError = $"Migration v{previousVersion}→v{nextVersion} stopped. Saving is paused; correct the file error and restart to retry: {e.Message}";
+                Loader.Error(metadataLoadError);
+                return false;
+            }
+        }
+
+        private bool MigrateV2toV3() => TryMigrateSettings(3, () =>
+        {
             if (Settings.ProfileNames == null || Settings.ProfileNames.Length == 0)
             {
                 Settings.CurrentProfile = "Default";
                 Settings.ProfileNames = new[] { "Default" };
             }
-            // v2 inline settings predate both full-keyboard panels. Resolve foot slots and stamp
-            // the new panel defaults before writing the first split profile.
-            // v2 早于两块全键盘统计面板，首次拆档前完成脚键迁移并为新坐标盖戳。
+            // The input is still the authoritative inline document until the split and metadata both commit.
             ApplyProfileValueMigrations(Settings.Data, default);
             EnsureSettingsArrays();
-            try
-            {
-                // The v2 document has real inline data, but cannot replace an existing v3 file
-                // (for example when an earlier attempt wrote the profile before metadata failed).
-                SaveCurrentProfileFile(replaceExisting: false);
-                SaveMetaOnly();
-            }
-            catch (Exception e)
-            {
-                // Roll the meta gate back so the whole migration retries next launch, exactly like
-                // MigrateV3toV4/MigrateV5toV6 do. Version was already bumped in memory above.
-                // 回滚 meta 版本门使整个迁移下次启动重跑，与 MigrateV3toV4/MigrateV5toV6 一致。
-                // 上方已在内存中提升了 Version。
-                Settings.Version = 2;
-                Loader.Error($"Migration v2→v3 failed, will retry next launch: {e.Message}");
-                return;
-            }
-            Loader.Log("Migration v2→v3 complete");
-        }
+            SaveNewProfileAndMetadata(resumeInlineSplit: true);
+        });
 
-        private void MigrateV3toV4()
+        private bool MigrateV3toV4() => TryMigrateSettings(4, () =>
         {
-            Loader.Log("Migrating settings v3 → v4: FootKeyBase fixed to 24");
-            Settings.Version = 4;
-            // LoadProfile settled the active document. The remaining profiles need the batch pass.
-            // 活动配置已由 LoadProfile 迁移，其余配置仍需批量处理。
             SaveCurrentProfile();
             if (!MigrateAllProfileFiles())
-            {
-                Settings.Version = 3; // keep the old meta gate so failed profiles retry next launch
-                return;
-            }
+                throw new IOException("Could not migrate all profiles to v4; see the preceding profile errors.");
             SaveMetaOnly();
-            Loader.Log("Migration v3→v4 complete");
-        }
+        });
 
-        private void MigrateV4toV5()
+        private bool MigrateV4toV5() => TryMigrateSettings(5, () =>
         {
-            // No array reshaping: a dedicated key108 array is filled lazily by EnsureSettingsArrays.
-            // Existing 8K-24K + foot-key profiles load unchanged.
-            Settings.Version = 5;
             EnsureSettingsArrays();
-            // The active document has already resolved value migrations during LoadProfile.
-            try
-            {
-                SaveCurrentProfile();
-                SaveMetaOnly();
-            }
-            catch (Exception e)
-            {
-                // Same rollback as the other migrations: a failed write must not leave the meta gate
-                // at 5, or the profile would never be re-stamped.
-                // 与其它迁移同样的回滚：写盘失败不能把 meta 门留在 5，否则该 Profile 永远不会被
-                // 重新打戳。
-                Settings.Version = 4;
-                Loader.Error($"Migration v4→v5 failed, will retry next launch: {e.Message}");
-                return;
-            }
-            Loader.Log("Migration v4→v5 complete");
-        }
+            SaveCurrentProfile();
+            SaveMetaOnly();
+        });
 
         /// <summary>Flip a normalized position to the mod-wide Y convention (0=top, 1=bottom). / 将归一化位置翻转为全 Mod 的 Y 约定(0=顶,1=底)。</summary>
         private static Vector2 FlipYConvention(Vector2 v) => new Vector2(v.x, Mathf.Clamp01(1f - v.y));
 
-        private void MigrateV5toV6(int metaVersionOnDisk)
+        private bool MigrateV5toV6(int metaVersionOnDisk) => TryMigrateSettings(6, () =>
         {
             // LoadProfile settled the active document from its original bytes before any write.
             // 活动配置已在写盘前按原始文件完成迁移。
             Loader.Log("Migrating settings v5 → v6: full-keyboard KPS/Total Y convention flip");
-            Settings.Version = 6;
             SaveCurrentProfile();
 
             // Batch-flip the other profile files the same way — the meta Version gate never
@@ -1154,44 +1129,18 @@ namespace JipperKeyViewer.KeyViewer
                 string savedProfile = Settings.CurrentProfile;
                 foreach (string name in Settings.ProfileNames)
                 {
-                    if (name == savedProfile) continue;
+                    if (string.Equals(name, savedProfile, StringComparison.OrdinalIgnoreCase)) continue;
                     try
                     {
                         string path = GetProfilePath(name);
-                        // A file that is ABSENT is not a migration failure — there is nothing to
-                        // migrate, and "unreadable right now" is a different condition entirely
-                        // (cloud placeholder, unplugged drive, permissions): that one throws below
-                        // and is still counted as a failure, which is what should hold the gate back.
-                        // Counting absence as a failure also made the rollback permanent in spirit:
-                        // it rolled the meta to 5, warned about a profile that was never going to
-                        // come back, and forced a pointless second full pass. A profile that
-                        // reappears LATER is still handled — LoadProfile runs MigrateFootSlots (and
-                        // the v5→v6 flip) on every load, so nothing depends on this pass catching it.
-                        // SyncProfilesWithDisk drops the stale name right after, so the name cannot
-                        // outlive the condition either.
-                        //
-                        // 文件**不存在**不构成迁移失败——根本没有东西可迁移；而「此刻读不到」是完全
-                        // 不同的状况（云盘占位、移动硬盘未挂载、权限），那一条会在下方抛异常，仍被计为
-                        // 失败，也正是应当压住版本门的那一种。把「缺失」也算作失败还让回滚在精神上变成
-                        // 永久的：它把 meta 退回 5，为一个再也不会回来的 Profile 发出警告，并白白逼出
-                        // 第二轮完整重跑。**之后**才出现的 Profile 仍会被处理——LoadProfile 每次加载
-                        // 都跑 MigrateFootSlots（以及 v5→v6 翻转），所以没有任何东西依赖本轮抓到它。
-                        // SyncProfilesWithDisk 随后就会丢掉这个陈旧名字，故该名字也不会比这个状况活得更久。
-                        if (!File.Exists(path))
-                        {
-                            Loader.Log($"KeyViewer: profile '{name}' has no file on disk; nothing to migrate to v6");
-                            continue;
-                        }
-                        string raw = File.ReadAllText(path);
+                        string raw = ReadBatchProfile(path);
+                        if (raw == null) continue;
                         if (!HasRootProperty(raw, nameof(ProfileData.FullKpsPosition))
                             && !HasRootProperty(raw, nameof(ProfileData.FullTotalPosition))) continue;
                         var pd = ReadProfileDocumentCore(raw, out ProfilePanelPositions positions, Loader.Warning);
                         RestoreMigrationStampsFromSidecar(name, pd);
                         if (pd.DataVersion >= 6) continue;
-                        RequireProfileMigrationOrigin(pd, positions);
-                        ApplyProfileValueMigrations(pd, positions);
-                        pd.SyncListsToArrays();
-                        WriteAllTextSafe(path, JsonConvert.SerializeObject(pd, Formatting.Indented, ProfileData.ProfileSerializer));
+                        MigrateInactiveProfile(name, path, pd, positions);
                     }
                     catch (Exception e)
                     {
@@ -1201,16 +1150,9 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
             if (!allProfilesSucceeded)
-            {
-                // Keep the on-disk meta at v5 so failed profiles are retried next launch. The
-                // current profile already has DataVersion=6, so its completed flip is not repeated.
-                // 保持磁盘 meta 为 v5，让失败 Profile 下次启动重试；当前 Profile 已标记 6，不会重复翻转。
-                Settings.Version = 5;
-                return;
-            }
+                throw new IOException("Could not migrate all profiles to v6; see the preceding profile errors.");
             SaveMetaOnly();
-            Loader.Log("Migration v5→v6 complete");
-        }
+        });
 
         /// <summary>Apply the v3→v4 foot-slot shift to one ProfileData in place. Foot keys used to
         /// start at slot 20 and moved to FootKeyBase(24); a profile written before that keeps its
@@ -1375,6 +1317,15 @@ namespace JipperKeyViewer.KeyViewer
             if (pd.DataVersion < 4) pd.DataVersion = 4;
         }
 
+        private static string ReadBatchProfile(string path)
+        {
+            // Only definite absence can be skipped. File.Exists also returns false for access
+            // errors, which must keep the metadata gate open for a later retry.
+            try { return File.ReadAllText(path); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
         private bool MigrateAllProfileFiles()
         {
             if (Settings.ProfileNames == null) return true;
@@ -1382,31 +1333,13 @@ namespace JipperKeyViewer.KeyViewer
             string savedProfile = Settings.CurrentProfile;
             foreach (string name in Settings.ProfileNames)
             {
-                if (name == savedProfile) continue;
+                if (string.Equals(name, savedProfile, StringComparison.OrdinalIgnoreCase)) continue;
                 try
                 {
                     string path = GetProfilePath(name);
-                    // An ABSENT file is not a failure — nothing to migrate, and SyncProfilesWithDisk
-                    // drops the stale name moments later, so it cannot hold the gate back. What DOES
-                    // hold it back is an EXISTING file that cannot be read right now (cloud
-                    // placeholder, unplugged drive, permissions): that throws below and counts as a
-                    // failure, which is correct, because the file is still there to be migrated later.
-                    // An existing file that throws on open is exactly the transient condition; an
-                    // absent one can never become migrated by waiting, only by reappearing — and
-                    // LoadProfile migrates it on arrival.
-                    //
-                    // 文件**不存在**不算失败——没有东西可迁移，且 SyncProfilesWithDisk 片刻之后就会
-                    // 丢掉这个陈旧名字，故它无法压住版本门。真正该压住它的是**存在但此刻读不到**的文件
-                    //（云盘占位、移动硬盘未挂载、权限）：那会在下方抛异常并计为失败，这是正确的，
-                    // 因为文件还在，之后仍可迁移。打开时抛异常的文件恰恰是那种暂时性状况；而缺失的
-                    // 文件靠等待永远不会变成「已迁移」，只能等它重新出现——而 LoadProfile 会在它出现时
-                    // 完成迁移。
-                    if (!File.Exists(path))
-                    {
-                        Loader.Log($"KeyViewer: profile '{name}' has no file on disk; nothing to migrate to v4");
-                        continue;
-                    }
-                    var pd = ReadProfileDocumentCore(File.ReadAllText(path), out ProfilePanelPositions positions, Loader.Warning);
+                    string raw = ReadBatchProfile(path);
+                    if (raw == null) continue;
+                    var pd = ReadProfileDocumentCore(raw, out ProfilePanelPositions positions, Loader.Warning);
                     // Same two-part gate as MigrateFootSlots, so a profile whose shift was
                     // DEFERRED is still visited once this build understands the style — that is
                     // literally the promise the deferral makes. Gating on DataVersion alone skipped
@@ -1423,12 +1356,7 @@ namespace JipperKeyViewer.KeyViewer
                     // 剥掉了活动配置的文件内版本戳。
                     RestoreMigrationStampsFromSidecar(name, pd);
                     if (pd.DataVersion >= 4 && !pd.FootSlotsMigrationDeferred) continue;
-                    RequireProfileMigrationOrigin(pd, positions);
-                    // Settle both value migrations before serializing constructor-added position
-                    // fields, so a later pass cannot flip defaults. / 写入新增坐标字段前完成两项值迁移。
-                    ApplyProfileValueMigrations(pd, positions);
-                    pd.SyncListsToArrays();
-                    WriteAllTextSafe(path, JsonConvert.SerializeObject(pd, Formatting.Indented, ProfileData.ProfileSerializer));
+                    MigrateInactiveProfile(name, path, pd, positions);
                 }
                 catch (Exception e)
                 {
@@ -1706,7 +1634,8 @@ namespace JipperKeyViewer.KeyViewer
                 // 写盘失败此前只是一行日志：用户继续编辑、界面毫无提示，下次启动时自上次成功保存
                 // 以来的所有改动静默丢失（目录只读、磁盘满、被同步软件占用）。现保留消息并在
                 // 设置窗口持续提示，直到某次保存成功。
-                lastSaveError = e.Message;
+                if (profileSaveError == null && metadataSaveError == null)
+                    lastSaveError = e.Message;
                 Loader.Error($"Failed to save settings: {e.Message}");
             }
         }
@@ -1727,6 +1656,7 @@ namespace JipperKeyViewer.KeyViewer
             SaveCurrentProfile();
             SaveMetaOnly();
             lastSaveError = null;
+            guardedSaveErrors?.Remove("the tab selection");
             guiSaveDirty = false;
         }
 
@@ -1757,11 +1687,11 @@ namespace JipperKeyViewer.KeyViewer
             try
             {
                 write();
-                lastSaveError = null;
+                guardedSaveErrors?.Remove(what);
             }
             catch (Exception e)
             {
-                lastSaveError = e.Message;
+                (guardedSaveErrors ??= new Dictionary<string, string>(StringComparer.Ordinal))[what] = e.Message;
                 Loader.Error($"Failed to save {what}: {e.Message}");
                 // Undo the pre-commit, but keep the banner: the write still failed and the user
                 // needs to know, even though the state is now back where it was.
@@ -1777,11 +1707,16 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
-        /// <summary>Message from the most recent failed save, or null once a save has succeeded.
+        /// <summary>The most recent unresolved save error, or null after its operation succeeds.
         /// Rendered as a persistent warning in the settings window. / 最近一次保存失败的消息；
         /// 保存成功后清空。在设置窗口作为持续警告显示。</summary>
-        internal string LastSaveError => metadataLoadError ?? lastSaveError ?? profileLoadError;
+        internal string LastSaveError => metadataLoadError ?? profileSaveError ?? metadataSaveError ?? lastSaveError
+            ?? (guardedSaveErrors != null && guardedSaveErrors.Count > 0 ? guardedSaveErrors.Values.First() : null)
+            ?? profileLoadError;
         private string lastSaveError;
+        private string profileSaveError;
+        private string metadataSaveError;
+        private Dictionary<string, string> guardedSaveErrors;
 
         // ---- Debounced saving for high-frequency GUI changes / 高频 GUI 变更的去抖保存 ----
         // Dragging a slider or a color channel fired SaveSettings on every IMGUI change event
@@ -1832,18 +1767,27 @@ namespace JipperKeyViewer.KeyViewer
         private void SaveMetaOnly()
         {
             if (metadataLoadError != null) throw new IOException(metadataLoadError);
-            string directory = Path.GetDirectoryName(ConfigPath);
-            if (!Directory.Exists(directory)) Directory.CreateDirectory(directory);
-            string metaJson = JsonConvert.SerializeObject(new SettingsMeta
+            try
             {
-                Version = Settings.Version,
-                CurrentProfile = Settings.CurrentProfile,
-                ProfileNames = Settings.ProfileNames,
-                Language = Settings.Language,
-                UiTab = Settings.UiTab
-            }, Formatting.Indented);
-            WriteProfileText(ConfigPath, metaJson, replaceExisting: !createMetadataOnly);
-            createMetadataOnly = false;
+                string directory = Path.GetDirectoryName(ConfigPath);
+                if (!Directory.Exists(directory)) Directory.CreateDirectory(directory);
+                string metaJson = JsonConvert.SerializeObject(new SettingsMeta
+                {
+                    Version = Settings.Version,
+                    CurrentProfile = Settings.CurrentProfile,
+                    ProfileNames = Settings.ProfileNames,
+                    Language = Settings.Language,
+                    UiTab = Settings.UiTab
+                }, Formatting.Indented);
+                WriteProfileText(ConfigPath, metaJson, replaceExisting: !createMetadataOnly);
+                createMetadataOnly = false;
+                metadataSaveError = null;
+            }
+            catch (Exception e)
+            {
+                metadataSaveError = e.Message;
+                throw;
+            }
         }
 
         /// <summary>
@@ -1855,10 +1799,11 @@ namespace JipperKeyViewer.KeyViewer
         private static void WriteAllTextSafe(string path, string contents)
             => WriteProfileText(path, contents, replaceExisting: true);
 
-        private static void WriteProfileText(string path, string contents, bool replaceExisting)
+        private static void WriteProfileText(string path, string contents, bool replaceExisting, string backupPath = null)
         {
-            string tmp = replaceExisting ? path + ".tmp" : path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            bool ownsTemp = replaceExisting; // Existing saves also remove their stale .tmp on failure.
+            bool privateTemp = !replaceExisting || backupPath != null;
+            string tmp = privateTemp ? path + "." + Guid.NewGuid().ToString("N") + ".tmp" : path + ".tmp";
+            bool ownsTemp = !privateTemp; // Existing saves also remove their stale .tmp on failure.
             try
             {
                 // Write through a FileStream and flush to the DEVICE, not just the OS cache.
@@ -1867,7 +1812,7 @@ namespace JipperKeyViewer.KeyViewer
                 // rename, not the content.
                 // 通过 FileStream 写入并 flush 到**设备**而非仅 OS 缓存。File.WriteAllText 只写到
                 // 缓存，返回后立刻断电仍可能留下截断文件——此前的"原子"只覆盖了 rename，不覆盖内容。
-                using (var stream = new FileStream(tmp, replaceExisting ? FileMode.Create : FileMode.CreateNew,
+                using (var stream = new FileStream(tmp, privateTemp ? FileMode.CreateNew : FileMode.Create,
                     FileAccess.Write, FileShare.None))
                 {
                     ownsTemp = true;
@@ -1878,35 +1823,8 @@ namespace JipperKeyViewer.KeyViewer
                         stream.Flush(true);
                     }
                 }
-                if (replaceExisting && File.Exists(path))
-                {
-                    try
-                    {
-                        File.Replace(tmp, path, null);
-                    }
-                    catch (PlatformNotSupportedException)
-                    {
-                        // File.Replace is not implemented on some Mono/Wine/Proton and network/exFAT
-                        // setups, and it fails there EVERY time — a permanent save failure that
-                        // left the user staring at the error banner forever.
-                        // Overwrite-copy, NOT delete+move. The delete+move form had a window where
-                        // the live config was already gone; if the move then failed (a scanner
-                        // holding a handle, a cross-device tmp, a permission flip) the outer catch
-                        // deleted the staged copy as well, so the user's config and the new content
-                        // were BOTH lost. Copy never leaves a moment with no file at that path, and
-                        // a truncated result still trips the .corrupt recovery path, which a
-                        // missing file cannot.
-                        // File.Replace 在部分 Mono/Wine/Proton 与网络盘/exFAT 上未实现，且每次都
-                        // 失败——那是让用户永远看着错误横幅的**永久性**保存失败。
-                        // 降级为**覆写复制**而非 delete+move：delete+move 存在一个「活配置已被删掉」
-                        // 的窗口，此刻若 move 又失败（杀软占着句柄、tmp 跨设备、权限中途变化），
-                        // 外层 catch 还会把暂存副本一并删掉，于是用户的配置**和**新内容一起丢失。
-                        // 复制不会留下「该路径上没有任何文件」的时刻，且即便结果是截断的，仍会走
-                        // .corrupt 恢复路径——而文件直接消失则不会。
-                        File.Copy(tmp, path, true);
-                        try { File.Delete(tmp); } catch { }
-                    }
-                }
+                if (replaceExisting && (backupPath != null || File.Exists(path)))
+                    ReplaceProfileFile(tmp, path, backupPath);
                 else File.Move(tmp, path);
             }
             catch
@@ -1917,6 +1835,70 @@ namespace JipperKeyViewer.KeyViewer
                 try { if (ownsTemp && File.Exists(tmp)) File.Delete(tmp); } catch { }
                 throw;
             }
+        }
+
+        private static void ReplaceProfileFile(string replacement, string path, string backup)
+        {
+            try { File.Replace(replacement, path, backup); }
+            catch (PlatformNotSupportedException)
+            {
+                // Some Mono/Wine and removable filesystems cannot replace atomically. Copy
+                // over the live path rather than deleting it first. Transactional callers
+                // also keep the previous bytes and timestamp in case a later write fails.
+                if (backup == null) File.Copy(replacement, path, overwrite: true);
+                else CopyProfileWithBackup(replacement, path, backup);
+                try { File.Delete(replacement); } catch { }
+            }
+        }
+
+        private static void CopyProfileWithBackup(string replacement, string path, string backup)
+        {
+            File.Copy(path, backup, overwrite: false);
+            bool touched = false;
+            bool restored = false;
+            try
+            {
+                using (var before = File.OpenRead(backup))
+                using (var next = File.OpenRead(replacement))
+                using (var live = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    if (!ContentsMatch(live, before)) throw new IOException($"Profile changed during save: '{path}'.");
+                    // Restore through this same handle if the copy runs out of space. A
+                    // sharing violation on open made no change and needs no restoration.
+                    try
+                    {
+                        touched = true;
+                        OverwriteProfileStream(live, next);
+                    }
+                    catch
+                    {
+                        OverwriteProfileStream(live, before);
+                        restored = true;
+                        throw;
+                    }
+                }
+            }
+            catch
+            {
+                if (!touched || restored)
+                {
+                    if (restored) File.SetLastWriteTimeUtc(path, File.GetLastWriteTimeUtc(backup));
+                    File.Delete(backup);
+                }
+                else Loader.Warning($"Could not restore '{path}'; previous contents retained at '{backup}'.");
+                throw;
+            }
+            // In particular, restoring the original file restores its sidecar fingerprint.
+            try { File.SetLastWriteTimeUtc(path, File.GetLastWriteTimeUtc(replacement)); }
+            catch (Exception e) { Loader.Warning($"Could not preserve the timestamp on '{path}': {e.Message}"); }
+        }
+
+        private static void OverwriteProfileStream(FileStream target, Stream contents)
+        {
+            target.Position = 0;
+            contents.CopyTo(target);
+            target.SetLength(contents.Length);
+            target.Flush(true);
         }
 
         /// <summary>
@@ -2108,11 +2090,9 @@ namespace JipperKeyViewer.KeyViewer
             bool saved = false;
             GuardedSave("the new profile", () =>
             {
-                // Save As is a safe escape for an unread startup profile. If committing metadata
-                // fails, leave the new copy recoverable and keep the original document protected.
-                SaveCurrentProfileFile(replaceExisting: false);
-                SaveMetaOnly();
+                SaveNewProfileAndMetadata();
                 profileLoadError = null;
+                activeProfileMissingAfterLoad = false;
                 DismissProfileMigrationChoice();
                 saved = true;
             }, () =>
@@ -2124,6 +2104,131 @@ namespace JipperKeyViewer.KeyViewer
         }
 
         private void SaveCurrentProfileFile(bool replaceExisting)
+        {
+            try
+            {
+                string json = SerializeCurrentProfileForSave();
+                WriteProfileText(GetProfilePath(Settings.CurrentProfile), json, replaceExisting);
+                WriteMigrationStamp(Settings.CurrentProfile, Settings.Data);
+                profileSaveError = null;
+            }
+            catch (Exception e)
+            {
+                profileSaveError = e.Message;
+                throw;
+            }
+        }
+
+        // Publish the sidecar only after both files commit. Failure of create-only publication
+        // never gives this operation ownership of an existing (or concurrently created) file.
+        private void SaveNewProfileAndMetadata(bool resumeInlineSplit = false)
+        {
+            string path = GetProfilePath(Settings.CurrentProfile);
+            string json = SerializeCurrentProfileForSave();
+            if (resumeInlineSplit && File.Exists(path))
+            {
+                // A crash can publish the split profile before updating the inline metadata.
+                // Verify the exact bytes under a read lock; this attempt does not own the file.
+                using (var published = File.OpenRead(path))
+                using (var expected = new MemoryStream(Encoding.UTF8.GetBytes(json), writable: false))
+                {
+                    if (!ContentsMatch(published, expected))
+                        throw new IOException($"Cannot split the inline settings: '{path}' already has different contents.");
+                    SaveMetaOnly();
+                    WriteMigrationStamp(Settings.CurrentProfile, Settings.Data);
+                }
+                return;
+            }
+
+            WriteProfileText(path, json, replaceExisting: false);
+            try { SaveMetaOnly(); }
+            catch
+            {
+                try
+                {
+                    RollbackCreatedProfile(path, json);
+                }
+                catch (Exception e) { Loader.Warning($"Could not roll back new profile '{path}': {e.Message}"); }
+                throw;
+            }
+            WriteMigrationStamp(Settings.CurrentProfile, Settings.Data);
+        }
+
+        // The outgoing canvas may have unsaved edits. Keep the previous file (and its timestamp
+        // for the sidecar) until the new profile and its metadata have both committed.
+        private void SavePresetWithOutgoingProfile(string oldName, ProfileData oldData, string oldJson)
+        {
+            string path = GetProfilePath(oldName);
+            string backup = File.Exists(path) ? path + "." + Guid.NewGuid().ToString("N") + ".bak" : null;
+            WriteProfileText(path, oldJson, replaceExisting: backup != null, backupPath: backup);
+            try { SaveNewProfileAndMetadata(); }
+            catch
+            {
+                try { RollbackProfileWrite(path, oldJson, backup); }
+                catch (Exception e) { Loader.Warning($"Could not roll back outgoing profile '{path}': {e.Message}"); }
+                if (backup != null && File.Exists(backup)) Loader.Warning($"Previous profile retained at '{backup}'.");
+                throw;
+            }
+            WriteMigrationStamp(oldName, oldData);
+            if (backup != null)
+            {
+                try { File.Delete(backup); }
+                catch (Exception e) { Loader.Warning($"Could not remove preset transaction backup '{backup}': {e.Message}"); }
+            }
+        }
+
+        private static void RollbackCreatedProfile(string path, string json) => RollbackProfileWrite(path, json, null);
+
+        private static void RollbackProfileWrite(string path, string json, string backup)
+        {
+            using (var expected = new MemoryStream(Encoding.UTF8.GetBytes(json), writable: false))
+            {
+                if (!FileMatchesContent(path, expected)) return;
+                // Claim the bytes about to be discarded and verify them again. Restore an
+                // outgoing profile by replacement: its public path must never disappear.
+                string held = path + "." + Guid.NewGuid().ToString("N") + ".rollback";
+                if (backup == null) File.Move(path, held);
+                else ReplaceProfileFile(backup, path, held);
+                bool ours = false;
+                try
+                {
+                    ours = FileMatchesContent(held, expected);
+                    if (ours) File.Delete(held);
+                }
+                finally
+                {
+                    if (!ours)
+                    {
+                        // A writer replaced the path after the first comparison. Put its
+                        // actual contents back rather than deleting that writer's file.
+                        try
+                        {
+                            if (backup == null) File.Move(held, path);
+                            else ReplaceProfileFile(held, path, backup);
+                        }
+                        catch (Exception e) { throw new IOException("Preserved changed profile at " + held, e); }
+                    }
+                }
+            }
+        }
+
+        private static bool FileMatchesContent(string path, Stream source)
+        {
+            using (var file = File.OpenRead(path)) return ContentsMatch(file, source);
+        }
+
+        private static bool ContentsMatch(Stream file, Stream source)
+        {
+            if (file.Length != source.Length) return false;
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] expected = hash.ComputeHash(source);
+                source.Position = 0;
+                return hash.ComputeHash(file).SequenceEqual(expected);
+            }
+        }
+
+        private string SerializeCurrentProfileForSave()
         {
             if (metadataLoadError != null) throw new IOException(metadataLoadError);
             if (!Directory.Exists(ProfileDir)) Directory.CreateDirectory(ProfileDir);
@@ -2151,15 +2256,7 @@ namespace JipperKeyViewer.KeyViewer
             // 这正是闸门需要回答的问题：「这份文件是否写在修复清单上次扩充之前？」
             if (Settings.Data.NodeDefaultsVersion < ProfileData.NodeTextDefaultsVersion)
                 Settings.Data.NodeDefaultsVersion = ProfileData.NodeTextDefaultsVersion;
-            string profilePath = GetProfilePath(Settings.CurrentProfile);
-            string json = JsonConvert.SerializeObject(Settings.Data, ProfileData.ProfileSerializer);
-            WriteProfileText(profilePath, json, replaceExisting);
-            // Mirror the just-written stamps into the downgrade-resilient sidecar (see the
-            // MigrationStampsPath doc): 1.7.2 rewrites the active profile UNSTAMPED, so the file's
-            // own markers do not survive a downgrade session, but this file does.
-            // 把刚写入的版本戳镜像进抗降级边车（见 MigrationStampsPath 注释）：1.7.2 重写活动
-            // 配置时**不带**版本戳，文件自己的标记挺不过一次降级会话，而这个文件可以。
-            WriteMigrationStamp(Settings.CurrentProfile, Settings.Data);
+            return JsonConvert.SerializeObject(Settings.Data, ProfileData.ProfileSerializer);
         }
 
         /// <summary>
@@ -2247,17 +2344,36 @@ namespace JipperKeyViewer.KeyViewer
             string oldName = Settings.CurrentProfile;
             ProfileData oldData = Settings.Data;
             string oldLoadError = profileLoadError;
+            bool oldProfileMissingAfterLoad = activeProfileMissingAfterLoad;
             try
             {
-                // Never flush the temporary startup document, even if the file has reappeared.
-                if (oldLoadError == null)
+                bool oldProfileFileMissing = false;
+                try { File.GetAttributes(GetProfilePath(oldName)); }
+                catch (FileNotFoundException) { oldProfileFileMissing = true; }
+                catch (DirectoryNotFoundException) { oldProfileFileMissing = true; }
+
+                if (oldProfileFileMissing && oldLoadError == null)
                 {
-                    bool missing = false;
-                    try { File.GetAttributes(GetProfilePath(oldName)); }
-                    catch (FileNotFoundException) { missing = true; }
-                    catch (DirectoryNotFoundException) { missing = true; }
-                    if (!missing) SaveCurrentProfile();
+                    // Sync is not guaranteed to run between the file disappearing and a user
+                    // selecting another profile. Remember the missing backing file here too.
+                    activeProfileMissingAfterLoad = true;
+                    oldProfileMissingAfterLoad = true;
                 }
+
+                if (oldProfileMissingAfterLoad)
+                {
+                    // A same-profile click while the file is still absent cannot reload anything.
+                    // Once it has returned, save the live document before reloading so a reselect
+                    // does not replace newer in-memory counts with the older disk copy.
+                    if (newName == oldName && oldProfileFileMissing) return false;
+                    SaveCurrentProfileFile(replaceExisting: true);
+                    profileLoadError = null;
+                    activeProfileMissingAfterLoad = false;
+                    oldLoadError = null;
+                    oldProfileMissingAfterLoad = false;
+                }
+                // Do not flush a temporary startup document, even if a file now exists.
+                else if (oldLoadError == null) SaveCurrentProfile();
             }
             catch (Exception e)
             {
@@ -2273,6 +2389,7 @@ namespace JipperKeyViewer.KeyViewer
             }
             Settings.CurrentProfile = newName;
             profileLoadError = null;
+            activeProfileMissingAfterLoad = false;
             try
             {
                 EnsureSettingsArrays();
@@ -2305,6 +2422,7 @@ namespace JipperKeyViewer.KeyViewer
                 Settings.CurrentProfile = oldName;
                 Settings.Data = oldData;
                 profileLoadError = oldLoadError;
+                activeProfileMissingAfterLoad = oldProfileMissingAfterLoad;
                 lastSaveError = e.Message;
                 Loader.Error($"KeyViewer: switching to profile '{newName}' failed ({e.Message}); rolling back to '{oldName}'");
                 try
@@ -2600,6 +2718,32 @@ namespace JipperKeyViewer.KeyViewer
                 // switch automatically: the user may have unsaved edits to the temporary layout.
                 Settings.ProfileNames = (Settings.ProfileNames ?? Array.Empty<string>())
                     .Concat(GetProfileFiles().Select(Path.GetFileNameWithoutExtension))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                return;
+            }
+            bool currentProfileMissing = false;
+            try
+            {
+                File.GetAttributes(GetProfilePath(Settings.CurrentProfile));
+            }
+            catch (FileNotFoundException)
+            {
+                currentProfileMissing = true;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                currentProfileMissing = true;
+            }
+            if (currentProfileMissing)
+            {
+                // Keep the live document and its name visible until the backing file returns. The
+                // existing profile-load warning blocks saves and makes reselecting it an explicit
+                // reload, so opening the list cannot silently discard unsaved state.
+                profileLoadError = $"Profile '{Settings.CurrentProfile}' is unavailable. Restore the file and select it again to reload.";
+                activeProfileMissingAfterLoad = true;
+                Settings.ProfileNames = (Settings.ProfileNames ?? Array.Empty<string>())
+                    .Concat(GetProfileFiles().Select(Path.GetFileNameWithoutExtension))
+                    .Where(name => !string.IsNullOrWhiteSpace(name))
                     .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
                 return;
             }

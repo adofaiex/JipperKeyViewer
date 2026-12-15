@@ -118,18 +118,14 @@ namespace JipperKeyViewer.KeyViewer
             rectTransform.anchorMax = Vector2.one;
             rectTransform.pivot = Vector2.zero;
             rectTransform.offsetMin = rectTransform.offsetMax = Vector2.zero;
-            // Merged shape layers: every key box (background + outline) renders into two meshes
-            // instead of per-key Image hierarchies. Texts live on their own sub-canvas so text
-            // updates never re-batch the shape meshes and vice versa. Key roots are pure data
-            // holders (position anchor + rain state) created after all layers.
-            // 合并形状层：所有按键框（背景+描边）画进两个 mesh，不再每键一组 Image。
-            // 文本放独立子画布，文本更新不会重批形状 mesh，反之亦然。按键根为纯数据载体
-            // （位置锚点 + 雨滴状态），在所有图层之后创建。
+            // The default pair batches all key boxes below the text canvas. FreeMake adds
+            // foreground runs inside that canvas only when a glyph needs shapes above it.
+            // 默认用文字下方的两张网格绘制所有键面与描边。FreeMake 图标前方有键面时才增加绘制段。
             keyGlowLayer = CreateFullStretchRect("KeyGlow");
             keyShapeLayer = CreateFullStretchRect("KeyShapes").gameObject.AddComponent<KeyShapeLayer>();
             keyOutlineLayer = CreateFullStretchRect("KeyOutlines").gameObject.AddComponent<KeyShapeLayer>();
             keyShapeLayer.AttachOutlineLayer(keyOutlineLayer);
-            keyShapeLayer.SetSprites(keyBackgroundSprite, OutlineSprite);
+            BindProfileVisualResources(newLayer: true);
             GameObject textGo = CreateFullStretchRect("TextLayer").gameObject;
             Canvas textCanvas = textGo.AddComponent<Canvas>();
             textCanvas.additionalShaderChannels = Canvas.additionalShaderChannels; // match TMP input channels of the root canvas / 与根画布的 TMP 通道一致
@@ -149,12 +145,7 @@ namespace JipperKeyViewer.KeyViewer
             keyShapeLayer.Init(Keys.Length + CustomStatSlotCount()); // + stat panel slots (custom: one per panel / 面板槽位：自定义每面板一个)
             rainLayer.Init(Keys.Length); // per-key rain press scales / 每键雨滴按压缩放
             InitializeMainKeys(GetLayout(Settings.Data.KeyViewerStyle));
-            // The press transform must pivot on the overlay's OWN content centre, not the screen
-            // centre: a left-aligned KeyViewer sits far from (0.5, 0.5), and rotating/scaling around
-            // the screen centre flings it sideways. Computed AFTER the keys exist. /
-            // 按下变换必须绕覆盖层**自身**内容中心转，而非屏幕中心：左对齐的 KeyViewer 远离
-            // (0.5,0.5)，绕屏幕中心旋转/缩放会把它甩偏。在按键创建**之后**计算。
-            overlayContentCenter = ComputeOverlayContentCenter();
+            overlayCenterDirty = true;
             // Initialize foot keys based on selected layout (full keyboard and the FreeMake custom
             // layout have none — a leftover foot style would draw fixed-position foot keys mixed
             // into the node canvas). / 根据选中的布局初始化脚键（全键盘与 FreeMake 自定义布局
@@ -982,7 +973,7 @@ namespace JipperKeyViewer.KeyViewer
             vrt.localScale = Vector3.one;
             key.visuals = visuals.transform;
             // Per-key slot index for text size/spacing overrides: KPS → MaxKeySlots, Total → MaxKeySlots+1 / 每键槽位索引
-            int pki = i == -1 ? MaxKeySlots : i == -2 ? MaxKeySlots + 1 : i;
+            int pki = FixedFontSizeSlot(i);
             // For stacked mode, create separate text/value objects; otherwise use single centered text
             // 堆叠模式创建分离的标签/数值对象，否则使用单个居中文本
             if (stackedText)
@@ -1064,11 +1055,11 @@ namespace JipperKeyViewer.KeyViewer
         }
 
         /// <summary>Child GameObject filling the SizeObject rect (bottom-left origin) / 填满 SizeObject 矩形的子物体（左下原点）</summary>
-        private RectTransform CreateFullStretchRect(string name)
+        private RectTransform CreateFullStretchRect(string name, Transform parent = null)
         {
             GameObject go = new GameObject(name);
             RectTransform rt = go.AddComponent<RectTransform>();
-            rt.SetParent(KeyViewerSizeObject.transform);
+            rt.SetParent(parent ?? KeyViewerSizeObject.transform, false);
             rt.anchorMin = Vector2.zero;
             rt.anchorMax = Vector2.one;
             rt.pivot = Vector2.zero;
@@ -1165,6 +1156,14 @@ namespace JipperKeyViewer.KeyViewer
             rt.localScale = Vector3.one;
             TextAlignmentOptions align = stackedValue ? TextAlignmentOptions.Center : (slim ? TextAlignmentOptions.Right : TextAlignmentOptions.Top);
             return ConfigureText(go, settings, align, perKeyIndex, Rendering.KvTextKind.Count);
+        }
+
+        private static int FixedFontSizeSlot(int index)
+        {
+            if (IsCustomLayout) return -1;
+            if (index == -1) return MaxKeySlots;
+            if (index == -2) return MaxKeySlots + 1;
+            return IsFullKeyboard ? -1 : index;
         }
 
         private TextMeshProUGUI ConfigureText(GameObject go, KeyViewerSettings settings, TextAlignmentOptions alignment, int perKeyIndex = -1, Rendering.KvTextKind kind = Rendering.KvTextKind.KeyLabel)
@@ -1555,15 +1554,19 @@ namespace JipperKeyViewer.KeyViewer
             // Pivot the rotation+scale on the overlay's content centre, not the RectTransform pivot
             // (which is the screen centre for this full-stretch wrapper). Transforming around a pivot
             // P shifts the object by P − M·P; add the configured offset on top. With no keys the
-            // centre falls back to (0,0) = the legacy behaviour. NOTE the coordinate spaces: c is
+            // wrapper keeps its native pivot. NOTE the coordinate spaces: c is
             // canvas-bottom-left, P is PressObject-local (screen centre) — see the block below
             // and ComputePressPivotCompensation. /
             // 让旋转+缩放绕覆盖层**内容中心**转，而非 RectTransform 轴心（这个全幅拉伸包装层的轴心
             // 是屏幕中心）。绕轴心 P 变换会产生位移 P − M·P；再叠加配置的偏移。无按键时中心回退
             // 为 (0,0) = 旧行为。注意坐标系：c 是画布左下原点、P 是 PressObject 本地（屏幕中心）
             // 原点——见下方注释块与 ComputePressPivotCompensation。
-            Vector2 c = overlayContentCenter;
-            if (c != Vector2.zero)
+            if (overlayCenterDirty)
+            {
+                overlayContentCenter = ComputeOverlayContentCenter();
+                overlayCenterDirty = false;
+            }
+            if (overlayContentCenter is Vector2 c)
             {
                 // COORDINATE SPACES — the crux of this computation: overlayContentCenter is measured
                 // from the CANVAS BOTTOM-LEFT (SizeObject spans its full parent with pivot (0,0) and
@@ -1624,12 +1627,12 @@ namespace JipperKeyViewer.KeyViewer
 
         /// <summary>Bounding-box centre of all key rects in PressObject (SizeObject) local space.
         /// Keys anchor at bottom-left (0,0) with a left-centre pivot, so a key's rect is
-        /// (pos.x, pos.y − h/2, w, h). (0,0) when no key exists. / 所有按键矩形在 PressObject
+        /// (pos.x, pos.y − h/2, w, h). Null when no key exists. / 所有按键矩形在 PressObject
         /// （SizeObject）本地空间里的包围盒中心。按键锚在左下 (0,0)、轴心左中，故按键矩形为
-        /// (pos.x, pos.y − h/2, w, h)。无按键时返回 (0,0)。</summary>
-        private Vector2 ComputeOverlayContentCenter()
+        /// (pos.x, pos.y − h/2, w, h)。无按键时返回 null。</summary>
+        private Vector2? ComputeOverlayContentCenter()
         {
-            if (Keys == null || Keys.Length == 0) return Vector2.zero;
+            if (Keys == null || Keys.Length == 0) return null;
             float minX = float.MaxValue, minY = float.MaxValue, maxX = float.MinValue, maxY = float.MinValue;
             int found = 0;
             for (int i = 0; i < Keys.Length; i++)
@@ -1645,7 +1648,7 @@ namespace JipperKeyViewer.KeyViewer
                 if (p.y + h * 0.5f > maxY) maxY = p.y + h * 0.5f;
                 found++;
             }
-            if (found == 0) return Vector2.zero;
+            if (found == 0) return null;
             return new Vector2((minX + maxX) * 0.5f, (minY + maxY) * 0.5f);
         }
 
@@ -1814,6 +1817,7 @@ namespace JipperKeyViewer.KeyViewer
                 : (keyIndex >= 0 && keyIndex < Keys.Length ? Keys[keyIndex] : null);
             if (key == null) return;
             ((RectTransform)key.transform).anchoredPosition = new Vector2(x, y);
+            overlayCenterDirty = true;
             // Keep the text wrapper and merged shape rect in sync with the key root / 文本包裹层与合并形状矩形随按键根同步
             if (key.visuals != null)
                 ((RectTransform)key.visuals).anchoredPosition = new Vector2(x + key.keySize.x * 0.5f, y);
@@ -1995,6 +1999,9 @@ namespace JipperKeyViewer.KeyViewer
         /// </summary>
         private void ChangeKeyViewer()
         {
+            // A style change can be saved even with the overlay switched off.
+            if (IsCustomLayout) RecalculateCustomTotalCount();
+            else Settings.Data.RestoreFixedLayoutTotal();
             // ResetKeyViewer destroys every child (foot keys included) and recreates them internally —
             // a second ResetFootKeyViewer here would only destroy and recreate them again.
             // ResetKeyViewer 销毁全部子物体（含脚键）并在内部重建——此处再调一次
@@ -2018,7 +2025,12 @@ namespace JipperKeyViewer.KeyViewer
             // the next EnableKeyViewer builds from them. GUI handlers can fire while disabled.
             // 重建需要覆盖层存在；显示关闭时仅保留已改的设置——下次启用时按新设置构建
             //（GUI 处理器可能在显示关闭时触发）。
-            if (KeyViewerObject == null) return;
+            if (KeyViewerObject == null)
+            {
+                // The editor can hold preview textures even while the overlay is off.
+                Util.KvImageLoader.BeginProfile(Settings.Data);
+                return;
+            }
             if (Keys != null)
             {
                 // Custom-image textures are NOT owned by the GameObjects being destroyed below —
@@ -2051,8 +2063,15 @@ namespace JipperKeyViewer.KeyViewer
                 }
                 if (textLayer != null)
                 {
+                    // Destroy is deferred. Do not let an old icon or a foreground mesh
+                    // draw from the next layout's freshly initialized slot arrays.
+                    bool hideOldOrder = keyShapeLayer != null && keyShapeLayer.HasDepthOrder;
                     for (int c = textLayer.childCount - 1; c >= 0; c--)
-                        Object.Destroy(textLayer.GetChild(c).gameObject);
+                    {
+                        GameObject child = textLayer.GetChild(c).gameObject;
+                        if (hideOldOrder) child.SetActive(false);
+                        Object.Destroy(child);
+                    }
                 }
                 Total = null;
                 Kps = null;
@@ -2060,7 +2079,9 @@ namespace JipperKeyViewer.KeyViewer
             // Array length must match the target layout (40 standard / 105 full keyboard).
             // 数组长度必须匹配目标布局（标准40/全键盘105）。
             Keys = new Key[GetKeyCount()];
+            overlayCenterDirty = true;
             if (keyShapeLayer != null) keyShapeLayer.Init(Keys.Length + CustomStatSlotCount()); // resets slots, bumps Generation / 重置槽位并递增 Generation
+            BindProfileVisualResources();
             if (rainLayer != null) rainLayer.Init(Keys.Length); // resets per-key rain press scales / 重置每键雨滴按压缩放
             Total = null;
             Kps = null;
@@ -2094,6 +2115,7 @@ namespace JipperKeyViewer.KeyViewer
         /// </summary>
         private void ResetFootKeyViewer()
         {
+            overlayCenterDirty = true;
             if (IsFullKeyboard) return; // full keyboard has no foot keys / 全键盘无脚键
             // Custom layouts have no foot keys EITHER — and their Keys array is only as long as
             // the node count, so writing the FootKeyBase(24)-anchored foot slots would index out

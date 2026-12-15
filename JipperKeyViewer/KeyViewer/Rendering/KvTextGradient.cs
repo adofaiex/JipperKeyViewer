@@ -22,6 +22,11 @@ namespace JipperKeyViewer.KeyViewer
             public Color BottomLeft;
             public Color BottomRight;
             public bool Corner;
+            public FmGradientPaint Paint;
+            public float PaintOpacity;
+            public Color32[] PaintedColors;
+            public Vector3[] PaintedPositions;
+            public int PaintedVertexCount;
         }
 
         private readonly Dictionary<TMP_Text, TextGradientState> textGradientStates =
@@ -121,7 +126,7 @@ namespace JipperKeyViewer.KeyViewer
         private void RestoreSolidTextColor(Key key)
         {
             if (key == null) return;
-            ApplySolidTextColor(key, key.text, false);
+            ApplySolidTextColor(key, key.text, PrimaryTextShowsStatValue(key, key.CustomNode, key.isPressed));
             ApplySolidTextColor(key, key.value, true);
         }
 
@@ -138,11 +143,13 @@ namespace JipperKeyViewer.KeyViewer
         {
             if (key == null) return;
             bool pressed = key.isPressed;
-            ResolveTextGradient(key, false, pressed, out bool labelOn, out Color labelLeft, out Color labelRight,
+            bool primaryIsCount = PrimaryTextShowsStatValue(key, key.CustomNode, pressed);
+            ResolveTextGradient(key, primaryIsCount, pressed, out bool labelOn, out Color labelLeft, out Color labelRight,
                 out bool labelCorner, out Color labelTL, out Color labelTR, out Color labelBL, out Color labelBR);
+            ApplyTextGradient(key.text, labelOn, labelLeft, labelRight, labelCorner, labelTL, labelTR, labelBL, labelBR, key, primaryIsCount);
+            if (key.value == null) return;
             ResolveTextGradient(key, true, pressed, out bool countOn, out Color countLeft, out Color countRight,
                 out bool countCorner, out Color countTL, out Color countTR, out Color countBL, out Color countBR);
-            ApplyTextGradient(key.text, labelOn, labelLeft, labelRight, labelCorner, labelTL, labelTR, labelBL, labelBR, key, false);
             ApplyTextGradient(key.value, countOn, countLeft, countRight, countCorner, countTL, countTR, countBL, countBR, key, true);
         }
 
@@ -157,6 +164,12 @@ namespace JipperKeyViewer.KeyViewer
             }
 
             string value = text.text ?? string.Empty;
+            FmGradientPaint paint = key?.CustomNode?.GetTextGradientPaint(count, key.isPressed);
+            if (paint != null)
+            {
+                ApplyDetailedTextGradient(text, value, paint, EffectiveTextOpacity(key.CustomNode, count));
+                return;
+            }
             // Hand-edited / third-party profiles can carry NaN colors; Color32 conversion turns
             // those into 0 (solid black). Fall back to white instead of writing garbage vertices.
             // 手改或第三方配置可能带 NaN 颜色，转成 Color32 会变成纯黑；回退白色而不是写入坏顶点色。
@@ -209,7 +222,7 @@ namespace JipperKeyViewer.KeyViewer
             }
             if (!baseColorChanged
                 && textGradientStates.TryGetValue(text, out TextGradientState state)
-                && state.Text == value && state.Left == left && state.Right == right
+                && state.Paint == null && state.Text == value && state.Left == left && state.Right == right
                 && state.Corner == cornerChanged
                 && (!cornerChanged || (state.TopLeft == topLeft && state.TopRight == topRight
                     && state.BottomLeft == bottomLeft && state.BottomRight == bottomRight))
@@ -385,6 +398,105 @@ namespace JipperKeyViewer.KeyViewer
         // GradientStillApplied 期望值的暂存四边形；不会逸出方法，只在单线程渲染路径中使用。
         private static readonly Color32[] glyphScratch = new Color32[4];
 
+        private void ApplyDetailedTextGradient(TMP_Text text, string value, FmGradientPaint paint, float opacity)
+        {
+            bool baseChanged = text.color != Color.white;
+            if (baseChanged) text.color = Color.white;
+            textGradientStates.TryGetValue(text, out TextGradientState state);
+            if (!baseChanged && state?.Paint == paint && state.Text == value && state.PaintOpacity == opacity
+                && DetailedGlyphsMatch(text.textInfo, state)) return;
+
+            text.ForceMeshUpdate(true);
+            TMP_TextInfo info = text.textInfo;
+            if (info == null || info.characterCount == 0 && value.Length != 0)
+            {
+                textGradientStates.Remove(text);
+                return;
+            }
+            state = state ?? new TextGradientState();
+            state.Text = value;
+            state.Paint = paint;
+            state.PaintOpacity = opacity;
+            if (PaintDetailedGlyphs(info, paint, opacity, state))
+                text.UpdateVertexData(TMP_VertexDataUpdateFlags.Colors32);
+            textGradientStates[text] = state;
+        }
+
+        private static bool GlyphMesh(TMP_TextInfo info, int i, out Vector3[] vertices, out Color32[] colors, out int start)
+        {
+            ref TMP_CharacterInfo glyph = ref info.characterInfo[i];
+            start = glyph.vertexIndex;
+            vertices = null;
+            colors = null;
+            if (!glyph.isVisible || glyph.materialReferenceIndex < 0 || glyph.materialReferenceIndex >= info.meshInfo.Length) return false;
+            var mesh = info.meshInfo[glyph.materialReferenceIndex];
+            vertices = mesh.vertices;
+            colors = mesh.colors32;
+            return start >= 0 && vertices != null && start <= vertices.Length - 4
+                && colors != null && start <= colors.Length - 4;
+        }
+
+        private static bool DetailedGlyphsMatch(TMP_TextInfo info, TextGradientState snapshot)
+        {
+            if (info == null) return false;
+            int at = 0;
+            for (int i = 0; i < info.characterCount; i++)
+            {
+                if (!GlyphMesh(info, i, out var vertices, out var colors, out int start)) continue;
+                if (at + 4 > snapshot.PaintedVertexCount) return false;
+                for (int j = 0; j < 4; j++, at++)
+                {
+                    Color32 c = colors[start + j], expected = snapshot.PaintedColors[at];
+                    if (c.r != expected.r || c.g != expected.g || c.b != expected.b || c.a != expected.a
+                        || vertices[start + j] != snapshot.PaintedPositions[at]) return false;
+                }
+            }
+            return at == snapshot.PaintedVertexCount;
+        }
+
+        // TMP owns glyph topology. Sample in the bounding box of the actual visible glyphs
+        // (including fallback font meshes), rather than at character ordinals or node corners.
+        // Sharp/narrow bands entirely inside a glyph triangle interpolate between its vertices.
+        private static bool PaintDetailedGlyphs(TMP_TextInfo info, FmGradientPaint paint, float opacity, TextGradientState snapshot)
+        {
+            float left = float.PositiveInfinity, bottom = float.PositiveInfinity;
+            float right = float.NegativeInfinity, top = float.NegativeInfinity;
+            int count = 0;
+            for (int i = 0; i < info.characterCount; i++)
+            {
+                if (!GlyphMesh(info, i, out var vertices, out _, out int start)) continue;
+                for (int j = start; j < start + 4; j++)
+                {
+                    var p = vertices[j];
+                    left = Mathf.Min(left, p.x); right = Mathf.Max(right, p.x);
+                    bottom = Mathf.Min(bottom, p.y); top = Mathf.Max(top, p.y);
+                }
+                count += 4;
+            }
+            snapshot.PaintedVertexCount = count;
+            if (count == 0) return false;
+            if (snapshot.PaintedColors == null || snapshot.PaintedColors.Length < count)
+            {
+                snapshot.PaintedColors = new Color32[count];
+                snapshot.PaintedPositions = new Vector3[count];
+            }
+            float w = Mathf.Max(0.0001f, right - left), h = Mathf.Max(0.0001f, top - bottom);
+            int at = 0;
+            for (int i = 0; i < info.characterCount; i++)
+            {
+                if (!GlyphMesh(info, i, out var vertices, out var colors, out int start)) continue;
+                for (int j = start; j < start + 4; j++, at++)
+                {
+                    Vector3 p = vertices[j];
+                    Color color = paint.Sample(paint.PositionAt((p.x - left) / w, (p.y - bottom) / h, w, h));
+                    color.a *= opacity;
+                    colors[j] = snapshot.PaintedColors[at] = color;
+                    snapshot.PaintedPositions[at] = p;
+                }
+            }
+            return true;
+        }
+
         private static bool IsInvalidGradientColor(Color c) =>
             float.IsNaN(c.r) || float.IsNaN(c.g) || float.IsNaN(c.b) || float.IsNaN(c.a)
             || float.IsInfinity(c.r) || float.IsInfinity(c.g) || float.IsInfinity(c.b) || float.IsInfinity(c.a);
@@ -437,11 +549,9 @@ namespace JipperKeyViewer.KeyViewer
             FmNode node = key.CustomNode;
             if (IsCustomLayout && node != null)
             {
-                Color fallback = node.NodeType == 1
-                    ? (count ? d.KpsText : d.KpsText)
-                    : node.NodeType == 2
-                        ? (count ? d.TotalText : d.TotalText)
-                        : (count ? d.Text : d.Text);
+                if (node.NodeType == 1 || node.NodeType == 2)
+                    return ResolveCustomStatColor(node, count, key.isPressed);
+                Color fallback = d.Text;
                 if (count && node.UseCustomCountTextColor)
                 {
                     if (node.CountTextColor != null) fallback = NodeColor(node.CountTextColor, fallback);

@@ -50,7 +50,7 @@ internal static partial class Program
             ghostType.GetField("tileBudget", Hidden)!.SetValue(ghost, tiled);
             typeof(RainSystem).GetField("GhostLayer", Hidden)!.SetValue(system, ghost);
             var live = (List<RawRain>)typeof(RainSystem).GetField("ghostBudgetDrops", Hidden)!.GetValue(system)!;
-            bool Admit(RawRain drop, FmNode? node = null) => (bool)admit.Invoke(system, new object[] { drop, node! })!;
+            bool Admit(RawRain drop, FmNode? node = null) => (bool)admit.Invoke(system, new object?[] { drop, node, null })!;
             int Cost(RawRain drop, FmNode? node = null) => (int)cost.Invoke(system, new object[] { drop, node! })!;
             result.Clear();
             int admitted = 0;
@@ -62,8 +62,8 @@ internal static partial class Program
                 live.Add(new RawRain(0) { isGhost = true, NodeWidth = 50, NodeHeight = 1000, scaleF = 1 });
                 if (!(bool)append.Invoke(helper, new object[] { result, triangles, rain })!) { fits = false; break; }
             }
-            Check(fits && admitted > 2 && admitted < 60 && result.currentVertCount <= 60000,
-                $"weighted tiled-ghost admission fits full geometry without a universal two-drop cap; admitted={admitted}, fits={fits}");
+            Check(fits && admitted == 15 && result.currentVertCount == admitted * 1190,
+                $"50×1000 ghosts reserve 756×5 each and emit every clipped vertex; admitted={admitted}, vertices={result.currentVertCount}");
 
             Check(!Admit(rain), "saturation rejects only the new tiled ghost");
             data.RainEntryFadePx = 0;
@@ -75,13 +75,14 @@ internal static partial class Program
             var explicitZero = new FmNode { UseCustomRainEntryFade = true, TrailEntryFadePx = 0 };
             Check(Cost(rain, explicitZero) * 5 == Cost(rain), "explicit-zero ghost entry override keeps source cost without clipping multiplier");
 
-            typeof(RainSystem).GetField("liveRainDropCount", Hidden)!.SetValue(system, live.Count);
+            var admittedDrops = (HashSet<RawRain>)typeof(RainSystem).GetField("liveDrops", Hidden)!.GetValue(system)!;
+            admittedDrops.UnionWith(live);
             int count = live.Count;
             system.ReturnRawRain(live[0]);
             Check(live.Count == count - 1 && Admit(rain), "returning a live ghost frees its weighted admission cost");
-            int before = (int)typeof(RainSystem).GetField("liveRainDropCount", Hidden)!.GetValue(system)!;
+            int before = admittedDrops.Count;
             Method(typeof(RainSystem), "DiscardUncountedRain").Invoke(system, new object[] { new RawRain(0) { isGhost = true } });
-            Check(before == (int)typeof(RainSystem).GetField("liveRainDropCount", Hidden)!.GetValue(system)!
+            Check(before == admittedDrops.Count
                 && live.Count == count - 1, "rejected uncounted ghost cannot cause phantom death");
             var pool = (Stack<RawRain>)typeof(RainSystem).GetField("rawRainPool", Hidden)!.GetValue(system)!;
             while (pool.Count < 60) pool.Push(new RawRain(0));

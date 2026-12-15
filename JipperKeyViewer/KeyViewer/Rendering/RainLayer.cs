@@ -14,6 +14,45 @@ using JipperKeyViewer.KeyViewer.Rain;
 namespace JipperKeyViewer.KeyViewer.Rendering
 
 {
+    // Solid bodies, outlines, shadows and tiled ghosts all start their first dot at the near end.
+    // Reserving ghost tiles uses the same segment cap and scaled dot length as emission.
+    internal readonly struct RainDotPattern
+    {
+        internal const int MaxSegments = 24;
+        internal readonly int Count;
+        internal readonly float DotLength;
+        private readonly float step, naturalStep;
+
+        internal RainDotPattern(RawRain rain, float length)
+        {
+            float dot = RainLayer.IsFinite(rain.dotLength) ? Mathf.Max(0.5f, rain.dotLength) : 12f;
+            float gap = RainLayer.IsFinite(rain.gapLength) ? Mathf.Max(0f, rain.gapLength) : 8f;
+            naturalStep = dot + gap;
+            step = Mathf.Max(naturalStep, length / MaxSegments);
+            Count = Mathf.Clamp(Mathf.CeilToInt(length / step), 0, MaxSegments);
+            DotLength = Mathf.Min(length, dot * (step / naturalStep));
+        }
+
+        private float ClippedLength(float length, float from) => Mathf.Clamp(length - from, 0f, DotLength);
+
+        // Throughout growth and shrinkage the step is at least naturalStep and a dot
+        // is at most DotLength. The last dot may be only a sliver at the maximum length.
+        internal float LastLengthBound(float length) => ClippedLength(length, (Count - 1) * naturalStep);
+
+        internal Rect Segment(Rect r, int index, bool horizontal, bool reversed, out float from, out float to)
+        {
+            float length = horizontal ? r.width : r.height;
+            from = Mathf.Min(length, step * index);
+            // Subtracting rounded endpoints at a fractional offset could turn a one-tile
+            // dot into a slightly larger two-tile rectangle. Store the clipped extent directly.
+            float size = ClippedLength(length, from);
+            to = Mathf.Min(length, from + size);
+            float low = reversed ? length - to : from;
+            return horizontal ? new Rect(r.x + low, r.y, size, r.height)
+                : new Rect(r.x, r.y + low, r.width, size);
+        }
+    }
+
     /// <summary>
     /// Merged rain mesh: normal bodies (solid or sprite) + ghost shadow/outline /
     /// 合并雨滴 Mesh：普通本体（实色或贴图）+ 鬼雨阴影/描边
@@ -34,6 +73,8 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         private bool warnedVertexBudget;
         private bool warnedBatchBudget;
         private KvRainEntryFade entryFade;
+        private KvGradientBands bodyBands;
+        private List<UIVertex> paintedBody;
 
         protected override void OnDestroy()
         {
@@ -114,8 +155,11 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         public void AttachGhostLayer(GhostRainLayer ghost)
         {
             ghostLayer = ghost;
+            System?.InvalidateGeometryBudget();
             MarkDirty();
         }
+
+        internal bool DrawsSolidGhostBody => ghostLayer == null || ghostLayer.Sprite == null;
 
         /// <summary>Texture whose wrapMode this layer changed to Repeat, and its original value —
         /// restoring it on sprite change keeps a shared texture from staying mutated forever. /
@@ -246,7 +290,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             // no-sprite path drew opaque white — ghost color is the deliberate improvement).
             // 鬼雨本体通常画在 GhostRainLayer；鬼雨贴图加载失败（资源 / PNG 缺失）时
             // 在此退化为鬼雨色纯色四边形（旧版无贴图路径画不透明白色——用鬼雨色是有意改进）。
-            bool ghostFallback = ghostLayer == null || ghostLayer.Sprite == null;
+            bool ghostFallback = DrawsSolidGhostBody;
             for (int a = 0; a < activeKeys.Count; a++)
             {
                 int keyIndex = activeKeys[a];
@@ -275,7 +319,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 {
                     RawRain rain = key.rainList[d];
                     if (rain.removed || !rain.isGhost) continue;
-                    if (!ghostFallback && !rain.shadowEnabled && !rain.outlineEnabled) continue;
+                    if (!ghostFallback && !rain.shadowEnabled && !rain.outlineEnabled && !rain.glowEnabled) continue;
                     if (!EmitDrop(vh, rain, ghostFallback, buildPlan)) return;
                 }
             }
@@ -313,17 +357,43 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         /// 本体携带底→顶双色渐变（底→顶双色渐变）；阴影/描边保持单色。</summary>
         internal void DrawDrop(VertexHelper vh, RawRain rain, bool drawMain, RainDrawPart part = RainDrawPart.All)
         {
-            if (!(rain.entryFadePx > 0f) || !IsFinite(rain.entryFadePx)
-                || !IsFiniteRect(rain.rect) || !IsFinite(rain.dNear) || !IsFinite(rain.dFar)
-                || rain.dFar - rain.dNear <= 0.0001f)
-            {
+            int first = rain.TrackRotation == 0f ? 0 : vh.currentVertCount;
+            if (!KvRainEntryFade.HasEntry(rain) || !IsFiniteRect(rain.rect))
                 DrawDropCore(vh, rain, drawMain, part);
-                return;
+            else
+            {
+                if (entryFade == null) entryFade = new KvRainEntryFade();
+                entryFade.Scratch.Clear();
+                DrawDropCore(entryFade.Scratch, rain, drawMain, part);
+                if (!entryFade.Append(vh, rain)) WarnVertexBudget();
             }
-            if (entryFade == null) entryFade = new KvRainEntryFade();
-            entryFade.Scratch.Clear();
-            DrawDropCore(entryFade.Scratch, rain, drawMain, part);
-            if (!entryFade.Append(vh, rain)) WarnVertexBudget();
+            if (rain.TrackRotation != 0f) RotateTrackVertices(vh, first, rain);
+        }
+
+        // Clip and shade in track space, then rotate just the new vertices about the key
+        // center. UVs, draw order and the actual vertex budget do not change.
+        internal static void RotateTrackVertices(VertexHelper vh, int first, RawRain rain)
+        {
+            float radians = rain.TrackRotation * Mathf.Deg2Rad;
+            float sin = Mathf.Sin(radians), cos = Mathf.Cos(radians);
+            UIVertex v = default;
+            for (int i = first, end = vh.currentVertCount; i < end; i++)
+            {
+                vh.PopulateUIVertex(ref v, i);
+                float x = v.position.x - rain.TrackPivot.x, y = v.position.y - rain.TrackPivot.y;
+                v.position = new Vector3(rain.TrackPivot.x + x * cos - y * sin, rain.TrackPivot.y + x * sin + y * cos, v.position.z);
+                vh.SetUIVertex(v, i);
+            }
+        }
+
+        private static void ResolveBodyStops(RawRain rain, out Color near, out Color far)
+        {
+            near = WithA(rain.mainColor, rain.alpha);
+            far = WithA(rain.ColorTop, rain.alpha);
+            if (!rain.PaintInTrackSpace || rain.trackHeight <= 0f) return;
+            Color origin = near;
+            near = Color.Lerp(origin, far, rain.dNear / rain.trackHeight);
+            far = Color.Lerp(origin, far, rain.dFar / rain.trackHeight);
         }
 
         private void DrawDropCore(VertexHelper vh, RawRain rain, bool drawMain, RainDrawPart part)
@@ -363,7 +433,9 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             bool reversed = rain.direction == 1 || rain.direction == 2;
             float h = horizontal ? r.width : r.height;
             float span = rain.dFar - rain.dNear;
-            bool simple = rain.fadePx <= 0.5f || rain.trackHeight <= 0.5f || span <= 0.0001f;
+            // With entrance clipping enabled, apply both spatial ramps to the same unmasked
+            // geometry: pre-fading the source destroys the interior alpha before it can be sampled.
+            bool simple = !KvRainEntryFade.HasExit(rain) || KvRainEntryFade.HasEntry(rain);
             float sf = rain.scaleF;
             if (part != RainDrawPart.Body && rain.glowEnabled)
                 DrawRainGlow(vh, rain, baseA, simple);
@@ -383,7 +455,9 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             if (part != RainDrawPart.Body && rain.outlineEnabled)
             {
                 Color oc = rain.outlineColor;
-                oc.a *= baseA;
+                // The outline color already carries its independent authored opacity. Apply only
+                // the drop lifetime here, while DrawRainQuad still applies the shared spatial fade.
+                oc.a *= rain.alpha;
                 float ow = rain.outlineWidth * sf;
                 // A zero outline width with sides==all expands a SOLID quad over the whole drop.
                 // For normal rain the body is drawn afterwards and hides it, but GHOST rain is
@@ -396,13 +470,17 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 {
                     if (rain.HasDottedTrail)
                     {
-                        // Dotted outline: segment the EXPANDED rect and let the dotted body (drawn
-                        // next) cover its middle, which yields a dotted ring. Going through the
-                        // rounded/side-specific emitters would need a segment loop per band; the
-                        // body covers the interior anyway, so a solid outer ring with the same
-                        // dot pattern is visually identical here.
-                        // 点状描边：对外扩矩形做同样的切段，随后的点状本体会盖住中段，形成点状描边环。
-                        DrawDottedRainRect(vh, rain, new Rect(r.xMin - ow, r.yMin - ow, r.width + ow * 2f, r.height + ow * 2f), oc, oc, simple, horizontal, reversed);
+                        var dots = new RainDotPattern(rain, h);
+                        for (int i = 0; i < dots.Count; i++)
+                        {
+                            Rect dot = dots.Segment(r, i, horizontal, reversed, out _, out _);
+                            Rect outer = OutlineOuterRect(dot, ow);
+                            if (rain.outlineSides == 0)
+                                DrawDotOutlineRing(vh, dot, outer, r, rain, oc, simple, horizontal, reversed);
+                            else
+                                DrawRainOutlineStrips(vh, outer, r, ow, rain.outlineSides, oc, rain.dNear,
+                                    rain.dFar, rain.trackHeight, rain.fadePx, span, simple, horizontal, reversed);
+                        }
                     }
                     else if (rain.outlineCornerRadius > 0.5f)
                         DrawRoundedRainOutline(vh, r, ow, rain.outlineCornerRadius, rain.outlineSides, oc, rain.dNear, rain.dFar,
@@ -416,43 +494,36 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             {
                 if (rain.HasSpriteBody)
                 {
-                    DrawSpriteDrop(vh, rain, r, baseA);
+                    DrawSpriteDrop(vh, rain, r);
                     return;
                 }
-                Color cb = rain.mainColor; cb.a = baseA;
-                Color ct = rain.ColorTop; ct.a = baseA;
+                if (rain.DrawDetailedBody)
+                {
+                    if (!rain.HasDottedTrail) DrawPaintedRect(vh, rain, r);
+                    else
+                    {
+                        var dots = new RainDotPattern(rain, h);
+                        for (int i = 0; i < dots.Count; i++)
+                            DrawPaintedRect(vh, rain, dots.Segment(r, i, horizontal, reversed, out _, out _));
+                    }
+                    return;
+                }
+                ResolveBodyStops(rain, out Color cb, out Color ct);
                 if (rain.HasDottedTrail)
-                    DrawDottedRainBody(vh, rain, r, cb, ct, simple, horizontal, reversed);
+                    DrawDottedRainRect(vh, rain, r, cb, ct, simple, horizontal, reversed);
                 else
                     DrawRainQuad(vh, r.xMin, r.xMax, r.yMin, r.yMax, h, cb, ct,
                         rain.dNear, rain.dFar, rain.trackHeight, rain.fadePx, span, simple, horizontal, reversed);
             }
         }
 
-        /// <summary>Draw an image-list drop. Top fade is applied by vertex alpha exactly like the
-        /// quad body; release fade is already folded into baseA. UVs map the full sprite, so a
-        /// rounded source image remains rounded. When the node configured a sprite transform
-        /// (scale / offset / rotation), the quad is emitted around the trail-rect centre with
-        /// that transform applied — the trail segment itself stays where the motion model put
-        /// it. / 绘制贴图列表雨滴。顶部渐隐像矩形本体一样通过顶点透明度施加；松开淡出已折入
-        /// baseA。UV 映射整张贴图，故源图自带圆角保持不变。节点配置了贴图变换（缩放/偏移/旋转）
-        /// 时，四边形绕轨迹矩形中心按该变换输出——轨迹段本身仍停在运动模型放它的位置。</summary>
-        private static void DrawSpriteDrop(VertexHelper vh, RawRain rain, Rect r, float alpha)
+        /// <summary>Transform the full image and its two color stops together. The spatial fades
+        /// are applied to the resulting vertices in track space, independently of the UVs.</summary>
+        private void DrawSpriteDrop(VertexHelper vh, RawRain rain, Rect r)
         {
             bool horizontal = rain.direction == 2 || rain.direction == 3;
             bool reversed = rain.direction == 1 || rain.direction == 2;
-            Color near = rain.mainColor;
-            Color far = rain.ColorTop;
-            bool simple = rain.fadePx <= 0.5f || rain.trackHeight <= 0.5f || (rain.dFar - rain.dNear) <= 0.0001f;
-            if (!simple)
-            {
-                near.a *= AlphaAtD(rain.dNear, rain.trackHeight - rain.fadePx, rain.trackHeight, rain.fadePx);
-                far.a *= AlphaAtD(rain.dFar, rain.trackHeight - rain.fadePx, rain.trackHeight, rain.fadePx);
-            }
-            near.a *= alpha;
-            far.a *= alpha;
-            near.a = Mathf.Clamp01(near.a);
-            far.a = Mathf.Clamp01(far.a);
+            ResolveBodyStops(rain, out Color near, out Color far);
             // Map the near/far colours onto the quad's edges along the TRAIL axis: bottom/top for
             // a vertical drop, left/right for a horizontal one, and swapped when the rect's low
             // coordinate end is the far end (Down, Left). Applying them to bottom/top
@@ -485,7 +556,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             if (!hasTransform || !IsFinite(rain.spriteScale) || !IsFinite(rain.spriteOffsetX)
                 || !IsFinite(rain.spriteOffsetY) || !IsFinite(rain.spriteRotation))
             {
-                EmitSpriteQuad(vh,
+                EmitSpriteQuad(vh, rain,
                     new Vector2(r.xMin, r.yMin), new Vector2(r.xMax, r.yMin),
                     new Vector2(r.xMax, r.yMax), new Vector2(r.xMin, r.yMax),
                     cBL, cBR, cTR, cTL);
@@ -499,7 +570,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             float hh = r.height * 0.5f * scale;
             if (!IsFinite(hw) || !IsFinite(hh) || hw <= 0f || hh <= 0f) return;
             float cos = Mathf.Cos(rad), sin = Mathf.Sin(rad);
-            EmitSpriteQuad(vh,
+            EmitSpriteQuad(vh, rain,
                 new Vector2(centre.x + (-hw) * cos - (-hh) * sin, centre.y + (-hw) * sin + (-hh) * cos), // bottom-left
                 new Vector2(centre.x + hw * cos - (-hh) * sin, centre.y + hw * sin + (-hh) * cos),       // bottom-right
                 new Vector2(centre.x + hw * cos - hh * sin, centre.y + hw * sin + hh * cos),             // top-right
@@ -510,7 +581,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         /// <summary>Emit the sprite quad with PER-CORNER UVs (0,0)-(1,1) and a PER-CORNER colour, so
         /// the trail ramp can follow whichever axis the drop travels along. /
         /// 以逐角 UV (0,0)-(1,1) 与逐角颜色输出贴图四边形，使轨迹渐变能跟随雨滴行进的轴。</summary>
-        private static void EmitSpriteQuad(VertexHelper vh, Vector2 bl, Vector2 br, Vector2 tr, Vector2 tl,
+        private void EmitSpriteQuad(VertexHelper vh, RawRain rain, Vector2 bl, Vector2 br, Vector2 tr, Vector2 tl,
             Color cbl, Color cbr, Color ctr, Color ctl)
         {
             if (!HasVertexCapacity(vh.currentVertCount)) return;
@@ -521,12 +592,97 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             verts[1].position = br; verts[1].color = cbr; verts[1].uv0 = new Vector4(1f, 0f, 0f, 0f);
             verts[2].position = tr; verts[2].color = ctr; verts[2].uv0 = new Vector4(1f, 1f, 0f, 0f);
             verts[3].position = tl; verts[3].color = ctl; verts[3].uv0 = new Vector4(0f, 1f, 0f, 0f);
-            vh.AddUIVertexQuad(verts);
+            if (rain.DrawDetailedBody)
+            {
+                DrawPaintedQuad(vh, rain, verts);
+                return;
+            }
+            if (KvRainEntryFade.HasExit(rain) && !KvRainEntryFade.HasEntry(rain))
+            {
+                if (entryFade == null) entryFade = new KvRainEntryFade();
+                if (!entryFade.AppendSpriteExit(vh, verts, rain)) WarnVertexBudget();
+            }
+            else vh.AddUIVertexQuad(verts);
         }
 
         /// <summary>Shared scratch quad for the sprite paths (no per-drop allocation). /
         /// 贴图路径共用的四顶点暂存（逐滴零分配）。</summary>
         private static readonly UIVertex[] RainVertexScratch = new UIVertex[4];
+
+        private void DrawPaintedRect(VertexHelper vh, RawRain rain, Rect rect)
+        {
+            if (rect.width <= 0f || rect.height <= 0f) return;
+            var vertices = RainVertexScratch;
+            for (int i = 0; i < 4; i++)
+            {
+                bool right = i == 1 || i == 2, top = i >= 2;
+                vertices[i] = UIVertex.simpleVert;
+                vertices[i].position = new Vector3(right ? rect.xMax : rect.xMin, top ? rect.yMax : rect.yMin);
+                vertices[i].uv0 = new Vector4(right ? 1f : 0f, top ? 1f : 0f, 0f, 0f);
+            }
+            DrawPaintedQuad(vh, rain, vertices);
+        }
+
+        private void DrawPaintedQuad(VertexHelper target, RawRain rain, UIVertex[] vertices)
+        {
+            // The paint is anchored to the track, not stretched between the changing ends
+            // of a moving note. Work before track rotation; sprite UVs survive every cut.
+            if (bodyBands == null) bodyBands = new KvGradientBands();
+            if (paintedBody == null) paintedBody = new List<UIVertex>(64);
+            paintedBody.Clear();
+            Color32 tint = new Color(1f, 1f, 1f, rain.alpha);
+            for (int i = 0; i < 4; i++) vertices[i].color = tint;
+            float t0 = BodyPaintPosition(rain, vertices[0].position), t1 = BodyPaintPosition(rain, vertices[1].position);
+            float t2 = BodyPaintPosition(rain, vertices[2].position), t3 = BodyPaintPosition(rain, vertices[3].position);
+            int room = RainSystem.RainMeshVertBudget - target.currentVertCount;
+            if (!bodyBands.TryAppendTriangle(paintedBody, rain.BodyPaint, vertices[0], t0, vertices[1], t1, vertices[2], t2, room)
+                || !bodyBands.TryAppendTriangle(paintedBody, rain.BodyPaint, vertices[2], t2, vertices[3], t3, vertices[0], t0, room))
+            {
+                WarnVertexBudget();
+                return;
+            }
+            if (rain.BodyPaintPressWeight != 0f)
+            {
+                for (int i = 0; i < paintedBody.Count; i++)
+                {
+                    UIVertex v = paintedBody[i];
+                    float along = BodyTrackPosition(rain, v.position);
+                    Color pressed = Color.Lerp(rain.PressedBodyBottom, rain.PressedBodyTop, along);
+                    pressed.a *= rain.alpha;
+                    v.color = Color.LerpUnclamped(v.color, pressed, rain.BodyPaintPressWeight);
+                    paintedBody[i] = v;
+                }
+            }
+            if (KvRainEntryFade.HasExit(rain) && !KvRainEntryFade.HasEntry(rain))
+            {
+                if (entryFade == null) entryFade = new KvRainEntryFade();
+                if (!entryFade.AppendTriangles(target, paintedBody, rain)) WarnVertexBudget();
+                return;
+            }
+            int start = target.currentVertCount;
+            for (int i = 0; i < paintedBody.Count; i++) target.AddVert(paintedBody[i]);
+            for (int i = 0; i < paintedBody.Count; i += 3) target.AddTriangle(start + i, start + i + 1, start + i + 2);
+        }
+
+        private static float BodyPaintPosition(RawRain rain, Vector3 position)
+        {
+            Rect rect = rain.rect;
+            bool horizontal = rain.direction == 2 || rain.direction == 3;
+            float cross = Mathf.Clamp01(horizontal ? (position.y - rect.yMin) / rect.height : (position.x - rect.xMin) / rect.width);
+            if (rain.direction == 1 || rain.direction == 3) cross = 1f - cross;
+            float track = Mathf.Max(0.0001f, rain.trackHeight);
+            float width = (horizontal ? rect.height : rect.width) / Mathf.Max(.0001f, rain.scaleF);
+            return rain.BodyPaint.PositionAt(cross, BodyTrackPosition(rain, position), width, track);
+        }
+
+        private static float BodyTrackPosition(RawRain rain, Vector3 position)
+        {
+            Rect rect = rain.rect;
+            bool horizontal = rain.direction == 2 || rain.direction == 3;
+            float along = horizontal ? (position.x - rect.xMin) / rect.width : (position.y - rect.yMin) / rect.height;
+            if (rain.direction == 1 || rain.direction == 2) along = 1f - along;
+            return Mathf.Clamp01(Mathf.Lerp(rain.dNear, rain.dFar, along) / Mathf.Max(.0001f, rain.trackHeight));
+        }
 
         /// <summary>Emit one soft-glow quad behind the drop body, using the same padded soft-edge
         /// sprite model as fixed/FreeMake key glow. It stays inside the merged rain mesh, so no
@@ -549,16 +705,37 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             Color color = rain.glowColor;
             if (!IsFinite(color.r) || !IsFinite(color.g) || !IsFinite(color.b) || !IsFinite(color.a))
                 color = rain.mainColor;
-            color.a *= baseA * opacity;
+            bool gradient = rain.GlowColorTop.HasValue;
+            Color low = color;
+            if (gradient) color = Color.white;
+            color.a *= (rain.PaintInTrackSpace ? rain.alpha : baseA) * opacity;
             color.a = Mathf.Clamp01(color.a);
             if (color.a <= 0f) return;
 
-            float innerRadius = Mathf.Clamp(rain.outlineCornerRadius, 0f,
+            float innerRadius = Mathf.Clamp(rain.spriteGlowCornerRadius ?? rain.outlineCornerRadius, 0f,
                 Mathf.Min(rain.rect.width, rain.rect.height) * 0.5f);
             bool horizontal = rain.direction == 2 || rain.direction == 3;
             bool reversed = rain.direction == 1 || rain.direction == 2;
+            int first = gradient ? vh.currentVertCount : 0;
             DrawRoundedRainGlowRing(vh, rain.rect, innerRadius, pad, color, rain.dNear, rain.dFar,
                 rain.trackHeight, rain.fadePx, rain.dFar - rain.dNear, simple, horizontal, reversed);
+            if (gradient)
+            {
+                UIVertex v = default;
+                float min = horizontal ? rain.rect.xMin : rain.rect.yMin;
+                float length = horizontal ? rain.rect.width : rain.rect.height;
+                Color high = rain.GlowColorTop.Value;
+                for (int i = first, end = vh.currentVertCount; i < end; i++)
+                {
+                    vh.PopulateUIVertex(ref v, i);
+                    float frac = ((horizontal ? v.position.x : v.position.y) - min) / length;
+                    float distance = Mathf.LerpUnclamped(rain.dNear, rain.dFar, reversed ? 1f - frac : frac);
+                    Color tint = Color.Lerp(low, high, distance / Mathf.Max(.0001f, rain.trackHeight));
+                    tint.a *= v.color.a / 255f;
+                    v.color = tint;
+                    vh.SetUIVertex(v, i);
+                }
+            }
         }
 
         /// <summary>Fade from the body edge to a range-wide outer contour; sample the track fade once.</summary>
@@ -703,6 +880,44 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             float dNear, float dFar, float trackH, float fade, float span, bool simple,
             bool horizontal = false, bool reversed = false)
         {
+            Rect outer = OutlineOuterRect(body, width);
+            DrawRainOutlineStrips(vh, outer, outer, width, sides, color, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+        }
+
+        private static Rect OutlineOuterRect(Rect body, float width)
+            => new Rect(body.xMin - width, body.yMin - width, body.width + 2f * width, body.height + 2f * width);
+
+        // A dot with all four faces shares its eight corners. Its outline costs the same as
+        // either pair of sides, and translucent corners are covered exactly once.
+        private static void DrawDotOutlineRing(VertexHelper vh, Rect inner, Rect outer, Rect trail, RawRain rain,
+            Color color, bool simple, bool horizontal, bool reversed)
+        {
+            int start = vh.currentVertCount;
+            if (!HasVertexCapacity(start, 8)) return;
+            UIVertex v = UIVertex.simpleVert;
+            v.uv0 = new Vector4(.5f, .5f, 0f, 0f);
+            for (int i = 0; i < 8; i++)
+            {
+                Rect r = i < 4 ? outer : inner;
+                int corner = i & 3;
+                float x = corner == 1 || corner == 2 ? r.xMax : r.xMin;
+                float y = corner >= 2 ? r.yMax : r.yMin;
+                v.position = new Vector3(x, y, 0f);
+                v.color = RainColorAt(color, x, y, trail, rain.dNear, rain.dFar, rain.trackHeight,
+                    rain.fadePx, simple, horizontal, reversed);
+                vh.AddVert(v);
+            }
+            for (int side = 0; side < 4; side++)
+            {
+                int next = (side + 1) & 3;
+                vh.AddTriangle(start + side, start + next, start + 4 + next);
+                vh.AddTriangle(start + side, start + 4 + next, start + 4 + side);
+            }
+        }
+
+        private static void DrawRainOutlineStrips(VertexHelper vh, Rect outer, Rect gradient, float width, int sides, Color color,
+            float dNear, float dFar, float trackH, float fade, float span, bool simple, bool horizontal, bool reversed)
+        {
             // GUI contract (KeyViewerRainGUI): sides 1 = "vertical" = draw the LEFT/RIGHT bars,
             // sides 2 = "horizontal" = draw the TOP/BOTTOM bars. The old mapping inverted it —
             // sides 1 painted the top/bottom strips (horizontal bars) and sides 2 the left/right
@@ -734,20 +949,18 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             //
             // 下方条带发射器给出的可见边框完全相同：两轴都开时先画满宽的上下条、再画满高的左右条，
             // 其并集正是完整边框环，内部区域根本不会被发出。
-            Rect outer = new Rect(body.xMin - width, body.yMin - width,
-                body.width + width * 2f, body.height + width * 2f);
             if (drawTopBottom)
             {
-                DrawRainSolidRect(vh, outer.xMin, outer.xMax, outer.yMin, outer.yMin + width, color, outer,
+                DrawRainSolidRect(vh, outer.xMin, outer.xMax, outer.yMin, outer.yMin + width, color, gradient,
                     dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
-                DrawRainSolidRect(vh, outer.xMin, outer.xMax, outer.yMax - width, outer.yMax, color, outer,
+                DrawRainSolidRect(vh, outer.xMin, outer.xMax, outer.yMax - width, outer.yMax, color, gradient,
                     dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
             }
             if (drawLeftRight)
             {
-                DrawRainSolidRect(vh, outer.xMin, outer.xMin + width, outer.yMin, outer.yMax, color, outer,
+                DrawRainSolidRect(vh, outer.xMin, outer.xMin + width, outer.yMin, outer.yMax, color, gradient,
                     dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
-                DrawRainSolidRect(vh, outer.xMax - width, outer.xMax, outer.yMin, outer.yMax, color, outer,
+                DrawRainSolidRect(vh, outer.xMax - width, outer.xMax, outer.yMin, outer.yMax, color, gradient,
                     dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
             }
         }
@@ -894,109 +1107,21 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             vh.AddTriangle(i, i + 2, i + 3);
         }
 
-        private static void DrawDottedRainBody(VertexHelper vh, RawRain rain, Rect r, Color bottom, Color top, bool simple,
-            bool horizontal = false, bool reversed = false)
-            => DrawDottedRainRect(vh, rain, r, bottom, top, simple, horizontal, reversed);
-
-        /// <summary>Segment a rect along Y into dotLength dots separated by gapLength. The shadow
-        /// and outline use this too when the drop is dotted: drawing a SOLID shadow/outline under a
-        /// segmented body let the drop's body colour show through every gap, which made the dotted
-        /// trail look like one solid bar (the feature silently did nothing whenever a shadow or
-        /// outline was on — and the two toggles sit next to each other in the GUI). /
-        /// 按 Dot/Gap 沿 Y 切段。阴影与描边在点状时也走这里：实心阴影/描边画在分段本体之下时，
-        /// 每个间隙都会漏出本体颜色，点状轨迹看起来仍是一整条实心条——也就是说，只要同时开着
-        /// 阴影或描边（两个开关在 GUI 里相邻），点状功能就完全失效。</summary>
         private static void DrawDottedRainRect(VertexHelper vh, RawRain rain, Rect r, Color near, Color far, bool simple,
             bool horizontal = false, bool reversed = false)
         {
-            // A dotted body/outline can multiply one logical drop into dozens of quads. Keep a
-            // per-drop segment cap independent of the live-drop cap; this bounds malformed or very
-            // tall custom tracks without changing the normal short-trail appearance.
-            const int maxSegmentsPerDrop = 24;
-            float dot = rain.dotLength;
-            // The per-node dot/gap values are already NaN-sanitized in EnsureCustomNodes, but this
-            // is the point that actually writes the SHARED merged rain mesh, and the obvious guard
-            // here does not work: Mathf.Max returns NaN for NaN (0.5 > NaN is false, so it picks the
-            // NaN), and neither does Mathf.Clamp. A NaN gap therefore survives the floor, makes
-            // `step` NaN, runs the segment loop exactly ONCE (y0 += NaN ends it), and — because
-            // `if (y1 <= y0) continue` is FALSE for NaN — reaches AddQuad with NaN y-coordinates,
-            // corrupting the entire rain canvas rather than just this drop. Same shared-mesh
-            // failure mode as the per-node rain-geometry fix; defended here one level down, at the
-            // only place that can poison every other drop's geometry.
-            //
-            // Note WHICH of the two actually needs it: the call sites gate on
-            // `rain.dotted && rain.dotLength > 0.5f`, and `NaN > 0.5f` is false, so a NaN dot is
-            // already excluded before reaching this method — gapLength is NOT part of that gate and
-            // is the live hole. The dot check is kept only so both operands of the pattern sum are
-            // known finite at the one place that writes shared geometry.
-            //
-            // 每节点点长/间距在 EnsureCustomNodes 里已做 NaN 净化，但这里才是真正写入**共享**雨滴
-            // mesh 的地方，而此处最顺手的守卫并不管用：Mathf.Max 对 NaN 返回 NaN（0.5 > NaN 为假，
-            // 于是它选中 NaN），Mathf.Clamp 同样如此。NaN 间距因此能穿过这个下限、令 `step` 变
-            // NaN、让分段循环**只跑一次**（y0 += NaN 即终止），而 `if (y1 <= y0) continue` 对 NaN
-            // 为**假**，于是带着 NaN 坐标抵达 AddQuad，毁掉的是**整块**雨滴画布而不只是这一滴。与按
-            // 节点雨滴几何那条修复是同一个共享 mesh 失效形态；此处再守一层，因为只有这里能污染
-            // 所有雨滴。
-            //
-            // 两者中**究竟哪个**真的需要守：三个调用点的门是 `rain.dotted && rain.dotLength >
-            // 0.5f`，而 `NaN > 0.5f` 为假，故 NaN 点长在抵达本方法**之前**就已被排除——间距不在
-            // 那个门里，才是真正的漏洞。点长那次保留，只是为了在唯一写入共享几何的地方确保求和的
-            // 两个操作数都已知有限。
-            if (float.IsNaN(dot) || float.IsInfinity(dot)) dot = 12f;
-            float gap = rain.gapLength;
-            if (float.IsNaN(gap) || float.IsInfinity(gap)) gap = 8f;
-            float pattern = Mathf.Max(0.5f, dot + gap);
-            float step = pattern;
-            // Segment along the TRAIL axis: Y for Up/Down, X for Left/Right. Segmenting a
-            // horizontal trail along Y would cut its (thin) thickness into stripes running
-            // parallel to the trail — dotted rain would silently look wrong only for Left/Right. /
-            // 沿**轨迹轴**切段：上/下用 Y，左/右用 X。把水平轨迹按 Y 切会把它的（很薄的）厚度切成一
-            // 条条平行于轨迹的条纹——点状雨滴只在左/右方向下静默出错。
-            float axisLen = horizontal ? r.width : r.height;
-            float axisMin = horizontal ? r.xMin : r.yMin;
-            int maxSegments = Mathf.CeilToInt(axisLen / step);
-            if (maxSegments > maxSegmentsPerDrop)
+            float length = horizontal ? r.width : r.height;
+            var dots = new RainDotPattern(rain, length);
+            for (int i = 0; i < dots.Count; i++)
             {
-                // Segment cap: scale the DOT too, not just the spacing — keeping the original
-                // dotLength while stretching the step would blow the gaps far past gapLength and
-                // silently produce a much sparser trail than the user configured.
-                // 段数上限：点长也要同比缩放——只放大步长而保留原点长会把间距拉得远超 gapLength，
-                // 实际轨迹比用户设置的稀疏得多且无任何提示。
-                float shrink = (axisLen / maxSegmentsPerDrop) / pattern;
-                step = axisLen / maxSegmentsPerDrop;
-                dot = Mathf.Max(0.5f, dot * shrink);
+                Rect segment = dots.Segment(r, i, horizontal, reversed, out float from, out float to);
+                float nearT = from / length, farT = to / length;
+                float dNear = Mathf.Lerp(rain.dNear, rain.dFar, nearT);
+                float dFar = Mathf.Lerp(rain.dNear, rain.dFar, farT);
+                DrawRainQuad(vh, segment.xMin, segment.xMax, segment.yMin, segment.yMax, horizontal ? segment.width : segment.height,
+                    Color.Lerp(near, far, nearT), Color.Lerp(near, far, farT), dNear, dFar, rain.trackHeight,
+                    rain.fadePx, dFar - dNear, simple, horizontal, reversed);
             }
-            for (float d0 = axisMin; d0 < axisMin + axisLen; d0 += step)
-            {
-                float d1 = Mathf.Min(axisMin + axisLen, d0 + dot);
-                if (d1 <= d0) continue;
-                Color c0 = TrailColorAt(r, d0, d0, near, far, rain, simple, horizontal, reversed);
-                Color c1 = TrailColorAt(r, d1, d1, near, far, rain, simple, horizontal, reversed);
-                if (horizontal) AddQuadH(vh, d0, d1, r.yMin, r.yMax, c0, c1);
-                else AddQuad(vh, r.xMin, r.xMax, d0, d1, 0f, 1f, 0f, 1f, c0, c1);
-            }
-        }
-
-        /// <summary>Colour at a position along the trail axis, including the two-colour ramp and the
-        /// top-fade alpha. `x` is meaningful for horizontal trails, `y` for vertical ones; the
-        /// unused coordinate is ignored. `reversed` measures the ramp from the HIGH end because
-        /// there the rect's low coordinate is the far (head) end. /
-        /// 轨迹轴上的某点颜色，含双色渐变与顶部渐隐。水平轨迹用 `x`、垂直用 `y`（另一坐标忽略）。
-        /// `reversed` 时改从**高端**量起：此时矩形低坐标端才是远端（头部）。</summary>
-        private static Color TrailColorAt(Rect body, float x, float y, Color near, Color far, RawRain rain, bool simple,
-            bool horizontal, bool reversed)
-        {
-            float t = horizontal
-                ? (body.width <= 0.0001f ? 0f : Mathf.Clamp01((x - body.xMin) / body.width))
-                : (body.height <= 0.0001f ? 0f : Mathf.Clamp01((y - body.yMin) / body.height));
-            if (reversed) t = 1f - t;
-            Color color = Color.Lerp(near, far, t);
-            if (!simple && rain.trackHeight > 0.5f && rain.fadePx > 0.5f)
-            {
-                float distance = Mathf.Lerp(rain.dNear, rain.dFar, t);
-                color.a *= AlphaAtD(distance, rain.trackHeight - rain.fadePx, rain.trackHeight, rain.fadePx);
-            }
-            return color;
         }
 
         private static void DrawRainQuad(VertexHelper vh, float xL, float xR, float yB, float yT, float h, Color colNear, Color colFar,
@@ -1024,15 +1149,16 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             Color cLowA = WithA(cLow, reversed ? aFar : aNear);
             Color cHighA = WithA(cHigh, reversed ? aNear : aFar);
             bool crosses = dNear < fadeStartD && dFar > fadeStartD;
-            if (!crosses)
+            bool sampleTint = colNear.a != colFar.a && dNear >= fadeStartD && dFar > dNear;
+            if (!crosses && !sampleTint)
             {
-                // reverseFade was always false in the old renderer / 旧渲染器 reverseFade 恒为 false
                 if (horizontal) AddQuadH(vh, xL, xR, yB, yT, cLowA, cHighA);
                 else AddQuad(vh, xL, xR, yB, yT, 0f, 1f, 0f, 1f, cLowA, cHighA);
                 return;
             }
-            float t = (fadeStartD - dNear) / span;
-            Color cMid = Color.Lerp(colNear, colFar, t);
+            float t = crosses ? (fadeStartD - dNear) / span : 0.5f;
+            Color cMid = WithA(Color.Lerp(colNear, colFar, t),
+                crosses ? 1f : AlphaAtD(Mathf.Lerp(dNear, dFar, t), fadeStartD, trackH, fade));
             // Fraction of the rect measured from its LOW end to the fade boundary: the boundary is
             // `t` away from the near end, which IS the high end when reversed. /
             // 从矩形低端量到渐隐边界的比例：边界距近端 `t`，而 reversed 时近端正是高端。
@@ -1131,34 +1257,61 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         internal const int MaxAtlasTilesPerAxis = 256;
         internal TileBudget tileBudget;
 
-        // Bound all growth phases, including a large rect returning from fallback to tiling
-        // as it shrinks. One extra tile covers floating-point edge rounding.
+        // Sprite-space measurements shared by admission and emission.
         internal readonly struct TileBudget
         {
-            private readonly Vector4 border;
-            private readonly float tileW, tileH;
-            private readonly bool single, present;
+            internal readonly Vector4 Border;
+            internal readonly float TileWidth, TileHeight;
+            internal readonly bool Single, Bordered;
+            private readonly bool present;
             public TileBudget(Vector4 border, float tileW, float tileH, bool single)
             {
-                this.border = border; this.tileW = tileW; this.tileH = tileH;
-                this.single = single; present = true;
+                Border = border; TileWidth = tileW; TileHeight = tileH;
+                Single = single;
+                Bordered = HasBorder(border);
+                present = true;
             }
+
             internal int MaxSourceVertices(float width, float height)
             {
                 if (!present) return 0;
-                if (single) return 4;
-                bool bordered = border.x > 0 || border.y > 0 || border.z > 0 || border.w > 0;
-                int cap = bordered ? MaxBorderTilesPerAxis : MaxAtlasTilesPerAxis;
-                int x = Tiles(Mathf.Max(0f, width - border.x - border.z), tileW, cap);
-                int y = Tiles(Mathf.Max(0f, height - border.y - border.w), tileH, cap);
-                return bordered ? (x + 2) * (y + 2) * 4 : x * y * 4;
-            }
-            private static int Tiles(float extent, float step, int cap)
-            {
-                if (!RainLayer.IsFinite(extent) || !RainLayer.IsFinite(step) || step <= 0f) return cap;
-                return Mathf.Clamp((int)Mathf.Min(cap, Mathf.Ceil(extent / step)) + 1, 1, cap);
+                if (Single) return 4;
+                if (!Bordered) return 4 * AtlasTiles(width, TileWidth) * AtlasTiles(height, TileHeight);
+                int x = BorderTiles(width, Border.x, Border.z, TileWidth, out _, out _);
+                int y = BorderTiles(height, Border.y, Border.w, TileHeight, out _, out _);
+                // A larger body stretches, but growth or shrinkage can reach the last fully
+                // tiled size. A squeezed axis has zero center tiles and still has its two borders.
+                return 4 * (2 + Mathf.Min(x, MaxBorderTilesPerAxis)) * (2 + Mathf.Min(y, MaxBorderTilesPerAxis));
             }
         }
+
+        private static bool HasBorder(Vector4 b) => b.x > 0f || b.y > 0f || b.z > 0f || b.w > 0f;
+
+        private static int BoundedTileCount(float span, float step, int limit)
+        {
+            if (span <= 0f) return 0;
+            if (step <= 0f || !RainLayer.IsFinite(step)) return limit;
+            float count = span / step;
+            return count < limit ? Mathf.CeilToInt(count) : limit;
+        }
+
+        private static int BorderTiles(float size, float leading, float trailing, float step, out float start, out float end)
+        {
+            float inset = leading + trailing;
+            if (inset > 0f && size <= inset)
+            {
+                start = end = size * (leading / inset);
+                return 0;
+            }
+            start = leading;
+            end = size - trailing;
+            // Keep the emitted endpoint arithmetic: (size - trailing) - leading can round
+            // differently from (size - leading) - trailing at a tile boundary.
+            return BoundedTileCount(end - start, step, MaxBorderTilesPerAxis + 1);
+        }
+
+        private static int AtlasTiles(float size, float step)
+            => BoundedTileCount(size - 0.01f, step, MaxAtlasTilesPerAxis);
         internal RainSystem System;
 
         /// <summary>True when the last rebuild actually emitted ghost geometry. Latched so the
@@ -1176,6 +1329,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             set
             {
                 sprite = value;
+                System?.InvalidateGeometryBudget();
                 tileBudget = default;
                 if (value == null) return;
                 Rect tr = value.textureRect;
@@ -1183,7 +1337,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 float ppu = value.pixelsPerUnit > 0f ? 100f / value.pixelsPerUnit : 1f;
                 float tw = (tr.width - b.x - b.z) * ppu;
                 float th = (tr.height - b.y - b.w) * ppu;
-                bool bordered = b.x > 0 || b.y > 0 || b.z > 0 || b.w > 0;
+                bool bordered = HasBorder(b);
                 bool single = bordered && (tw <= 0f || th <= 0f)
                     || !bordered && RainLayer.IsStandaloneRect(value);
                 if (!RainLayer.IsFinite(tw) || tw <= 0f) tw = tr.width > 0f ? tr.width : 1f;
@@ -1234,39 +1388,13 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             // Image.Type.Tiled——带边框的 sprite 只平铺内侧区域，边框条单独按方向平铺
             //（逐四边形），而不是整张贴图重复。此处移植该布局；整图平铺（Repeat 单四边形
             // 或逐块四边形）仅适用于无边框贴图。
-            bool hasBorder = border.x > 0f || border.y > 0f || border.z > 0f || border.w > 0f;
             // Outer = textureRect, inner = inset by border (uGUI DataUtility outer/inner UV) /
             // 外圈 = textureRect，内圈 = 内缩边框（uGUI DataUtility 的 outer/inner UV）
             float oL = tr.x / tw, oR = tr.xMax / tw, oB = tr.y / th, oT = tr.yMax / th;
             float iL = (tr.x + border.x) / tw, iR = (tr.xMax - border.z) / tw;
             float iB = (tr.y + border.y) / th, iT = (tr.yMax - border.w) / th;
-            // uGUI scales tile size and border by 100/ppu (tile = innerRect * referencePixelsPerUnit
-            // / spritePixelsPerUnit): a 200-ppu sprite tiles at half reference size. Inert at ppu
-            // 100 — the factor direction was previously inverted but never mattered because every
-            // shipped sprite is 100 ppu. / uGUI 按 100/ppu 缩放平铺尺寸与边框(tile = 内区 * 参
-            // 考像素单位 / 精灵像素单位):200 ppu 的精灵按参考尺寸的一半平铺。ppu=100 时无变化
-            // ——此前系数方向写反,因随包贴图均为 100 ppu 而未暴露。
-            float ppuScale = Sprite.pixelsPerUnit > 0f ? 100f / Sprite.pixelsPerUnit : 1f;
-            float tileW = (tr.width - border.x - border.z) * ppuScale;
-            float tileH = (tr.height - border.y - border.w) * ppuScale;
-            // Borders swallowing the whole sprite: uGUI stretches a single tile instead of tiling /
-            // 边框吞掉整张贴图时，uGUI 用单块拉伸而非平铺
-            bool degenerate = hasBorder && (tileW <= 0f || tileH <= 0f);
-            // The STANDALONE (borderless) path computes its UVs inline as r.width / tileW, and
-            // AddTiled divides by tileW too. A non-positive or non-finite tile size therefore
-            // yields Inf/NaN UVs even though the drop's own rect is perfectly finite — the finite
-            // guard above cannot catch it, because the poison is introduced here, not in the rect.
-            // A sprite small enough (or ppu-large enough) to hit this is unusual, but the ghost
-            // sprite is a user-replaceable file, so it is reachable. Floor it once, here, so every
-            // consumer of tileW/tileH below is safe.
-            // **独立**（无边框）路径的内联 UV 按 r.width / tileW 计算，AddTiled 也除以 tileW。
-            // 故非正或非有限的平铺尺寸会产出 Inf/NaN UV，**尽管**雨滴矩形本身完全有限——上方的
-            // 有限守卫抓不到它，因为毒是在这里产生的、不在矩形里。够小（或 ppu 够大）的精灵才会
-            // 触发，但这不寻常；鬼雨精灵是**用户可替换**的文件，故确实可达。在此一次性兜住，
-            // 使下方每个 tileW/tileH 的使用者都安全。
-            if (!RainLayer.IsFinite(tileW) || tileW <= 0f) tileW = tr.width > 0f ? tr.width : 1f;
-            if (!RainLayer.IsFinite(tileH) || tileH <= 0f) tileH = tr.height > 0f ? tr.height : 1f;
-            bool standalone = !hasBorder && RainLayer.IsStandaloneRect(Sprite);
+            float tileW = tileBudget.TileWidth, tileH = tileBudget.TileHeight;
+            Vector4 inset = tileBudget.Border;
             RainSystem rainSystem = System;
             List<int> activeKeys = rainSystem != null ? rainSystem.ActiveKeys : null;
             if (activeKeys == null) return;
@@ -1313,39 +1441,36 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                     Color c = rain.mainColor;
                     c.a *= rain.alpha;
                     VertexHelper target = vh;
-                    bool fadeEntry = rain.entryFadePx > 0f && RainLayer.IsFinite(rain.entryFadePx)
-                        && RainLayer.IsFinite(rain.dNear) && RainLayer.IsFinite(rain.dFar)
-                        && rain.dFar - rain.dNear > 0.0001f;
+                    int first = rain.TrackRotation == 0f ? 0 : vh.currentVertCount;
+                    bool fadeEntry = KvRainEntryFade.HasEntry(rain);
                     if (fadeEntry)
                     {
                         if (entryFade == null) entryFade = new KvRainEntryFade();
                         entryFade.Scratch.Clear();
                         target = entryFade.Scratch;
                     }
-                    if (hasBorder && !degenerate)
+                    bool horizontal = rain.direction == 2 || rain.direction == 3;
+                    bool reversed = rain.direction == 1 || rain.direction == 2;
+                    bool dotted = rain.HasDottedTrail;
+                    var dots = dotted ? new RainDotPattern(rain, horizontal ? r.width : r.height) : default;
+                    int count = dotted ? dots.Count : 1;
+                    for (int i = 0; i < count; i++)
                     {
-                        DrawTiledWithBorder(target, r, c, border.x * ppuScale, border.z * ppuScale, border.y * ppuScale, border.w * ppuScale,
-                            tileW, tileH, oL, iL, iR, oR, oB, iB, iT, oT);
+                        Rect body = dotted ? dots.Segment(r, i, horizontal, reversed, out _, out _) : r;
+                        if (tileBudget.Bordered && !tileBudget.Single)
+                            DrawTiledWithBorder(target, body, c, inset.x, inset.z, inset.y, inset.w,
+                                tileW, tileH, oL, iL, iR, oR, oB, iB, iT, oT);
+                        else if (tileBudget.Bordered)
+                            RainLayer.AddQuad(target, body.xMin, body.xMax, body.yMin, body.yMax, oL, oR, oB, oT, c, c);
+                        else if (tileBudget.Single)
+                            RainLayer.AddQuad(target, body.xMin, body.xMax, body.yMin, body.yMax,
+                                0f, body.width / tileW, 0f, body.height / tileH, c, c);
+                        else
+                            AddTiled(target, body, tr, tw, th, tileW, tileH, c);
                     }
-                    else if (hasBorder)
-                    {
-                        RainLayer.AddQuad(target, r.xMin, r.xMax, r.yMin, r.yMax, oL, oR, oB, oT, c, c);
-                    }
-                    else if (standalone)
-                    {
-                        // UV anchored bottom-left, tiling per tile size — matches the old tiled Image /
-                        // UV 锚定左下，按贴图尺寸平铺——与旧平铺 Image 一致
-                        RainLayer.AddQuad(target, r.xMin, r.xMax, r.yMin, r.yMax,
-                            0f, r.width / tileW, 0f, r.height / tileH, c, c);
-                    }
-                    else
-                    {
-                        // Packed borderless sprite: per-tile quads keep UVs inside the sprite rect
-                        // (no atlas bleed, no Repeat needed) / 打包无边框贴图：逐平铺四边形把
-                        // UV 限制在贴图矩形内（不越界采样图集，也无需 Repeat）
-                        AddTiled(target, r, tr, tw, th, tileW, tileH, c);
-                    }
-                    if (fadeEntry && !entryFade.Append(vh, rain))
+                    bool complete = !fadeEntry || entryFade.Append(vh, rain);
+                    if (rain.TrackRotation != 0f) RainLayer.RotateTrackVertices(vh, first, rain);
+                    if (!complete)
                     {
                         if (!warnedVertexBudget)
                         {
@@ -1371,16 +1496,8 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             float bx, float bz, float by, float bw, float tileW, float tileH,
             float oL, float iL, float iR, float oR, float oB, float iB, float iT, float oT)
         {
-            float cbx = bx + bz;
-            float cby = by + bw;
-            bool squeezeX = cbx > 0f && r.width <= cbx;
-            bool squeezeY = cby > 0f && r.height <= cby;
-            float xMin = squeezeX ? r.width * (bx / cbx) : bx;
-            float yMin = squeezeY ? r.height * (by / cby) : by;
-            float xMax = squeezeX ? xMin : r.width - bz;
-            float yMax = squeezeY ? yMin : r.height - bw;
-            long nTilesW = (long)Mathf.Ceil((xMax - xMin) / tileW);
-            long nTilesH = (long)Mathf.Ceil((yMax - yMin) / tileH);
+            int nTilesW = BorderTiles(r.width, bx, bz, tileW, out float xMin, out float xMax);
+            int nTilesH = BorderTiles(r.height, by, bw, tileH, out float yMin, out float yMax);
             // A user-replaceable ghost sprite and a large custom node can otherwise turn one drop
             // into an unbounded nested tile loop. The border path historically had no cap at all;
             // fail soft to one stretched quad when the requested tile count is pathological. This
@@ -1398,12 +1515,12 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             float px = r.xMin, py = r.yMin;
 
             // Center tiles / 中心平铺
-            for (long j = 0; nTilesW > 0 && j < nTilesH; j++)
+            for (int j = 0; nTilesW > 0 && j < nTilesH; j++)
             {
                 float y1 = yMin + j * tileH, y2 = y1 + tileH;
                 float vClip = iT;
                 if (y2 > yMax) { vClip = iB + (iT - iB) * (yMax - y1) / (y2 - y1); y2 = yMax; }
-                for (long i = 0; i < nTilesW; i++)
+                for (int i = 0; i < nTilesW; i++)
                 {
                     float x1 = xMin + i * tileW, x2 = x1 + tileW;
                     float uClip = iR;
@@ -1413,7 +1530,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             }
             // Left and right border columns, tiled vertically from the inner band / 左右边框列，
             // 取样内侧带纵向平铺
-            for (long j = 0; j < nTilesH; j++)
+            for (int j = 0; j < nTilesH; j++)
             {
                 float y1 = yMin + j * tileH, y2 = y1 + tileH;
                 float vClip = iT;
@@ -1423,7 +1540,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             }
             // Bottom and top border rows, tiled horizontally from the inner band / 上下边框行，
             // 取样内侧带横向平铺
-            for (long i = 0; i < nTilesW; i++)
+            for (int i = 0; i < nTilesW; i++)
             {
                 float x1 = xMin + i * tileW, x2 = x1 + tileW;
                 float uClip = iR;
@@ -1442,33 +1559,27 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         {
             float u0 = tr.x / texW, u1 = tr.xMax / texW;
             float v0 = tr.y / texH, v1 = tr.yMax / texH;
-            // These loops advance by tileW/tileH, so a non-positive or non-finite step would spin
-            // forever (adding 4 vertices per iteration until the process dies). Callers reject
-            // non-finite rects, but a zero/sprite-scale-degenerate tile size is reachable on its
-            // own, so bound the iteration count explicitly rather than trusting the geometry.
-            // 这些循环按 tileW/tileH 前进，故步长非正或非有限就会**永远**自旋（每次迭代加 4 个
-            // 顶点直到进程死）。调用方已拒绝非有限矩形，但步长为零/因精灵缩放退化是可以单独发生
-            // 的，故显式限制迭代次数而不是信任几何。
+            // Count in rect-local coordinates. Translating a drop must not change how many
+            // tiles it requests or accumulate rounding error across a row of 256 tiles.
             if (!RainLayer.IsFinite(tileW) || tileW <= 0f) tileW = r.width > 0f ? r.width : 1f;
             if (!RainLayer.IsFinite(tileH) || tileH <= 0f) tileH = r.height > 0f ? r.height : 1f;
-            float x = r.xMin;
-            for (int tx = 0; x < r.xMax - 0.01f && tx < MaxAtlasTilesPerAxis; tx++)
+            int nx = AtlasTiles(r.width, tileW), ny = AtlasTiles(r.height, tileH);
+            for (int tx = 0; tx < nx; tx++)
             {
-                float wTile = Mathf.Min(tileW, r.xMax - x);
+                float localX = tx * tileW;
+                float x0 = r.xMin + localX;
+                float x1 = r.xMin + Mathf.Min(r.width, (tx + 1) * tileW);
+                float wTile = Mathf.Min(tileW, r.width - localX);
                 float uu1 = u0 + (u1 - u0) * (wTile / tileW);
-                float y = r.yMin;
-                for (int ty = 0; y < r.yMax - 0.01f && ty < MaxAtlasTilesPerAxis; ty++)
+                for (int ty = 0; ty < ny; ty++)
                 {
-                    float hTile = Mathf.Min(tileH, r.yMax - y);
+                    float localY = ty * tileH;
+                    float y0 = r.yMin + localY;
+                    float y1 = r.yMin + Mathf.Min(r.height, (ty + 1) * tileH);
+                    float hTile = Mathf.Min(tileH, r.height - localY);
                     float vv1 = v0 + (v1 - v0) * (hTile / tileH);
-                    RainLayer.AddQuad(vh, x, x + wTile, y, y + hTile, u0, uu1, v0, vv1, c, c);
-                    // Advance by the (possibly clipped) tile size, exactly as before — using the
-                    // full tile size here would skip pixels on the clipped edge tile.
-                    // 按（可能被裁剪的）平铺尺寸前进，与此前完全一致——用完整尺寸会在被裁剪的
-                    // 边缘块上跳过像素。
-                    y += hTile;
+                    RainLayer.AddQuad(vh, x0, x1, y0, y1, u0, uu1, v0, vv1, c, c);
                 }
-                x += wTile;
             }
         }
     }

@@ -418,17 +418,28 @@ namespace JipperKeyViewer.KeyViewer
 
         private static bool RecordFixedPressCount(ProfileData data, int slot, out int count)
         {
+            data.RestoreFixedLayoutTotal();
+            bool reachingLimit = data.TotalCount >= int.MaxValue - 1;
+            if (reachingLimit && (data.TotalCount != int.MaxValue || !data.FixedUnslottedCountAtLimit.HasValue))
+                data.FixedUnslottedCountAtLimit = data.FixedUnslottedCount(data.FixedSlotSum());
             data.TotalCount = IncrementPressCount(data.TotalCount);
             count = 0;
             // 108K slots overlap the main and foot counts of the smaller layouts.
             // 108K 槽位与常规布局的主键及脚键计数重叠。
             int[] counts = data.Count;
-            if (data.KeyViewerStyle == KeyviewerStyle.Full108 || counts == null || (uint)slot >= (uint)counts.Length)
-                return false;
-            count = IncrementPressCount(counts[slot]);
-            if (count == counts[slot]) return false;
-            counts[slot] = count;
-            return true;
+            if (data.KeyViewerStyle != KeyviewerStyle.Full108 && counts != null && (uint)slot < (uint)counts.Length)
+            {
+                count = IncrementPressCount(counts[slot]);
+                if (count != counts[slot])
+                {
+                    counts[slot] = count;
+                    return true;
+                }
+                return false; // A capped fixed slot is still a slot; it contributes no 108K history.
+            }
+            if (reachingLimit)
+                data.FixedUnslottedCountAtLimit = IncrementPressCount(data.FixedUnslottedCountAtLimit.Value);
+            return false;
         }
 
         /// <summary>
@@ -453,14 +464,14 @@ namespace JipperKeyViewer.KeyViewer
                 // 全局总数。
                 foreach (Key k in StatKeys(1))
                 {
-                    int kps = CustomGroupKps(k.CustomNode.GroupId ?? "", elapsedMilliseconds);
+                    int kps = CustomGroupKps(k.CustomNode.StatGroupId, elapsedMilliseconds);
                     if (k.LastShownStatKps == kps) continue;
                     k.LastShownStatKps = kps;
                     SetKpsTotalDisplay(k, "KPS", FormatStatNumber(kps, k.CustomNode));
                 }
                 foreach (Key k in StatKeys(2))
                 {
-                    long total = CustomGroupTotal(k.CustomNode.GroupId ?? "");
+                    long total = CustomGroupTotal(k.CustomNode.StatGroupId);
                     if (k.LastShownTotal == total) continue;
                     k.LastShownTotal = total;
                     SetKpsTotalDisplay(k, "Total", FormatStatNumber(total, k.CustomNode));
@@ -535,9 +546,16 @@ namespace JipperKeyViewer.KeyViewer
             return list;
         }
 
-        /// <summary>
-        /// Per-key KPS: clean timestamps older than 1s and update display / 每键 KPS：清理超过 1 秒的时间戳并更新显示
-        /// </summary>
+        private void SetPerKeyKpsMode(bool enabled, long elapsedMilliseconds)
+        {
+            Settings.Data.EnablePerKeyKps = enabled;
+            // Samples are not polled while hidden. Keep only the ones still in the live window.
+            _hasKeyPressActivity = enabled;
+            if (enabled) ProcessPerKeyKpsInUpdate(elapsedMilliseconds);
+            RefreshAllCountDisplay();
+        }
+
+        /// <summary>Expire per-key samples older than one second and refresh the displayed rates.</summary>
         private void ProcessPerKeyKpsInUpdate(long elapsedMilliseconds)
         {
             if (!_hasKeyPressActivity) return;

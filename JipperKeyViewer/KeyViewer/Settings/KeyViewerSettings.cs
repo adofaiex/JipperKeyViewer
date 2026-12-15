@@ -85,6 +85,33 @@ namespace JipperKeyViewer.KeyViewer.Settings
 
         public int[] Count = new int[KeyViewer.MaxKeySlots];
         public int TotalCount;
+        // While FreeMake displays a total derived from its nodes, retain the fixed layout
+        // accumulator (108K presses cannot be reconstructed from the per-key array).
+        public int? FixedLayoutTotalBeforeCustom;
+        // Below the display limit Total - sum(slots) already contains the 108K history.
+        // At the limit retain that component separately so a later slot edit can recover it.
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public int? FixedUnslottedCountAtLimit;
+
+        internal long FixedSlotSum()
+        {
+            long sum = 0;
+            if (Count != null)
+                foreach (int count in Count) sum += Math.Max(0, count);
+            return sum;
+        }
+
+        internal int FixedUnslottedCount(long slotSum)
+            => FixedUnslottedCountAtLimit.HasValue && TotalCount == int.MaxValue
+                ? Math.Max(0, FixedUnslottedCountAtLimit.Value)
+                : (int)Math.Max(0L, (long)TotalCount - slotSum);
+
+        internal void RestoreFixedLayoutTotal()
+        {
+            if (!FixedLayoutTotalBeforeCustom.HasValue) return;
+            TotalCount = FixedLayoutTotalBeforeCustom.Value;
+            FixedLayoutTotalBeforeCustom = null;
+        }
         /// <summary>Per-profile schema marker used to make migrations idempotent across a crash.
         /// Older files default to 0; normal saves advance it to the current meta version. /
         /// 单 Profile 架构标记，用于让迁移在崩溃后仍可幂等恢复。旧文件默认为 0，正常保存时
@@ -433,6 +460,13 @@ namespace JipperKeyViewer.KeyViewer.Settings
         [JsonProperty("LayerGroups")] public FmLayerGroup[] LayerGroupsData = new FmLayerGroup[0];
         public int CustomNodeNextId = 1;
         public int LayerGroupNextId = 1;
+        internal string AllocateLayerGroupId()
+        {
+            string id;
+            do { id = "g" + (LayerGroupNextId++).ToString(CultureInfo.InvariantCulture); }
+            while (LayerGroups.Exists(g => g.Id == id));
+            return id;
+        }
 
         [System.NonSerialized] private List<FmNode> _customNodes;
         [System.NonSerialized] private List<FmLayerGroup> _layerGroups;
@@ -565,9 +599,29 @@ namespace JipperKeyViewer.KeyViewer.Settings
 
         internal void SyncArraysFromLists(Action<string> warn)
         {
+            if (KeyViewerStyle == KeyviewerStyle.Custom && !FixedLayoutTotalBeforeCustom.HasValue)
+            {
+                // Older FreeMake files stored their node total in TotalCount. Only the fixed
+                // per-key counts are recoverable; never transfer the FreeMake total to 108K.
+                long total = 0;
+                if (Count != null)
+                    for (int i = 0; i < Math.Min(Count.Length, KeyViewer.MaxKeySlots); i++)
+                        total += Math.Max(0, Count[i]);
+                FixedLayoutTotalBeforeCustom = (int)Math.Min(int.MaxValue, total);
+            }
             ImportLegacyCarriers(warn);
             _customNodes = MaterializeNodes(CustomNodesData);
             _layerGroups = MaterializeGroups(LayerGroupsData);
+            // A named empty group was already a valid saved editor state before KeepWhenEmpty
+            // existed. Don't discard it just because the user hadn't assigned a node yet.
+            if (_layerGroups.Count > 0)
+            {
+                var used = new HashSet<string>(StringComparer.Ordinal);
+                foreach (FmNode node in _customNodes)
+                    if (!string.IsNullOrEmpty(node.GroupId)) used.Add(node.GroupId);
+                foreach (FmLayerGroup group in _layerGroups)
+                    if (!string.IsNullOrEmpty(group.Id) && !used.Contains(group.Id)) group.KeepWhenEmpty = true;
+            }
             // Gate the legacy repair on the profile's OWN version stamp rather than on a value
             // heuristic. The heuristic could only ever be a guess — a user who genuinely wants
             // "no label, no glow" produces opacity 0 + scale 0.5 + GlowSize 0, which is exactly the
@@ -896,6 +950,8 @@ namespace JipperKeyViewer.KeyViewer.Settings
             node.RainGlowFollowBody = true;
             node.RainGlowRange = 20f;
             node.RainGlowOpacity = 0.7f;
+            node.DmNoteCounterOutsideAlign = "top";
+            node.DmNoteCounterOutsideGap = 5f;
             // 1.7.3: blur defaults stay OFF / at the global value. RainBlurLevel 0 means "follow the
             // global setting" — NOT "no blur" — so an old profile keeps exactly the global behaviour
             // it already had, and a 1.7.3 node created by hand inherits the global rain blur.
@@ -1375,6 +1431,16 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public int NodeType;
         public int Id;
         public string KeyBind = "";
+        [NonSerialized] private FmKeyBinding parsedBinding;
+        internal FmKeyBinding Binding
+        {
+            get
+            {
+                if (parsedBinding == null || parsedBinding.Source != KeyBind)
+                    parsedBinding = new FmKeyBinding(this);
+                return parsedBinding;
+            }
+        }
         public string GhostKey = "";
         public string CustomText = "";
         public string PressedText = "";
@@ -1390,6 +1456,8 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public bool Unselectable;
         public float Opacity = 1f;
         public string ImagePath = "";
+        // A DmNote ::before glyph sits on a normal key face. It does not replace the node.
+        public string DmNoteIconPath;
         // Video source for an image node. A non-empty VideoPath that points at a playable file makes
         // the node render a looping VideoPlayer into a RenderTexture INSTEAD of the PNG — the node
         // stays NodeType 3, so binding/counting/press/opacity/rain/layering all keep working. A
@@ -1409,6 +1477,20 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public float[] ImageGradientBottomLeft;
         public float[] ImageGradientBottomRight;
         public bool UseCustomColor;
+        public bool DmNoteIdleTransparent;
+        public bool DmNoteActiveTransparent;
+        public bool DmNoteCounterOutside;
+        public string DmNoteCounterOutsideAlign = "top";
+        public float DmNoteCounterOutsideGap = 5f;
+        internal bool IsDmNoteTransparent(bool pressed) => pressed ? DmNoteActiveTransparent : DmNoteIdleTransparent;
+        internal bool IsDmNoteCounterTransparent(bool pressed)
+            => IsDmNoteTransparent(pressed) && !DmNoteCounterOutside;
+
+        internal Color ApplyDmNoteTransparency(Color color, bool pressed)
+        {
+            if (IsDmNoteTransparent(pressed)) color.a = 0f;
+            return color;
+        }
         public float[] Bg;
         public float[] BgPressed;
         public float[] Outline;
@@ -1453,6 +1535,65 @@ namespace JipperKeyViewer.KeyViewer.Settings
         // idle gradient stays in place while held. / 可选垂直背景渐变；按下色独立选择，
         // 未启用时按住仍沿用常态渐变。
         public bool UseBackgroundGradient;
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)] public FmGradientPaint BackgroundGradientPaint, BackgroundGradientPaintPressed;
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)] public FmGradientPaint OutlineGradientPaint, OutlineGradientPaintPressed;
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)] public FmGradientPaint TextGradientPaint, TextGradientPaintPressed;
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)] public FmGradientPaint CountTextGradientPaint, CountTextGradientPaintPressed;
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)] public FmGradientPaint RainGradientPaint;
+
+        public FmGradientPaint GetRainGradientPaint()
+            => UseCustomRainColor && RainGradientPaint?.MatchesEndpoints(RainColorTop, RainColorBottom) == true
+                ? RainGradientPaint : null;
+
+        internal FmGradientPaint GetShapeGradientPaint(bool outline, bool pressed)
+        {
+            if (outline)
+            {
+                if (!UseOutlineGradient) return null;
+                return pressed && UsePressedOutlineGradient
+                    ? Bound(OutlineGradientPaintPressed, OutlineGradientTopPressed, OutlineGradientBottomPressed)
+                    : Bound(OutlineGradientPaint, OutlineGradientTop, OutlineGradientBottom);
+            }
+            if (!UseBackgroundGradient) return null;
+            return pressed && UsePressedBackgroundGradient
+                ? Bound(BackgroundGradientPaintPressed, BackgroundGradientTopPressed, BackgroundGradientBottomPressed)
+                : Bound(BackgroundGradientPaint, BackgroundGradientTop, BackgroundGradientBottom);
+        }
+
+        internal FmGradientPaint GetTextGradientPaint(bool count, bool pressed)
+        {
+            if (count)
+            {
+                if (!UseCountTextGradient || UseCountTextCornerGradient) return null;
+                return pressed && UsePressedCountTextGradient
+                    ? Bound(CountTextGradientPaintPressed, CountTextGradientLeftPressed, CountTextGradientRightPressed)
+                    : Bound(CountTextGradientPaint, CountTextGradientLeft, CountTextGradientRight);
+            }
+            if (!UseTextGradient || UseTextCornerGradient) return null;
+            return pressed && UsePressedTextGradient
+                ? Bound(TextGradientPaintPressed, TextGradientLeftPressed, TextGradientRightPressed)
+                : Bound(TextGradientPaint, TextGradientLeft, TextGradientRight);
+        }
+
+        private static FmGradientPaint Bound(FmGradientPaint paint, float[] first, float[] last)
+            => paint != null && paint.MatchesEndpoints(first, last) ? paint : null;
+
+        internal void SanitizeGradientPaints()
+        {
+            void Validate(ref FmGradientPaint paint)
+            {
+                if (paint != null && !paint.IsWellFormed()) paint = null;
+            }
+            Validate(ref BackgroundGradientPaint);
+            Validate(ref BackgroundGradientPaintPressed);
+            Validate(ref OutlineGradientPaint);
+            Validate(ref OutlineGradientPaintPressed);
+            Validate(ref TextGradientPaint);
+            Validate(ref TextGradientPaintPressed);
+            Validate(ref CountTextGradientPaint);
+            Validate(ref CountTextGradientPaintPressed);
+            Validate(ref RainGradientPaint);
+        }
         public float[] BackgroundGradientTop;
         public float[] BackgroundGradientBottom;
         public bool UsePressedBackgroundGradient;
@@ -1627,6 +1768,13 @@ namespace JipperKeyViewer.KeyViewer.Settings
         // / 节点级 KPS/Total 文本布局：未开启 UseCustomStatLayout 时跟随全局的居中/堆叠/
         // 隐藏标签开关。node.HideLabel 兼作「仅数值」开关。
         public bool UseCustomStatLayout;
+        // DmNote layer groups organize visuals; its KPS/Total always cover the selected tab.
+        public bool StatCountsWholeLayout;
+        [JsonIgnore] internal string StatGroupId => StatCountsWholeLayout ? "" : GroupId ?? "";
+        // Imported elements rotate their text, face and track together. Old FreeMake layouts
+        // keep independent rotations for the face and its contents.
+        public bool UseDmNoteLayout;
+        public bool ReverseRainTravel;
         public bool StatCentered;
         public bool StatStacked;
         // Per-node rain shadow/outline overrides: off → the selected row's settings apply (ghost
@@ -1657,6 +1805,7 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public bool RainGlowEnabled;
         public bool RainGlowFollowBody = true;
         public float[] RainGlowColor;
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)] public float[] RainGlowColorTop;
         public float RainGlowRange = 20f;
         public float RainGlowOpacity = 0.7f;
         // Per-node GHOST rain shape/offset params: off → ghost shares the node's normal rain
@@ -1835,6 +1984,7 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public string Id = "";
         public string Name = "";
         public bool Visible = true;
+        public bool KeepWhenEmpty;
     }
 
     /// <summary>

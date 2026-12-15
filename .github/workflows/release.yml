@@ -5,6 +5,7 @@ on:
     tags:
       - '[0-9]*'
       - 'v[0-9]*'
+      - 'V[0-9]*'
   workflow_dispatch:
     inputs:
       version:
@@ -29,6 +30,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Verify release source
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+        run: ./tools/Confirm-ReleaseTag.ps1 -Tag $env:RELEASE_TAG -AllowMissing:($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')
 
       - name: Checkout game DLLs
         uses: actions/checkout@v6
@@ -109,11 +116,18 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path dist\JipperKeyViewer\* -DestinationPath dist\JipperKeyViewer.zip
 
+      - name: Pin release tag before publishing
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+        run: ./tools/Confirm-ReleaseTag.ps1 -Tag $env:RELEASE_TAG -CreateIfMissing:($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')
+
       - name: Create GitHub Release (manual dispatch)
         if: steps.body.outputs.has_body == '1'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           body_path: dist/release-body.md
           prerelease: ${{ steps.ver.outputs.is_prerelease == 'true' }}
           files: |
@@ -126,6 +140,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           prerelease: ${{ steps.ver.outputs.is_prerelease == 'true' }}
           body: |

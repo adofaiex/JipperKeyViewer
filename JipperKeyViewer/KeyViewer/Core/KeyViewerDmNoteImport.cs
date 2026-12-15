@@ -25,8 +25,8 @@ namespace JipperKeyViewer.KeyViewer
         private const string DmNotePresetDirectoryName = "DmNotePresets";
         /// <summary>Hard cap on imported elements. A 64 MB JSON can describe hundreds of thousands
         /// of nodes; each FmNode carries several float[4] arrays, so the parse would spike the Mono
-        /// heap long before EnsureCustomNodes trims the list back to 112. / 导入元素数硬上限：64MB
-        /// JSON 可能描述数十万个节点，每个节点还带多个颜色数组，会在裁剪前就把 Mono 堆打爆。</summary>
+        /// heap before the per-group layout is built. / 在分组前限制总元素数，避免一个 64MB
+        /// 预设在解析时创建数十万个节点及其颜色数组。</summary>
         private const int MaxDmNoteElements = 4096;
 
         /// <summary>Deduplicated warning collector: a preset with 10 000 unsupported panels used to
@@ -49,11 +49,14 @@ namespace JipperKeyViewer.KeyViewer
         internal sealed class DmNoteImportDocument
         {
             public readonly List<FmNode> Nodes = new List<FmNode>();
+            public readonly List<FmLayerGroup> Groups = new List<FmLayerGroup>();
             public readonly DmNoteWarnings Warnings = new DmNoteWarnings();
-            public int SeenElements;
             public string Tab = "default";
             public bool NoteEnabled = true;
             public float NoteSpeed;
+            public float NoteEntryFade;
+            public float NoteExitFade;
+            public bool NoteReverse;
             /// <summary>noteSettings.trackHeight — how far a note travels, in the preset's own
             /// units. It is the rain HEIGHT: every per-node noteHeight in the real preset is null,
             /// so nothing carried it and the imported layout silently used the global default
@@ -63,27 +66,15 @@ namespace JipperKeyViewer.KeyViewer
             /// 静默改用全局默认值。预设几何（60px 键、同网格的 dx/dy）同单位，故按 1:1 映射。
             /// </summary>
             public float NoteTrackHeight;
-            /// <summary>Height of the first key element, needed to place the track origin. /
-            /// 首个按键元素的高度，用于定位轨道原点。</summary>
-            public float FirstKeyHeight;
-            /// <summary>Y of the topmost visible key — Quartz's topMostY, the track origin when a
-            /// node sets noteAutoYCorrection. / 最上方可见按键的 Y，即 Quartz 的 topMostY。</summary>
-            public float TopMostKeyY = float.MaxValue;
-            public float FirstKeyY;
+            public readonly Dictionary<FmNode, string> IconClasses = new Dictionary<FmNode, string>();
 
-
-
-            /// <summary>Companion stylesheet, already parsed. Null when the preset has none and the
-            /// loader found no sibling .css. / 伴随样式表（已解析）；预设没有且找不到同名 .css 时为 null。</summary>
+            /// <summary>Parsed companion or embedded stylesheet; empty when neither was supplied.</summary>
             public DmNoteCssTheme CssTheme = new DmNoteCssTheme();
             public bool UseCustomCss = true;
-            /// <summary>Which stylesheet answered: sibling / folder / embedded / ambiguous.
-            /// 样式表来源：同名兄弟 / 目录唯一 / 内嵌 / 有歧义。</summary>
+            public bool HasStylesheet;
+            /// <summary>Current-tab override, a companion filename, or the embedded global sheet.</summary>
             public string CssSource = "embedded";
-            /// <summary>The preset ships DM Note JS plugins. They cannot run here, but the user
-            /// should be told rather than discovering a missing graph panel. / 预设带 JS 插件；无法
-            /// 运行，但应告知用户，而不是让图像面板凭空消失。</summary>
-            public bool HasJsPlugins;
+            public bool CustomJsEnabled;
         }
 
         /// <summary>Profile name free in BOTH the profile list and on disk. MakeUniqueProfileName
@@ -160,27 +151,14 @@ namespace JipperKeyViewer.KeyViewer
                     return false;
                 }
 
-                // Report what the stylesheet did and did not carry, BEFORE the profile is written:
-                // a theme that looks wrong after the fact is otherwise indistinguishable from the
-                // import having failed. The glyphs are extracted here so the user has something to
-                // convert even if they later decide to delete the profile.
-                // 在写 Profile **之前**说明样式表带了什么、没带什么：事后主题看起来不对时，
-                // 无法与「导入失败」区分。图标在此提取，即使用户随后删掉 Profile 也还有东西可转。
-                if (document.UseCustomCss && document.CssTheme.HasAny)
-                {
-                    document.Warnings.Add(I18n.Tr("dmnote_css_applied") + " (" + document.CssSource + ")");
-                    document.Warnings.Add(I18n.Tr("dmnote_css_unsupported"));
-                    List<string> iconNotes = DmNoteCssMapping.ExtractIcons(document.CssTheme, filePath,
-                        Path.Combine(Loader.ResolveModPath(), "CustomImages"));
-                    foreach (string note in iconNotes) document.Warnings.Add(I18n.Tr("dmnote_css_icons"));
-                    // The embedded kps.js plugin builds a graph panel DmNote renders and this mod
-                    // cannot; say so rather than letting the panel simply be missing.
-                    // 内嵌的 kps.js 插件会构建 DmNote 渲染、本 Mod 无法渲染的图像面板；
-                    // 明确说明，而不是让面板凭空消失。
-                    if (document.HasJsPlugins) document.Warnings.Add(I18n.Tr("dmnote_js_plugins"));
-                }
-
+                // No staging or publication is allowed until the outgoing document can be saved.
                 SaveCurrentProfile();
+                using var transaction = new PackageImportTransaction();
+                if (document.HasStylesheet)
+                    document.Warnings.Add(I18n.Tr("dmnote_css_applied") + " " + document.CssSource);
+                if (document.UseCustomCss && document.CssTheme.HasAny)
+                    StageDmNoteIcons(document, transaction);
+                if (document.CustomJsEnabled) document.Warnings.Add(I18n.Tr("dmnote_js_plugins"));
                 ProfileData imported = JsonConvert.DeserializeObject<ProfileData>(
                     JsonConvert.SerializeObject(Settings.Data, ProfileData.ProfileSerializer),
                     ProfileData.ProfileSerializer);
@@ -189,97 +167,40 @@ namespace JipperKeyViewer.KeyViewer
                 string baseName = Path.GetFileNameWithoutExtension(filePath);
                 if (string.IsNullOrWhiteSpace(baseName)) baseName = "DmNote";
                 string profileName = MakeUniqueDmNoteProfileName(baseName);
-                string groupId = "g1";
                 imported.KeyViewerStyle = KeyviewerStyle.Custom;
                 imported.EnableRainEffect = document.NoteEnabled;
-                // Only trackHeight is mapped, and only because it is a LENGTH in the preset's own
-                // unit (the same grid as the 60px keys and their dx/dy).
-                // `noteSettings.speed` is deliberately NOT mapped. It is DM Note's own speed unit
-                // and has no relation to RainSpeed, whose fall time is RainHeight * 300 / RainSpeed
-                // in this mod — feeding 500 straight in made the imported rain several times faster
-                // than the layout it was imported into. It was also written to ALL THREE rows at
-                // once, which silently destroyed the per-row speed spread the profile was using.
-                // A units-correct conversion needs DM Note's speed scale, which is not derivable
-                // from the preset; the profile's own per-row speeds are left intact until it is.
-                // 只映射 trackHeight，且仅因为它是预设自身单位下的**长度**（与 60px 键及其 dx/dy 同一
-                // 网格）。`noteSettings.speed` **刻意不映射**：它是 DM Note 自己的速度单位，与
-                // RainSpeed 毫无关系——后者在本 Mod 里的下落时间是 RainHeight * 300 / RainSpeed，
-                // 把 500 直接灌进去会让导入后的雨滴比它被导入的那个布局快好几倍。而且它是**同时写入
-                // 三排**的，会静默抹掉配置原本逐排不同的速度差。单位换算需要 DM Note 的速度标度，
-                // 那无法从预设本身推出；在拿到之前保留配置自己的逐排速度。
-                if (document.NoteTrackHeight > 0f)
-                {
-                    float h = Mathf.Clamp(document.NoteTrackHeight, 1f, 2000f);
-                    imported.RainHeightRow1 = imported.RainHeightRow2 = imported.RainHeightRow3 = h;
-                    imported.GhostRainHeightRow1 = imported.GhostRainHeightRow2 = imported.GhostRainHeightRow3 = h;
-                    // A DM Note tab has ONE note track: one origin, one length. Jipper's three rain
-                    // rows are a stagger *within* that track, so their start Y has to be derived
-                    // from the imported length — inheriting the cloned profile's offsets imported
-                    // the previous layout's row geometry wholesale. The clone came from a layout
-                    // whose rows started -223/-169/-115, which are offsets tuned for a 200px track;
-                    // replayed against a 150px one they stagger the rain outside the note's own
-                    // travel, and the middle row is the most visible of the three.
-                    // So spread the three rows evenly along the imported track: row 1 at the top,
-                    // row 3 at the bottom, and the per-row RainOffsetY still applies on top.
-                    // 故把三排沿导入轨道均匀分布：第 1 排在顶、第 3 排在底，逐排 RainOffsetY 仍叠加
-                    // 在其上。
-                    // Quartz resolves the track origin the same way this mod has to
-                    // (modules/KeyViewer/KeyViewerOverlay.DmNoteParsing.cs):
-                    //     spec.TrackBottomY = (spec.NoteAutoYCorrection ? topMostY : spec.Y) + spec.NoteOffsetY
-                    // Every node in a real preset carries noteAutoYCorrection: true, so the origin
-                    // is the TOPMOST key in the layout rather than each node's own Y — that is what
-                    // "all the drops are produced above the first row" means. This mod places the
-                    // drop's top at
-                    //     keyCentre - keyH/2 + RainStartY + RainContainerHeight(275) + travel
-                    // so for travel=0 to land on that line:
-                    //     RainStartY = topMostY - keyY + keyH/2 - 275
-                    // All three rows share it because there is one origin. A previous revision used
-                    // a flat -275, exactly half a key height too low, which is the vertical offset
-                    // the import kept being blamed for. 真实预设每个节点都带 noteAutoYCorrection:
-                    // true，故原点是布局中最上方的按键——这正是「雨滴统一在第一排按键上方生成」，
-                    // 需 RainStartY = topMostY - keyY + 键高/2 - 275，三排共用。
-                    if (document.FirstKeyHeight > 0f)
-                    {
-                        float startY = document.TopMostKeyY - document.FirstKeyY
-                            + document.FirstKeyHeight * 0.5f - 275f;
-                        imported.RainStartYRow1 = imported.RainStartYRow2 = imported.RainStartYRow3 = startY;
-                        imported.GhostRainStartYRow1 = startY;
-                        imported.GhostRainStartYRow2 = startY;
-                        imported.GhostRainStartYRow3 = startY;
-                    }
-                }
-                // Fall TIME is what has to match, not either speed on its own. DM Note's own
-                // implementation (src/hooks/overlay/useNoteSystem.ts) expires a note after
-                //     (trackHeight * 1000) / speed        milliseconds
-                // and this mod's rain travels RainHeight * 300 / RainSpeed. Writing DM Note's
-                // `speed` straight into RainSpeed made the imported rain several times faster than
-                // the layout it landed in — 500 against a fall time the preset spent 300ms on.
-                // Equating the two with RainHeight == trackHeight gives RainSpeed = speed * 0.3.
-                // 下落**时长**要一致，而不是任一边的速度直接抄。DM Note 自身实现
-                // (useNoteSystem.ts) 在 (trackHeight * 1000) / speed 毫秒后回收音符，而本 Mod 的
-                // 雨滴走 RainHeight * 300 / RainSpeed。此前把 DM Note 的 `speed` 直接写进 RainSpeed，
-                // 使导入后的雨滴比落点布局快好几倍——500 对上预设原本 300ms 的下落。令
-                // RainHeight == trackHeight 解得 RainSpeed = speed * 0.3。
-                if (document.NoteSpeed > 0f)
-                {
-                    float s = Mathf.Clamp(document.NoteSpeed * 0.3f, 1f, 2000f);
-                    imported.RainSpeedRow1 = imported.RainSpeedRow2 = imported.RainSpeedRow3 = s;
-                    imported.GhostRainSpeedRow1 = imported.GhostRainSpeedRow2 = imported.GhostRainSpeedRow3 = s;
-                }
+                imported.EnableRainForRow1 = imported.EnableRainForRow2 = imported.EnableRainForRow3 = true;
+                // Use DmNote defaults for omitted fields in a single-tab export, not the
+                // arbitrary donor profile. Per-node overrides below preserve lengths up to 500px.
+                imported.RainEntryFadePx = Mathf.Min(document.NoteEntryFade, 200f);
+                imported.EnableRainGradient = document.NoteExitFade > 0f;
+                imported.EnableRainFade = false; // DM Note retains the released body until it leaves the track.
+                imported.RainFadePx = Mathf.Min(document.NoteExitFade, 200f);
+                float height = document.NoteTrackHeight;
+                imported.RainHeightRow1 = imported.RainHeightRow2 = imported.RainHeightRow3 = height;
+                imported.GhostRainHeightRow1 = imported.GhostRainHeightRow2 = imported.GhostRainHeightRow3 = height;
+                // DmNote stores px/s; the FreeMake motion model divides the stored speed by 300 per ms.
+                float speed = document.NoteSpeed * 0.3f;
+                imported.RainSpeedRow1 = imported.RainSpeedRow2 = imported.RainSpeedRow3 = speed;
+                imported.GhostRainSpeedRow1 = imported.GhostRainSpeedRow2 = imported.GhostRainSpeedRow3 = speed;
                 // A DmNote preset carries its own per-node counts, but the fixed-layout counter
                 // arrays belong to the profile we cloned from. Carrying them over would import an
                 // unrelated profile's Total/KPS history into the new layout. / 预设自带每节点计数，
                 // 但固定布局的计数数组属于被克隆的配置——继承过来会把无关配置的统计带进新布局。
                 imported.Count = new int[MaxKeySlots];
-                imported.TotalCount = 0;
+                imported.TotalCount = (int)Math.Min(int.MaxValue,
+                    document.Nodes.Where(ContributesCustomTotal).Sum(node => (long)node.Count));
+                imported.FixedLayoutTotalBeforeCustom = 0;
+                imported.FixedUnslottedCountAtLimit = null;
                 imported.CustomNodes = document.Nodes;
                 imported.CustomNodeNextId = document.Nodes.Max(n => n.Id) + 1;
-                imported.LayerGroups = new List<FmLayerGroup>
+                imported.LayerGroups = document.Groups;
+                imported.LayerGroupNextId = document.Groups.Count + 1;
+                if (!imported.EnablePressAnimation && document.Nodes.Any(n => n.UseCustomPressAnim && n.PressAnimScale != 1f))
                 {
-                    new FmLayerGroup { Id = groupId, Name = document.Tab, Visible = true }
-                };
-                foreach (FmNode node in imported.CustomNodes) node.GroupId = groupId;
-                imported.LayerGroupNextId = 2;
+                    imported.EnablePressAnimation = true;
+                    foreach (FmNode node in document.Nodes) node.PressAnimEnabled = node.UseCustomPressAnim;
+                }
                 // Stamp the constant, NOT the session's meta version. A newborn profile is by
                 // definition written in THIS build's shape; inside a migration-rollback window
                 // Settings.Version is deliberately held LOW (2..5, so a failed batch migration can
@@ -321,22 +242,24 @@ namespace JipperKeyViewer.KeyViewer
                 // Enter the rollback block only after publishing a file we own. A concurrent
                 // same-name file must survive a failed import.
                 Directory.CreateDirectory(ProfileDir);
-                WriteProfileText(profilePath, JsonConvert.SerializeObject(imported, ProfileData.ProfileSerializer),
-                    replaceExisting: false);
                 try
                 {
+                    transaction.CommitFiles();
+                    transaction.CommitProfile(profilePath, JsonConvert.SerializeObject(imported, ProfileData.ProfileSerializer));
                     ActivateImportedProfile(profileName);
                 }
                 catch
                 {
-                    try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+                    transaction.Rollback();
                     throw;
                 }
 
                 string warningText = document.Warnings.Count == 0
-                    ? "" : " " + string.Join("; ", document.Warnings.Items.Take(3));
-                message = string.Format(I18n.Tr("dmnote_import_success"), document.Nodes.Count, profileName)
-                    + warningText;
+                    ? "" : " " + string.Join("; ", document.Warnings.Items);
+                message = string.Format(I18n.Tr("dmnote_import_success"), document.Nodes.Count, profileName);
+                if (document.Nodes.Count(n => !n.Hidden) > MaxVisibleCustomKeySlots)
+                    message += " " + string.Format(I18n.Tr("dmnote_visible_slot_limit"), MaxVisibleCustomKeySlots);
+                message += warningText;
                 return true;
             }
             catch (Exception e)
@@ -347,8 +270,8 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
-        /// <summary>Parse the documented DmNote layout shape. Pure and side-effect free so the
-        /// Harness can exercise it without Unity scene state. / 解析 DmNote 布局格式；纯函数便于测试。</summary>
+        /// <summary>Parse one selected tab without mutating profiles or scene state. A preset
+        /// path enables read-only discovery of its companion CSS.</summary>
         internal static bool TryParseDmNoteJson(string json, out DmNoteImportDocument document, out string error,
             string presetPath = null)
         {
@@ -363,73 +286,39 @@ namespace JipperKeyViewer.KeyViewer
                 if (keyTable == null && statTable == null)
                     throw new FormatException("no keyPositions/statPositions object");
 
-                DmNoteImportDocument result = new DmNoteImportDocument
-                {
-                    Tab = SelectDmNoteTab(root, keyTable, statTable),
-                    NoteEnabled = ReadBool(root, "noteEffect", true),
-                    NoteSpeed = root["noteSettings"] is JObject noteSettings
-                        ? ReadNumber(noteSettings, noteSettings, "speed", 0f) : 0f,
-                    NoteTrackHeight = root["noteSettings"] is JObject noteSettings2
-                        ? ReadNumber(noteSettings2, noteSettings2, "trackHeight", 0f) : 0f
-                };
-                // The companion stylesheet. A shipped preset leaves every visual field null and
-                // carries the whole theme here — including, for the shipped themes, the ONLY copy
-                // of the clear/crown/fail/star glyphs, which live in ::before mask-image rules
-                // selected by the very `className` the JSON leaves empty. Read it before the
-                // elements so node construction can consult it.
-                // 伴随样式表。随包预设把所有视觉字段留空、整个主题都在这里——对现成主题而言，
-                // clear/crown/fail/star 图标的**唯一副本**也在此处，藏在由 JSON 留空的 className
-                // 选中的 ::before mask-image 规则里。必须先于元素读取，供节点构造查阅。
-                result.UseCustomCss = ReadBool(root, "useCustomCSS", true);
-                result.HasJsPlugins = ReadBool(root, "useCustomJS", false);
-                string css = DmNoteCss.LoadCompanionCss(presetPath,
-                    root["customCSS"] is JObject customCss ? (string)customCss["content"] : null,
-                    out string cssSource);
-                result.CssSource = cssSource;
-                result.CssTheme = DmNoteCss.Parse(css);
-                foreach (string w in result.CssTheme.Warnings) result.Warnings.Add(w);
-                JArray keyElements = SelectDmNoteTabArray(keyTable, result.Tab);
-                JArray statElements = SelectDmNoteTabArray(statTable, result.Tab);
+                var (tab, keyElements, statElements) = SelectDmNoteTab(root, keyTable, statTable);
+                var result = new DmNoteImportDocument { Tab = tab };
+                ReadDmNoteTrackSettings(result, root);
+                result.CustomJsEnabled = ReadBool(root, "useCustomJS", false);
+                ReadDmNoteStylesheet(result, root, presetPath);
                 if ((keyElements == null || keyElements.Count == 0)
                     && (statElements == null || statElements.Count == 0))
                     throw new FormatException("selected tab has no key or stat elements");
-                // The tab is selected if EITHER table has it, but each table is then read strictly.
-                // A preset whose two tables disagree on tab naming (a very plausible hand-edit, and
-                // also what a partial export produces) therefore imports one table and silently
-                // drops the other — the message then says "imported 2 nodes" while 7 key nodes are
-                // simply gone. Every other unsupported feature in this importer emits a deduped
-                // warning; this one reported success. Say so instead.
-                // 标签只要**任一**表里有就被选中，但随后每张表都严格读取。故两张表对标签命名不一致
-                // 的预设（手改很常见，部分导出也会这样）只会导入其中一张、静默丢掉另一张——提示却说
-                // 「已导入 2 个节点」而 7 个按键节点整个消失。本导入器对其它一切不支持项都发去重
-                // 警告，唯独这条报告成功。改为明确提示。
-                if ((keyElements == null || keyElements.Count == 0) != (statElements == null || statElements.Count == 0))
+                // Empty or absent stat data is normal. Warn only if a populated table exists
+                // but has no entry for the selected tab.
+                if ((keyElements == null && HasNonemptyDmNoteTab(keyTable))
+                    || (statElements == null && HasNonemptyDmNoteTab(statTable)))
                     result.Warnings.Add(I18n.Tr("dmnote_partial_tab"));
 
                 JArray names = root["keys"] is JObject keyNames
                     ? keyNames[result.Tab] as JArray : null;
                 int nextId = 1;
-                AppendDmNoteElements(result, keyElements, names, false, ref nextId);
-                // Stat panels normally carry `statType`. The parallel-array fallback is only
-                // meaningful when the key-name array and the stat-element array are the SAME
-                // length — that is what makes index i of one correspond to index i of the other.
-                // The test used to be `names.Count >= statElements.Count`, which the ordinary
-                // 7-keys-plus-2-panels preset satisfies, so the fallback fired routinely and:
-                //   (a) a panel with no displayText displayed a KEY's name as its label;
-                //   (b) a panel with no statType fell back to that key name in
-                //       ResolveDmNoteStatType, matched neither "total" nor "kps", and was DROPPED
-                //       with only a generic "unsupported statistic panel" warning.
-                // Require exact equality; otherwise pass null and let the panels fall back to the
-                // global KPS/Total labels, which is what a nameless panel should show.
-                JArray statNames = names != null && statElements != null && names.Count == statElements.Count
-                    ? names : null;
-                if (names != null && statElements != null && statNames == null)
-                    result.Warnings.Add(I18n.Tr("dmnote_stat_names_skipped"));
-                AppendDmNoteElements(result, statElements, statNames, true, ref nextId);
-                if (root["graphPositions"] != null)
+                var localTracks = new HashSet<FmNode>();
+                AppendDmNoteElements(result, keyElements, names, false, ref nextId, localTracks);
+                // keys[tab] describes keyPositions only. Stat panels carry their own type and text.
+                AppendDmNoteElements(result, statElements, null, true, ref nextId, localTracks);
+                AssignDmNoteGroups(result, (root["layerGroups"] as JObject)?[result.Tab] as JArray);
+                ResolveDmNoteTrackOrigins(result.Nodes, localTracks);
+                if (SelectDmNoteTabArray(root["graphPositions"], result.Tab)?.Count > 0)
                     result.Warnings.Add(I18n.Tr("dmnote_skip_graph"));
-                if (root["knobPositions"] != null)
+                if (SelectDmNoteTabArray(root["knobPositions"], result.Tab)?.Count > 0)
                     result.Warnings.Add(I18n.Tr("dmnote_skip_knob"));
+                if (SelectDmNoteTabArray(root["spritePositions"], result.Tab)?.Count > 0)
+                    result.Warnings.Add(I18n.Tr("dmnote_skip_sprites"));
+                if (HasDmNotePayload(root["embeddedLocalFonts"]) || HasDmNotePayload(root["embeddedLocalSounds"]))
+                    result.Warnings.Add(I18n.Tr("dmnote_skip_font_sound"));
+                if (HasDmNotePayload(root["embeddedLocalImages"]))
+                    result.Warnings.Add(I18n.Tr("dmnote_skip_images"));
                 if (keyTable == root["positions"] && root["keyPositions"] == null)
                     result.Warnings.Add(I18n.Tr("dmnote_legacy_positions"));
                 document = result;
@@ -447,63 +336,304 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
-        private static void AppendDmNoteElements(DmNoteImportDocument result, JArray elements, JArray names,
-            bool stat, ref int nextId)
+        private static bool HasNonemptyDmNoteTab(JToken table)
+            => table is JObject tabs && tabs.Properties().Any(p => p.Value is JArray rows && rows.Count != 0);
+
+        private static bool HasDmNotePayload(JToken value)
+            => value is JContainer container ? container.HasValues
+                : value?.Type == JTokenType.String && !string.IsNullOrWhiteSpace((string)value);
+
+        private static void ReadDmNoteStylesheet(DmNoteImportDocument result, JObject root, string presetPath)
         {
-            if (elements == null) return;
-            for (int i = 0; i < elements.Count; i++)
+            JObject tab = (root["tabCssOverrides"] as JObject)?[result.Tab] as JObject;
+            result.UseCustomCss = ReadBool(root, "useCustomCSS", true) && ReadBool(tab, "enabled", true);
+            if (!result.UseCustomCss) { result.CssSource = "disabled"; return; }
+            string content = ReadString(tab, null, "content", "");
+            if (!string.IsNullOrWhiteSpace(ReadString(tab, null, "path", "")) && !string.IsNullOrWhiteSpace(content))
+                result.CssSource = "tab: " + result.Tab;
+            else
             {
-                // Refuse oversized documents DURING the walk: building hundreds of thousands of
-                // FmNodes first and trimming afterwards is what blows the Mono heap. / 遍历中即拒绝
-                // 超量文档：先构造再裁剪正是把托管堆打爆的原因。
-                if (result.SeenElements >= MaxDmNoteElements)
-                    throw new FormatException("too many elements (max " + MaxDmNoteElements + ")");
-                result.SeenElements++;
-                if (!(elements[i] is JObject raw)) continue;
-                if (result.FirstKeyHeight <= 0f)
+                string embedded = ReadString(root["customCSS"] as JObject, null, "content", "");
+                content = DmNoteCss.LoadCompanionCss(presetPath, embedded, out result.CssSource);
+                if (result.CssSource == "ambiguous" || result.CssSource == "unreadable")
                 {
-                    JObject pos0 = raw["position"] as JObject ?? raw;
-                    float h0 = ReadNumber(raw, pos0, "height", "h", "size", 0f);
-                    if (h0 > 0f)
+                    if (result.CssSource == "ambiguous") result.Warnings.Add(I18n.Tr("dmnote_css_ambiguous"));
+                    else result.Warnings.Add(I18n.Tr("dmnote_css_unreadable"));
+                    result.CssSource = "embedded";
+                }
+            }
+            result.HasStylesheet = !string.IsNullOrWhiteSpace(content);
+            result.CssTheme = DmNoteCss.Parse(content);
+            foreach (string warning in result.CssTheme.Warnings) result.Warnings.Add(warning);
+        }
+
+        private static void ReadDmNoteTrackSettings(DmNoteImportDocument doc, JObject root)
+        {
+            JObject global = root["noteSettings"] as JObject;
+            JObject tab = (root["tabNoteOverrides"] as JObject)?[doc.Tab] as JObject;
+            doc.NoteEnabled = ReadBool(root, "noteEffect", true);
+            doc.NoteSpeed = Mathf.Clamp(ReadNumber(tab, global, "speed", 400f), 70f, 9999f);
+            doc.NoteTrackHeight = Mathf.Clamp(ReadNumber(tab, global, "trackHeight", 300f), 20f, 2000f);
+            doc.NoteReverse = ReadBool(tab, global, "reverse", false);
+            Vector2 defaults = doc.NoteReverse ? new Vector2(50f, 0f) : new Vector2(0f, 50f);
+            Vector2 fades = ReadDmNoteFades(global, doc.NoteReverse, defaults, isTab: false);
+            fades = ReadDmNoteFades(tab, doc.NoteReverse, fades, isTab: true);
+            doc.NoteEntryFade = fades.x;
+            doc.NoteExitFade = fades.y;
+            if (ReadBool(tab, global, "delayedNoteEnabled", false) || ReadNumber(tab, global, "keyDisplayDelayMs", 0f) > 0f)
+                doc.Warnings.Add(I18n.Tr("dmnote_skip_delays"));
+            if (ReadNumber(tab, global, "frameLimit", 0f) > 0f) doc.Warnings.Add(I18n.Tr("dmnote_skip_frame_limit"));
+        }
+
+        private static Vector2 ReadDmNoteFades(JObject layer, bool reverse, Vector2 inherited, bool isTab)
+        {
+            if (layer == null) return inherited;
+            string legacy = ReadString(layer, "fadePosition", "");
+            if (!string.IsNullOrEmpty(legacy))
+            {
+                bool migrate = isTab
+                    ? !HasAnyToken(layer, null, "fadeTopPx", "fadeBottomPx", "reverseFadeTopPx", "reverseFadeBottomPx")
+                    : ReadNumber(layer, null, "fadeTopPx", 50f) == 50f && ReadNumber(layer, null, "fadeBottomPx", 0f) == 0f
+                      && ReadNumber(layer, null, "reverseFadeTopPx", 0f) == 0f && ReadNumber(layer, null, "reverseFadeBottomPx", 50f) == 50f;
+                if (migrate)
+                {
+                    switch (legacy)
                     {
-                        result.FirstKeyHeight = h0;
-                        result.FirstKeyY = ReadNumber(raw, pos0, "dy", "y", "top", 0f);
+                        case "auto": return reverse ? new Vector2(50f, 0f) : new Vector2(0f, 50f);
+                        case "top": return new Vector2(0f, 50f);
+                        case "bottom": return new Vector2(50f, 0f);
+                        case "both": return new Vector2(50f, 50f);
+                        case "none": return Vector2.zero;
                     }
                 }
-                if (!stat)
+            }
+            return new Vector2(Mathf.Clamp(ReadNumber(layer, null, reverse ? "reverseFadeBottomPx" : "fadeBottomPx", inherited.x), 0f, 500f),
+                Mathf.Clamp(ReadNumber(layer, null, reverse ? "reverseFadeTopPx" : "fadeTopPx", inherited.y), 0f, 500f));
+        }
+
+        private static void AssignDmNoteGroups(DmNoteImportDocument document, JArray definitions)
+        {
+            var names = new Dictionary<string, string>(StringComparer.Ordinal);
+            void Add(string id, string name, bool keepEmpty)
+            {
+                if (string.IsNullOrWhiteSpace(id) || names.ContainsKey(id)) return;
+                names.Add(id, name);
+                document.Groups.Add(new FmLayerGroup { Id = id, Name = name, Visible = true, KeepWhenEmpty = keepEmpty });
+            }
+            if (definitions != null)
+                foreach (JObject group in definitions.OfType<JObject>())
                 {
-                    JObject posY = raw["position"] as JObject ?? raw;
-                    float y = ReadNumber(raw, posY, "dy", "y", "top", 0f);
-                    if (y < result.TopMostKeyY) result.TopMostKeyY = y;
+                    string id = ReadString(group, null, "id", "");
+                    Add(id, ReadString(group, null, "name", id), true);
                 }
-                string name = names != null && i < names.Count ? names[i]?.ToString() : "";
-                int nodeType = stat ? ResolveDmNoteStatType(raw, name, result.Warnings) : 0;
-                if (stat && nodeType == 0) continue; // unsupported KPS avg/max panels
-                FmNode node = BuildDmNoteNode(raw, name, nodeType, nextId++, result);
-                if (node != null) result.Nodes.Add(node);
+            if (definitions == null && !document.Nodes.Any(n => !string.IsNullOrEmpty(n.GroupId)))
+            {
+                // Preserve the familiar tab group for older presets with no group metadata.
+                bool split = document.Nodes.Count > CustomKeyNodeCap;
+                foreach (FmNode node in document.Nodes)
+                    node.GroupId = split && node.NodeType != 0 ? "" : "g1";
+                if (document.Nodes.Any(n => n.GroupId == "g1")) Add("g1", document.Tab, false);
+            }
+            foreach (FmNode node in document.Nodes)
+            {
+                if (string.IsNullOrWhiteSpace(node.GroupId)) node.GroupId = "";
+                else Add(node.GroupId, node.GroupId, false); // Referenced ids without a name are still meaningful.
+            }
+
+            int next = 1;
+            foreach (var bucket in document.Nodes.GroupBy(n => n.GroupId ?? "", StringComparer.Ordinal))
+            {
+                string id = bucket.Key;
+                string baseName = id.Length == 0 ? document.Tab : names[id];
+                int count = 0;
+                foreach (FmNode node in bucket)
+                {
+                    if (count != 0 && count % CustomKeyNodeCap == 0)
+                    {
+                        do { id = "g" + (next++).ToString(CultureInfo.InvariantCulture); } while (names.ContainsKey(id));
+                        Add(id, baseName + " (" + (count / CustomKeyNodeCap + 1) + ")", false);
+                    }
+                    node.GroupId = id;
+                    count++;
+                }
             }
         }
 
-        private static FmNode BuildDmNoteNode(JObject raw, string keyName, int nodeType, int id,
-            DmNoteImportDocument result)
+        private static void StageDmNoteIcons(DmNoteImportDocument document, PackageImportTransaction transaction)
         {
-            DmNoteWarnings warnings = result.Warnings;
-            JObject position = raw["position"] as JObject ?? raw;
-            // A present-but-unparseable geometry field ("width":"abc") used to fall back to the
-            // default 60x60, producing a plausible-looking but WRONG node. Treat it like missing
-            // geometry and skip the element instead. / 几何字段存在但无法解析（如 "width":"abc"）
-            // 时曾回退成默认 60x60，生成看似正常但完全错位的节点；现在按无效几何跳过该元素。
-            if (HasUnreadableNumber(raw, position, "dx", "x", "left", "dy", "y", "top",
-                    "width", "w", "size", "height", "h"))
+            if (document.CssTheme.IconSvg.Count == 0) return;
+            string imagesRoot = Path.Combine(Loader.ResolveModPath(), "CustomImages");
+            var imagePaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var icon in document.CssTheme.IconSvg)
             {
-                warnings.Add(I18n.Tr("dmnote_skip_geometry"));
-                return null;
+                byte[] contents = DmNoteCss.ExtractDataUri(icon.Value, out string extension);
+                if (contents == null || contents.Length == 0) continue;
+                string source = transaction.StageDmNoteIcon(imagesRoot, icon.Key, extension, contents);
+                if (extension == "svg")
+                {
+                    string png = Path.ChangeExtension(source, "png");
+                    string localPng = "dmnote-icons/" + icon.Key + ".png";
+                    // A previous import may have produced a broken SVG, but the user's manually
+                    // converted PNG is still usable. Prefer a conversion matching the new sibling.
+                    if (png != localPng && !File.Exists(GetSafePackageTargetPath(imagesRoot, png))
+                        && File.Exists(GetSafePackageTargetPath(imagesRoot, localPng))
+                        && IsLegacyDmNoteIcon(GetSafePackageTargetPath(imagesRoot, Path.ChangeExtension(localPng, "svg")), contents))
+                        png = localPng;
+                    imagePaths[icon.Key] = png;
+                    document.Warnings.Add(I18n.Tr("dmnote_css_icons"));
+                    if (source != "dmnote-icons/" + icon.Key + ".svg")
+                        Loader.Log("KeyViewer: kept the existing icon; staged the decoded SVG at " + source);
+                }
+                else imagePaths[icon.Key] = source;
             }
+            foreach (var binding in document.IconClasses)
+            {
+                if (!imagePaths.TryGetValue(binding.Value, out string path)) continue;
+                binding.Key.DmNoteIconPath = path;
+            }
+        }
+
+        // A canonical PNG beside somebody else's different SVG belongs to that SVG. Only the
+        // exact Base64 text written by the old importer proves a converted PNG is for this glyph.
+        private static bool IsLegacyDmNoteIcon(string path, byte[] contents)
+        {
+            var file = new FileInfo(path);
+            if (!file.Exists || file.Length != (contents.LongLength + 2) / 3 * 4) return false;
+            using (var previous = new MemoryStream(System.Text.Encoding.ASCII.GetBytes(Convert.ToBase64String(contents)), writable: false))
+                return FileMatchesContent(path, previous);
+        }
+
+        private static void AppendDmNoteElements(DmNoteImportDocument result, JArray elements, JArray names,
+            bool stat, ref int nextId, HashSet<FmNode> localTracks)
+        {
+            if (elements == null) return;
+            List<int> unbound = null;
+            for (int i = 0; i < elements.Count; i++)
+            {
+                if (!(elements[i] is JObject raw)) continue;
+                JToken slot = names != null && i < names.Count ? names[i] : null;
+                int nodeType = stat ? ResolveDmNoteStatType(raw, result.Warnings) : 0;
+                if (stat && nodeType == 0) continue; // unsupported KPS avg/max panels
+                FmNode node = BuildDmNoteNode(raw, slot, nodeType, nextId++, result);
+                if (node == null) continue;
+                result.Nodes.Add(node);
+                if (slot != null && slot.Type != JTokenType.Null && node.KeyBind.Length == 0
+                    && (slot.Type != JTokenType.String || !string.IsNullOrWhiteSpace((string)slot)))
+                    (unbound ??= new List<int>()).Add(i + 1);
+                if (!stat && !ReadBool(raw, raw["position"] as JObject, "noteAutoYCorrection", true))
+                    localTracks.Add(node);
+            }
+            if (unbound != null)
+                result.Warnings.Add(string.Format(I18n.Tr("dmnote_unbound_slot"), result.Tab, string.Join(", ", unbound)));
+        }
+
+        private static void ResolveDmNoteTrackOrigins(List<FmNode> nodes, HashSet<FmNode> localTracks)
+        {
+            // DM Note's hitline is the top of visible content, including a key's upward offset.
+            // Coordinates here are still in DM Note's downward-positive convention.
+            float top = float.PositiveInfinity;
+            foreach (FmNode node in nodes)
+            {
+                if (node.Hidden) continue;
+                float y = node.NodeType == 0 ? node.Y + Math.Min(0f, node.RainOffsetY) : node.Y;
+                top = Math.Min(top, y);
+            }
+            var rotated = nodes.Any(n => n.NodeType == 0 && !n.Hidden && n.RotationZ != 0f)
+                ? DmNoteRotatedTrackShifts(nodes, localTracks, top) : null;
+            foreach (FmNode node in nodes)
+            {
+                if (node.NodeType != 0) continue;
+                float lift = 0f;
+                if (!localTracks.Contains(node) && !float.IsPositiveInfinity(top))
+                {
+                    if (node.RotationZ == 0f) lift = node.Y - top;
+                    else if (rotated != null) rotated.TryGetValue(node, out lift);
+                }
+                // Local Y is upward in FreeMake, with its normal origin two pixels above the key.
+                node.RainOffsetY = Mathf.Clamp(lift - node.RainOffsetY - 2f, -2000f, 2000f);
+            }
+        }
+
+        private readonly struct DmNoteTrackStart
+        {
+            public readonly FmNode Node;
+            public readonly float Angle;
+            public readonly Vector2 Direction;
+            public readonly Vector2 Origin;
+
+            public DmNoteTrackStart(FmNode node, bool local, float top)
+            {
+                Node = node;
+                Angle = -node.RotationZ; // CSS coordinates: Y down, positive angles clockwise.
+                float radians = Angle * Mathf.Deg2Rad;
+                Direction = new Vector2(Mathf.Sin(radians), -Mathf.Cos(radians));
+                float x = Rain.RainSystem.ComputeAlignOffset(node.RainAlignment, node.Width, node.RainWidth);
+                var center = new Vector2(node.X + node.Width * .5f, node.Y + node.Height * .5f);
+                Origin = Angle == 0f && !local ? new Vector2(node.X + x, top)
+                    : center + Direction * (node.Height * .5f)
+                        + new Vector2(-Direction.y, Direction.x) * (x - node.Width * .5f);
+            }
+        }
+
+        // The unrotated keys share the layout's top. Rotated keys share a line only with
+        // visible keys facing the same way (DmNote's 0.5° tolerance, including across ±180°).
+        private static Dictionary<FmNode, float> DmNoteRotatedTrackShifts(List<FmNode> nodes, HashSet<FmNode> local, float top)
+        {
+            var starts = nodes.Where(n => n.NodeType == 0 && !n.Hidden)
+                .Select(n => new DmNoteTrackStart(n, local.Contains(n), top)).OrderBy(s => s.Angle).ToArray();
+            int cut = 0;
+            float largestGap = starts[0].Angle + 360f - starts[starts.Length - 1].Angle;
+            for (int i = 1; i < starts.Length; i++)
+            {
+                float gap = starts[i].Angle - starts[i - 1].Angle;
+                if (gap > largestGap) { cut = i; largestGap = gap; }
+            }
+            DmNoteTrackStart At(int i) => starts[(cut + i) % starts.Length];
+            float AngleAt(int i) => At(i).Angle + (cut + i >= starts.Length ? 360f : 0f);
+            var shifts = new Dictionary<FmNode, float>();
+            for (int i = 0; i < starts.Length;)
+            {
+                int end = i + 1;
+                while (end < starts.Length && AngleAt(end) - AngleAt(i) <= .5f) end++;
+                float previous = float.NaN, extent = 0f;
+                for (int j = i; j < end; j++)
+                {
+                    var item = At(j);
+                    if (item.Angle == 0f || local.Contains(item.Node)) continue;
+                    if (item.Angle != previous)
+                    {
+                        extent = Vector2.Dot(item.Origin, item.Direction);
+                        for (int k = i; k < end; k++) extent = Mathf.Max(extent, Vector2.Dot(At(k).Origin, item.Direction));
+                        previous = item.Angle;
+                    }
+                    shifts[item.Node] = extent - Vector2.Dot(item.Origin, item.Direction);
+                }
+                i = end;
+            }
+            return shifts;
+        }
+
+        private static bool TryReadDmNoteBounds(JObject raw, JObject position, int nodeType, out Rect bounds)
+        {
+            bounds = default;
+            // An absent size can use the format default; a present but unreadable size cannot.
+            if (HasUnreadableNumber(raw, position, "dx", "x", "left", "dy", "y", "top",
+                    "width", "w", "size", "height", "h")) return false;
             float x = ReadNumber(raw, position, "dx", "x", "left", float.NaN);
             float y = ReadNumber(raw, position, "dy", "y", "top", float.NaN);
             float w = ReadNumber(raw, position, "width", "w", "size", nodeType == 0 ? 60f : 100f);
             float h = ReadNumber(raw, position, "height", "h", "size", nodeType == 0 ? 60f : 30f);
-            if (!IsFinite(x) || !IsFinite(y) || !IsFinite(w) || !IsFinite(h) || w <= 0f || h <= 0f)
+            if (!IsFinite(x) || !IsFinite(y) || !IsFinite(w) || !IsFinite(h) || w <= 0f || h <= 0f) return false;
+            bounds = new Rect(x, y, Mathf.Clamp(w, 1f, 2000f), Mathf.Clamp(h, 1f, 2000f));
+            return true;
+        }
+
+        private static FmNode BuildDmNoteNode(JObject raw, JToken slot, int nodeType, int id,
+            DmNoteImportDocument result)
+        {
+            DmNoteWarnings warnings = result.Warnings;
+            JObject position = raw["position"] as JObject ?? raw;
+            if (!TryReadDmNoteBounds(raw, position, nodeType, out Rect bounds))
             {
                 warnings.Add(I18n.Tr("dmnote_skip_geometry"));
                 return null;
@@ -513,20 +643,24 @@ namespace JipperKeyViewer.KeyViewer
             {
                 Id = id,
                 NodeType = nodeType,
-                X = x,
-                Y = y,
-                Width = Mathf.Clamp(w, 1f, 2000f),
-                Height = Mathf.Clamp(h, 1f, 2000f),
+                X = bounds.x,
+                Y = bounds.y,
+                Width = bounds.width,
+                Height = bounds.height,
                 Depth = Mathf.Max(0, Mathf.RoundToInt(ReadNumber(raw, position, "z", "zIndex", "layer", id))),
-                Count = Mathf.Max(0, Mathf.RoundToInt(ReadNumber(raw, position, "count", 0f))),
-                KeyBind = nodeType == 0 ? ResolveDmNoteKeyName(keyName) : "",
+                Count = ReadDmNoteCount(raw, position),
                 GhostKey = ResolveDmNoteKeyName(ReadString(raw, position, "ghostKey", "")),
-                CustomText = ReadString(raw, position, "displayText", keyName ?? ""),
                 PressedText = nodeType == 0 ? ReadString(raw, position, "quartzPressedText", "") : "",
                 CountInTotal = ReadBool(raw, position, "countInTotal", true),
                 PerKeyKps = ReadBool(raw, position, "perKeyKps", false),
                 Hidden = ReadBool(raw, position, "hidden", false),
-                RainEnabled = ReadBool(raw, position, "noteEffectEnabled", true),
+                GroupId = ReadString(raw, position, "groupId", ""),
+                StatCountsWholeLayout = nodeType == 1 || nodeType == 2,
+                UseDmNoteLayout = true,
+                RotationZ = -Mathf.Clamp(ReadNumber(raw, position, "rotation", 0f), -180f, 180f),
+                ReverseRainTravel = result.NoteReverse,
+                HideLabel = !ReadBool(raw, position, "quartzLabelEnabled", true),
+                RainEnabled = ReadBool(raw, position, "noteEffectEnabled", ReadBool(raw, position, "noteEnabled", true)),
                 RainRow = Mathf.Clamp((int)ReadNumber(raw, position, "rainRow", "row", 0f), 0, 2),
                 RainAlignment = ResolveDmNoteAlign(ReadString(raw, position, "noteAlignment", "center")),
                 RainOffsetX = Mathf.Clamp(ReadNumber(raw, position, "noteOffsetX", 0f), -500f, 500f),
@@ -535,31 +669,48 @@ namespace JipperKeyViewer.KeyViewer
                 CountFontSize = 16f,
                 CountShowWhilePressed = ReadBool(raw, "quartzCounterShowWhilePressed", true),
             };
+            string defaultLabel = nodeType == 0 ? ApplyDmNoteKeySlot(node, slot)
+                : nodeType == 1 ? "KPS" : "Total";
+            node.CustomText = ReadString(raw, position, "displayText", defaultLabel);
 
-            // Stylesheets supply defaults. A parsed JSON property overrides its own field and state.
-            DmNoteCssMapping.Apply(node, result.CssTheme, ReadString(raw, position, "className", ""), result.UseCustomCss);
-            node.CornerRadius = Mathf.Clamp(ReadNumber(raw, position, "borderRadius", node.CornerRadius), 0f, 100f);
-            float borderWidth = ReadNumber(raw, position, "borderWidth", float.NaN);
-            if (IsFinite(borderWidth)) node.BorderThickness = Mathf.Clamp(borderWidth, 0f, 20f);
-            node.FontSize = Mathf.Max(0f, ReadNumber(raw, position, "fontSize", node.FontSize));
-            node.CountFontSize = Mathf.Max(0f, ReadNumber(raw, position, "counterFontSize", node.CountFontSize));
-            ApplyDmNoteColors(node, raw, position);
-            if (borderWidth == 0f)
+            string className = ReadString(raw, position, "className", "");
+            if (result.UseCustomCss && result.CssTheme.IconSvg.Count != 0 && nodeType == 0
+                && !string.IsNullOrWhiteSpace(className))
             {
-                // A FreeMake thickness of zero uses the sprite border. Transparent colors express DmNote's no-border value.
-                node.UseCustomColor = true;
-                node.UseOutlineGradient = false;
-                node.Outline = TransparentDmNoteColor(node.Outline);
-                node.OutlinePressed = TransparentDmNoteColor(node.OutlinePressed ?? node.Outline);
+                DmNoteCssDeclaration best = default;
+                string iconClass = null;
+                foreach (string cls in DmNoteCssMapping.ClassNames(className))
+                {
+                    if (!result.CssTheme.IconMasks.Decls.TryGetValue(cls, out var mask)) continue;
+                    // Classes from a single declaration share its image. Break that tie
+                    // consistently so reordering className cannot change the stored file path.
+                    int rank = mask.CompareTo(best);
+                    if (iconClass != null && (rank < 0 || (rank == 0 && string.CompareOrdinal(cls, iconClass) >= 0))) continue;
+                    best = mask;
+                    iconClass = cls;
+                }
+                if (iconClass != null) result.IconClasses[node] = iconClass;
             }
-            ApplyDmNoteFontStyles(node, raw, position);
+            ApplyDmNoteNodeStyles(node, raw, position, DmNoteCssMapping.ForNode(result.CssTheme, className, result.UseCustomCss), warnings);
             ApplyDmNoteRain(node, raw, position, warnings);
-            JObject counter = ReadDmNoteToken(raw, position, "counter") as JObject;
-            float counterSize = ReadNumber(counter, null, "fontSize", float.NaN);
-            if (IsFinite(counterSize)) node.CountFontSize = Mathf.Clamp(counterSize, 0f, 200f);
-            if (counter?["animation"] is JObject animation)
+            if (nodeType == 0)
             {
-                node.CounterAnimEnabled = ReadBool(animation, "enabled", true);
+                node.UseCustomRainFade = result.NoteExitFade > 200f;
+                node.TrailFadeEnabled = result.NoteExitFade > 0f;
+                node.TrailFadePx = result.NoteExitFade;
+                node.UseCustomRainEntryFade = result.NoteEntryFade > 200f;
+                node.TrailEntryFadePx = result.NoteEntryFade;
+            }
+            JObject counter = ReadDmNoteToken(raw, position, "counter") as JObject;
+            node.HideCount = !ReadBool(counter, "enabled", true);
+            node.DmNoteCounterOutside = string.Equals(
+                ReadString(counter, null, "placement", "inside"), "outside", StringComparison.OrdinalIgnoreCase);
+            node.DmNoteCounterOutsideAlign = ReadString(counter, null, "align", "top");
+            node.DmNoteCounterOutsideGap = Mathf.Clamp(ReadNumber(counter, null, "gap", 5f), 0f, 500f);
+            JObject animation = counter?["animation"] as JObject;
+            node.CounterAnimEnabled = !node.HideCount && ReadBool(animation, "enabled", node.CounterAnimEnabled);
+            if (animation != null)
+            {
                 node.CounterAnimScale = Mathf.Clamp(ReadNumber(animation, animation, "scale", 1.1f), 0.25f, 4f);
                 node.CounterAnimDurationMs = Mathf.Clamp(ReadNumber(animation, animation, "durationMs", 300f), 1f, 5000f);
                 if (animation["bezier"] is JArray bezier && bezier.Count == 4)
@@ -567,118 +718,344 @@ namespace JipperKeyViewer.KeyViewer
                     float[] curve = new float[4];
                     for (int i = 0; i < 4; i++)
                     {
-                        try { curve[i] = Mathf.Clamp01(bezier[i].Value<float>()); }
+                        try
+                        {
+                            float value = bezier[i].Value<float>();
+                            if (!IsFinite(value)) throw new FormatException();
+                            curve[i] = i == 0 || i == 2
+                                ? Mathf.Clamp01(value)
+                                : Mathf.Clamp(value, -2f, 2f);
+                        }
                         catch { curve[i] = i == 0 ? 0.25f : i == 1 ? 0.46f : i == 2 ? 0.45f : 0.94f; }
                     }
                     node.CounterAnimBezier = curve;
                 }
             }
-            float pressScale = ReadNumber(raw, position, "quartzPressScale", float.NaN);
-            if (IsFinite(pressScale))
-            {
-                node.UseCustomPressAnim = true;
-                node.PressAnimScale = Mathf.Clamp(pressScale, 0.25f, 2f);
-            }
-            if (ReadBool(raw, position, "quartzLabelEnabled", true) == false)
-            {
-                node.CustomText = "";
-                node.PressedText = "";
-            }
-            if (ReadBool(raw, position, "noteGlowEnabled", false))
-                warnings.Add(I18n.Tr("dmnote_skip_glow"));
-            if (raw["inactiveImage"] != null || raw["activeImage"] != null
-                || position["inactiveImage"] != null || position["activeImage"] != null)
+            if (HasDmNotePayload(ReadDmNoteToken(raw, position, "inactiveImage"))
+                || HasDmNotePayload(ReadDmNoteToken(raw, position, "activeImage")))
                 warnings.Add(I18n.Tr("dmnote_skip_images"));
             return node;
         }
 
-        private static void ApplyDmNoteColors(FmNode node, JObject raw, JObject position)
+        internal static void ApplyDmNoteNodeStyles(FmNode node, JObject raw, JObject position,
+            DmNoteCssMapping css, DmNoteWarnings warnings)
         {
-            MergeDmNoteColors(raw, position, "backgroundColor", "activeBackgroundColor", ref node.Bg, ref node.BgPressed);
-            MergeDmNoteColors(raw, position, "borderColor", "activeBorderColor", ref node.Outline, ref node.OutlinePressed);
-            if (ReadBool(raw, position, "idleTransparent", false))
-                node.Bg = TransparentDmNoteColor(node.Bg);
-            if (ReadBool(raw, position, "activeTransparent", false))
-                node.BgPressed = TransparentDmNoteColor(node.BgPressed ?? node.Bg);
-            if (MergeDmNoteColors(raw, position, "fontColor", "activeFontColor", ref node.TextColor, ref node.TextColorPressed))
-                node.TextOpacity = 1f; // JSON alpha lives on its individual state colour.
+            // The upstream renderer promotes panel styles only for useInlineStyles === true.
+            // Absent/null flags follow ordinary stylesheet priority, including historical CSS themes.
+            bool inline = ReadBool(raw, position, "useInlineStyles", false);
+            var counter = ReadDmNoteToken(raw, position, "counter") as JObject;
+            float radius = ReadNumber(raw, position, "borderRadius", node.CornerRadius);
+            node.CornerRadius = Mathf.Clamp(DmNoteCss.ParsePx(css.Idle.Property("border-radius", "--key-radius", inline), radius), 0f, 100f);
+            float size = ReadNumber(raw, position, "fontSize", float.NaN);
+            // Legacy presets can explicitly request FreeMake's inherited size using zero.
+            string sizeCss = css.Idle.Property("font-size", null, inline && IsFinite(size));
+            node.FontSize = Mathf.Clamp(DmNoteCss.ParsePx(sizeCss, IsFinite(size) ? size : node.FontSize), 0f, 400f);
+            float counterSize = ReadNumber(counter, null, "fontSize", ReadNumber(raw, position, "counterFontSize", node.CountFontSize));
+            node.CountFontSize = Mathf.Clamp(DmNoteCss.ParsePx(css.CounterIdle.Property("font-size", null, inline), counterSize), 0f, 400f);
+
+            ApplyDmNoteColors(node, raw, position, counter, css, inline, warnings);
+            ApplyDmNoteFontStyles(node, raw, position, counter, css, inline);
+            float scale = ReadNumber(raw, position, "quartzPressScale", float.NaN);
+            if (IsFinite(scale))
+            {
+                node.UseCustomPressAnim = true;
+                node.PressAnimScale = Mathf.Clamp(scale, 0.25f, 2f);
+            }
+            css.ApplyEffects(node, inline, inline && IsFinite(scale));
+        }
+
+        private struct DmNotePaint
+        {
+            public float[] Solid;
+            public DmNoteGradient Gradient;
+            public bool HasValue => Solid != null || Gradient != null;
+        }
+
+        private static DmNotePaint ReadPaint(JObject raw, JObject position, string colorField,
+            JObject gradientObject, JObject gradientPosition, string gradientField, bool text, DmNoteWarnings warnings)
+        {
+            return new DmNotePaint
+            {
+                Solid = TryReadColor(raw, position, colorField, out Color c) ? DmColorArray(c) : null,
+                Gradient = TryReadGradientStops(ReadDmNoteToken(gradientObject, gradientPosition, gradientField) as JObject,
+                    gradientField, text, warnings)
+            };
+        }
+
+        private static void ApplyDmNoteColors(FmNode node, JObject raw, JObject position, JObject counter,
+            DmNoteCssMapping css, bool inline, DmNoteWarnings warnings)
+        {
+            DmNotePaint KeyPaint(string color, string gradient, bool text = false)
+                => ReadPaint(raw, position, color, raw, position, gradient, text, warnings);
+
+            var idle = KeyPaint("backgroundColor", "backgroundGradient");
+            var active = KeyPaint("activeBackgroundColor", "activeBackgroundGradient");
+            if (!active.HasValue) active = idle;
+            node.DmNoteIdleTransparent = ReadBool(raw, position, "idleTransparent", false);
+            node.DmNoteActiveTransparent = ReadBool(raw, position, "activeTransparent", false);
+            if (node.DmNoteIdleTransparent) idle.Solid = TransparentDmNoteColor(idle.Solid);
+            if (node.DmNoteActiveTransparent) active.Solid = TransparentDmNoteColor(active.Solid);
+            BackgroundCss(ref idle, css.Idle, inline, warnings);
+            BackgroundCss(ref active, css.Active, inline, warnings);
+            node.Bg = idle.Solid;
+            node.BgPressed = active.Solid;
+            SetShapeStops(node, idle, active, outline: false);
+
+            idle = KeyPaint("borderColor", "borderGradient");
+            active = KeyPaint("activeBorderColor", "activeBorderGradient");
+            if (!active.HasValue) active = idle;
+            float width = ReadNumber(raw, position, "borderWidth", float.NaN);
+            float idleWidth = BorderCss(ref idle, css.Idle, inline, width, warnings);
+            float activeWidth = BorderCss(ref active, css.Active, inline, width, warnings);
+            // FreeMake has one width. A hidden state uses transparent paint, without hiding
+            // the other state's border or falling through to the sprite's default width.
+            if (IsFinite(idleWidth) || IsFinite(activeWidth))
+                node.BorderThickness = Mathf.Clamp(idleWidth > 0f ? idleWidth : activeWidth > 0f ? activeWidth : 0f, 0f, 20f);
+            node.Outline = idle.Solid;
+            node.OutlinePressed = active.Solid;
+            SetShapeStops(node, idle, active, outline: true);
+
+            idle = KeyPaint("fontColor", "fontGradient", true);
+            active = KeyPaint("activeFontColor", "activeFontGradient", true);
+            if (!active.HasValue) active = idle;
+            TextCss(ref idle, css.Idle, inline, false, warnings);
+            TextCss(ref active, css.Active, inline, false, warnings);
+            node.TextColor = idle.Solid;
+            node.TextColorPressed = active.Solid;
+            if (idle.HasValue || active.HasValue) node.TextOpacity = 1f;
             node.UseCustomColor |= node.Bg != null || node.BgPressed != null || node.Outline != null
                 || node.OutlinePressed != null || node.TextColor != null || node.TextColorPressed != null;
-            if (TryReadGradient(raw, position, "backgroundGradient", out Color top, out Color bottom))
-            {
-                node.UseBackgroundGradient = true;
-                node.BackgroundGradientTop = DmColorArray(top);
-                node.BackgroundGradientBottom = DmColorArray(bottom);
-            }
-            if (TryReadGradient(raw, position, "borderGradient", out top, out bottom))
-            {
-                node.UseOutlineGradient = true;
-                node.OutlineGradientTop = DmColorArray(top);
-                node.OutlineGradientBottom = DmColorArray(bottom);
-            }
-            if (TryReadGradient(raw, position, "fontGradient", out top, out bottom))
-            {
-                node.UseTextGradient = true;
-                node.TextGradientLeft = DmColorArray(top);
-                node.TextGradientRight = DmColorArray(bottom);
-            }
-            JObject counter = ReadDmNoteToken(raw, position, "counter") as JObject;
-            JObject fill = counter?["fill"] as JObject;
-            if (MergeDmNoteColors(fill, null, "idle", "active", ref node.CountTextColor, ref node.CountTextColorPressed))
-            {
-                node.UseCustomCountTextColor = true;
-                node.CountTextOpacity = 1f;
-            }
+            SetTextStops(node, idle, active, warnings, count: false);
+
+            var fill = counter?["fill"] as JObject;
+            idle = ReadPaint(fill, null, "idle", counter, null, "fillIdleGradient", true, warnings);
+            active = ReadPaint(fill, null, "active", counter, null, "fillActiveGradient", true, warnings);
+            // Counter fill gradients have independent state slots; only legacy solid-only fills
+            // used the idle colour as the fallback. Never copy an idle gradient into a missing active slot.
+            if (!active.HasValue) active.Solid = idle.Solid;
+            // CountDisplay promotes counter typography when requested, but always publishes its
+            // ink and gradient as fallback variables. Even an inline-priority key can theme them.
+            TextCss(ref idle, css.CounterIdle, false, true, warnings);
+            TextCss(ref active, css.CounterActive, false, true, warnings);
+            node.CountTextColor = idle.Solid;
+            node.CountTextColorPressed = active.Solid;
+            node.UseCustomCountTextColor |= idle.HasValue || active.HasValue;
+            if (node.UseCustomCountTextColor) node.CountTextOpacity = 1f;
+            SetTextStops(node, idle, active, warnings, count: true);
         }
 
         private static float[] TransparentDmNoteColor(float[] source)
             => source == null ? new[] { 1f, 1f, 1f, 0f } : new[] { source[0], source[1], source[2], 0f };
 
-        private static bool MergeDmNoteColors(JObject outer, JObject inner, string idleName, string activeName,
-            ref float[] idle, ref float[] active)
+        private static void CssImage(ref DmNotePaint paint, string image, string field, DmNoteWarnings warnings)
         {
-            bool hasIdle = TryReadColor(outer, inner, idleName, out Color idleColor);
-            bool hasActive = TryReadColor(outer, inner, activeName, out Color activeColor);
-            if (hasIdle) idle = DmColorArray(idleColor);
-            if (hasActive) active = DmColorArray(activeColor);
-            else if (hasIdle && active == null) active = idle;
-            return hasIdle || hasActive;
+            if (string.IsNullOrWhiteSpace(image)) return;
+            var gradient = DmNoteGradient.FromCss(field, image);
+            if (gradient != null) paint.Gradient = gradient;
+            else if (image.Equals("none", StringComparison.OrdinalIgnoreCase) || DmNoteCss.ParseColor(image) != null)
+                paint.Gradient = null;
+            else if (image.StartsWith("linear-gradient(", StringComparison.OrdinalIgnoreCase))
+                warnings?.Add(field + ": " + I18n.Tr("dmnote_gradient_invalid"));
         }
 
-        private static void ApplyDmNoteFontStyles(FmNode node, JObject raw, JObject position)
+        private static void BackgroundCss(ref DmNotePaint paint, DmNoteCssScope scope, bool inline, DmNoteWarnings warnings)
         {
-            node.FontStyleFlags = ResolveDmNoteFontFlags(raw, position, node.FontStyleFlags);
-            bool hasLabelStyle = HasAnyToken(raw, position,
-                "fontWeight", "fontItalic", "fontUnderline", "fontStrikethrough", "fontLowercase",
-                "fontUppercase", "fontSmallCaps");
-            JObject counter = ReadDmNoteToken(raw, position, "counter") as JObject;
-            bool hasCounterStyle = HasAnyToken(counter, null,
-                "fontWeight", "fontItalic", "fontUnderline", "fontStrikethrough", "fontLowercase",
-                "fontUppercase", "fontSmallCaps");
-            int countFallback = node.UseCustomCountFontStyle ? node.CountFontStyleFlags : node.FontStyleFlags;
-            node.CountFontStyleFlags = ResolveDmNoteFontFlags(counter, null, countFallback);
-            node.UseCustomCountFontStyle |= hasCounterStyle;
-            node.UseCustomTextStyle |= hasLabelStyle || node.UseCustomCountFontStyle;
+            string color = scope.Property("background-color", "--key-bg", inline, "background");
+            paint.Solid = DmNoteCss.ParseColor(color) ?? paint.Solid;
+            string image = scope.Property("background-image", null, inline && paint.Gradient != null, "background");
+            if (!inline && image == null) image = scope.Get("--key-bg-image") ?? scope.Get("--key-bg");
+            CssImage(ref paint, image, "background-image", warnings);
         }
 
-        private static int ResolveDmNoteFontFlags(JObject p, JObject inner, int fallback)
+        private static float BorderCss(ref DmNotePaint paint, DmNoteCssScope scope, bool inline, float width, DmNoteWarnings warnings)
         {
-            int flags = 0;
-            float weight = ReadNumber(p, inner, "fontWeight", (fallback & 1) != 0 ? 700f : 400f);
-            if (weight >= 600f) flags |= 1;
-            if (ReadBool(p, inner, "fontItalic", (fallback & 2) != 0)) flags |= 2;
-            if (ReadBool(p, inner, "fontUnderline", (fallback & 4) != 0)) flags |= 4;
-            if (ReadBool(p, inner, "fontStrikethrough", (fallback & 64) != 0)) flags |= 64;
-            if (ReadBool(p, inner, "fontLowercase", (fallback & 8) != 0)) flags |= 8;
-            if (ReadBool(p, inner, "fontUppercase", (fallback & 16) != 0)) flags |= 16;
-            if (ReadBool(p, inner, "fontSmallCaps", (fallback & 32) != 0)) flags |= 32;
+            string color = scope.Property("border-color", "--key-border", inline, "border");
+            paint.Solid = DmNoteCss.ParseColor(color) ?? DmNoteCssMapping.ParseBorder(color, out _) ?? paint.Solid;
+            string thickness = scope.Property("border-width", "--key-border", inline, "border");
+            DmNoteCssMapping.ParseBorder(thickness, out float parsed);
+            if (IsFinite(parsed)) width = parsed;
+            if (!inline)
+            {
+                // A plain border styles the root; the public --key-border property also resets
+                // DM Note's child gradient ring and its spacing.
+                string image = scope.Get("--key-border-image");
+                if (image != null) CssImage(ref paint, image, "--key-border-image", warnings);
+                else if (scope.Get("--key-border") != null) paint.Gradient = null;
+            }
+            if (width == 0f)
+            {
+                paint.Gradient = null;
+                paint.Solid = TransparentDmNoteColor(paint.Solid);
+            }
+            return width;
+        }
+
+        private static void TextCss(ref DmNotePaint paint, DmNoteCssScope scope, bool inline, bool count, DmNoteWarnings warnings)
+        {
+            bool hadGradient = paint.Gradient != null;
+            string image, glyphColor;
+            if (count)
+            {
+                string color = scope.Property("color", "--counter-color", false);
+                paint.Solid = DmNoteCss.ParseColor(color) ?? paint.Solid;
+                string variable = scope.Get("--counter-color");
+                image = scope.Property("background-image", "--counter-fill-image", false, "background") ?? variable;
+                // The variable resets a saved fill, but cannot replace the winning ordinary
+                // ink a second time. An explicit glyph fill still paints over that ink.
+                glyphColor = scope.Property("-webkit-text-fill-color", "--counter-text-fill-color", false)
+                    ?? (variable == null ? null : color);
+            }
+            else
+            {
+                // A plain root colour is inherited by a solid label. The actual gradient is
+                // on the child [data-key-label]; only its paint declarations can replace it.
+                paint.Solid = DmNoteCss.ParseColor(scope.Property("color", null, inline)) ?? paint.Solid;
+                bool inlineGlyph = inline && hadGradient;
+                string variable = inlineGlyph ? null : scope.Get("label:--key-text-color") ?? scope.Get("--key-text-color");
+                glyphColor = scope.Property("label:color", null, inlineGlyph) ?? variable;
+                image = scope.Property("label:background-image", null, inlineGlyph, "label:background");
+                if (!inlineGlyph && image == null)
+                    image = scope.Get("label:--key-text-image") ?? scope.Get("--key-text-image") ?? variable;
+            }
+            float[] ink = DmNoteCss.ParseColor(glyphColor);
+            if (ink != null) paint.Solid = ink;
+            // Transparent ink exposes the background image, opaque ink covers it. In counter
+            // markup an explicit -webkit-text-fill-color:currentcolor restores ordinary ink.
+            if (image != null && (hadGradient || (ink ?? paint.Solid)?[3] == 0f))
+                CssImage(ref paint, image, count ? "--counter-fill-image" : "--key-text-image", warnings);
+            if (ink != null && ink[3] != 0f
+                || string.Equals(glyphColor, "currentcolor", StringComparison.OrdinalIgnoreCase) && paint.Solid?[3] != 0f)
+                paint.Gradient = null;
+        }
+
+        private static (float[] Start, float[] End) GradientEnds(DmNotePaint paint, bool horizontal)
+        {
+            if (paint.Gradient == null) return (paint.Solid, paint.Solid);
+            Color first, last;
+            if (horizontal) paint.Gradient.Horizontal(out first, out last);
+            else paint.Gradient.Vertical(out first, out last);
+            return (DmColorArray(first), DmColorArray(last));
+        }
+
+        private static void SetShapeStops(FmNode node, DmNotePaint idle, DmNotePaint active, bool outline)
+        {
+            if (idle.Gradient == null && active.Gradient == null) return;
+            bool separate = idle.Gradient == null || !idle.Gradient.SamePaint(active.Gradient);
+            var normal = GradientEnds(idle, false);
+            var pressed = separate ? GradientEnds(active, false) : default;
+            var normalPaint = idle.Gradient?.ShapePaint;
+            var pressedPaint = separate ? active.Gradient?.ShapePaint : null;
+            normalPaint?.BindEditableEndpoints(normal.Start, normal.End);
+            pressedPaint?.BindEditableEndpoints(pressed.Start, pressed.End);
+            if (outline)
+            {
+                node.UseOutlineGradient = true;
+                node.OutlineGradientPaint = normalPaint;
+                node.OutlineGradientPaintPressed = pressedPaint;
+                node.UsePressedOutlineGradient = separate;
+                (node.OutlineGradientTop, node.OutlineGradientBottom) = normal;
+                if (separate) (node.OutlineGradientTopPressed, node.OutlineGradientBottomPressed) = pressed;
+            }
+            else
+            {
+                node.UseBackgroundGradient = true;
+                node.BackgroundGradientPaint = normalPaint;
+                node.BackgroundGradientPaintPressed = pressedPaint;
+                node.UsePressedBackgroundGradient = separate;
+                (node.BackgroundGradientTop, node.BackgroundGradientBottom) = normal;
+                if (separate) (node.BackgroundGradientTopPressed, node.BackgroundGradientBottomPressed) = pressed;
+            }
+        }
+
+        private static void SetTextStops(FmNode node, DmNotePaint idle, DmNotePaint active, DmNoteWarnings warnings, bool count)
+        {
+            if (idle.Gradient == null && active.Gradient == null) return;
+            bool separate = idle.Gradient == null || !idle.Gradient.SamePaint(active.Gradient);
+            var normal = GradientEnds(idle, true);
+            var pressed = separate ? GradientEnds(active, true) : default;
+            var normalPaint = idle.Gradient?.TextPaint;
+            var pressedPaint = separate ? active.Gradient?.TextPaint : null;
+            normalPaint?.BindEditableEndpoints(normal.Start, normal.End);
+            pressedPaint?.BindEditableEndpoints(pressed.Start, pressed.End);
+            void ReportGlyphLimit(DmNoteGradient gradient)
+            {
+                var p = gradient?.TextPaint;
+                if (p != null && (p.BandCuts.Length > 2 || p.Positions[0] != 0f || p.Positions[1] != 1f))
+                    warnings?.Add(gradient.Field + ": " + I18n.Tr("dmnote_gradient_glyph"));
+            }
+            ReportGlyphLimit(idle.Gradient);
+            if (!ReferenceEquals(idle.Gradient, active.Gradient)) ReportGlyphLimit(active.Gradient);
+            if (count)
+            {
+                node.UseCountTextGradient = true;
+                node.CountTextGradientPaint = normalPaint;
+                node.CountTextGradientPaintPressed = pressedPaint;
+                node.UsePressedCountTextGradient = separate;
+                (node.CountTextGradientLeft, node.CountTextGradientRight) = normal;
+                if (separate) (node.CountTextGradientLeftPressed, node.CountTextGradientRightPressed) = pressed;
+            }
+            else
+            {
+                node.UseTextGradient = true;
+                node.TextGradientPaint = normalPaint;
+                node.TextGradientPaintPressed = pressedPaint;
+                node.UsePressedTextGradient = separate;
+                (node.TextGradientLeft, node.TextGradientRight) = normal;
+                if (separate) (node.TextGradientLeftPressed, node.TextGradientRightPressed) = pressed;
+            }
+        }
+
+        private static void ApplyDmNoteFontStyles(FmNode node, JObject raw, JObject position, JObject counter,
+            DmNoteCssMapping css, bool inline)
+        {
+            // DM Note's label defaults to bold whereas the counter defaults to weight 500.
+            // Do not leak a label's bold/italic settings into an otherwise untouched counter.
+            node.FontStyleFlags = ResolveDmNoteFontFlags(raw, position, css.Idle, inline, false, 1, out bool labelStyle);
+            node.CountFontStyleFlags = ResolveDmNoteFontFlags(counter, null, css.CounterIdle, inline, true, 0, out bool counterStyle);
+            node.UseCustomCountFontStyle = counterStyle || labelStyle && node.FontStyleFlags != node.CountFontStyleFlags;
+            node.UseCustomTextStyle = labelStyle || counterStyle;
+        }
+
+        private static int ResolveDmNoteFontFlags(JObject raw, JObject position, DmNoteCssScope css, bool inline,
+            bool count, int fallback, out bool hasStyle)
+        {
+            float weight = ReadNumber(raw, position, "fontWeight", float.NaN);
+            bool hasWeight = IsFinite(weight);
+            bool hasBold = HasAnyToken(raw, position, "fontBold");
+            bool bold = (fallback & 1) != 0;
+            if (hasWeight || hasBold || inline)
+            {
+                if (!hasWeight) weight = count ? 500f : 400f;
+                bool addBold = ReadBool(raw, position, "fontBold", !count && !hasWeight);
+                bold = weight + (addBold ? 300f : 0f) >= DmNoteCssMapping.BoldWeight;
+            }
+            int cssWeight = DmNoteCssMapping.ParseWeight(css.Property("font-weight", null, inline));
+            if (cssWeight >= 0) bold = cssWeight >= DmNoteCssMapping.BoldWeight;
+            bool italic = ReadBool(raw, position, "fontItalic", (fallback & 2) != 0);
+            bool underline = ReadBool(raw, position, "fontUnderline", (fallback & 4) != 0);
+            bool strike = ReadBool(raw, position, "fontStrikethrough", (fallback & 64) != 0);
+            string style = css.Property("font-style", null, inline);
+            if (style == "italic" || style == "oblique" || style == "normal") italic = style != "normal";
+            string decoration = css.Property("text-decoration", null, inline);
+            if (!string.IsNullOrWhiteSpace(decoration))
+            {
+                underline = decoration.IndexOf("underline", StringComparison.OrdinalIgnoreCase) >= 0;
+                strike = decoration.IndexOf("line-through", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            hasStyle = inline || hasWeight || hasBold || cssWeight >= 0 || style != null || decoration != null
+                || HasAnyToken(raw, position, "fontItalic", "fontUnderline", "fontStrikethrough",
+                    "fontLowercase", "fontUppercase", "fontSmallCaps");
+            int flags = (bold ? 1 : 0) | (italic ? 2 : 0) | (underline ? 4 : 0) | (strike ? 64 : 0);
+            if (ReadBool(raw, position, "fontLowercase", (fallback & 8) != 0)) flags |= 8;
+            if (ReadBool(raw, position, "fontUppercase", (fallback & 16) != 0)) flags |= 16;
+            if (ReadBool(raw, position, "fontSmallCaps", (fallback & 32) != 0)) flags |= 32;
             return flags;
         }
 
         private static void ApplyDmNoteRain(FmNode node, JObject raw, JObject position, DmNoteWarnings warnings)
         {
-            float width = ReadNumber(raw, position, "noteWidth", "rainWidth", 0f);
-            if (width > 0f) node.RainWidth = width;
+            float width = ReadNumber(raw, position, "noteWidth", "rainWidth", node.Width);
+            node.RainWidth = Mathf.Clamp(width, 1f, 2000f);
             // "noteHeight"/"noteSpeed" are tried FIRST because every other note-scoped field in
             // this file uses the note* prefix (noteColor/noteOpacity/noteOffsetX,Y/noteBorder*/
             // noteAlignment/noteEnabled/noteGradient/noteRadius), and only these two had a bare
@@ -701,30 +1078,62 @@ namespace JipperKeyViewer.KeyViewer
                 bottom = rain;
                 node.UseCustomRainColor = true;
             }
-            if (TryReadGradient(raw, position, "noteGradient", out Color gradientTop, out Color gradientBottom))
+            var rainGradient = TryReadGradientStops(ReadDmNoteToken(raw, position, "noteGradient") as JObject,
+                "noteGradient", false, warnings) ?? TryReadGradientStops(ReadDmNoteToken(raw, position, "noteColor") as JObject,
+                "noteColor", false, warnings);
+            if (rainGradient != null)
             {
-                top = gradientTop;
-                bottom = gradientBottom;
+                rainGradient.Vertical(out top, out bottom);
                 node.UseCustomRainColor = true;
             }
-            else if (ReadDmNoteToken(raw, position, "noteColor") is JObject gradient &&
-                TryReadGradientStops(gradient, out gradientTop, out gradientBottom))
+            if (node.UseCustomRainColor || HasAnyToken(raw, position, "noteOpacity", "noteOpacityTop", "noteOpacityBottom"))
             {
-                top = gradientTop;
-                bottom = gradientBottom;
                 node.UseCustomRainColor = true;
-            }
-            if (node.UseCustomRainColor)
-            {
-                float opacity = Mathf.Clamp01(ReadNumber(raw, position, "noteOpacity", 100f) / 100f);
-                if (float.IsNaN(opacity)) opacity = 1f;
-                top.a *= opacity;
-                bottom.a *= opacity;
+                // Modern stops carry per-stop alpha; the DmNote renderer multiplies the whole
+                // paint by noteOpacity. Only its older direct-color path reads the two end opacities.
+                bool modern = rainGradient?.Paint != null;
+                float opacity = ReadNumber(raw, position, "noteOpacity", modern ? 100f : 80f);
+                top.a *= Mathf.Clamp01((modern ? opacity : ReadNumber(raw, position, "noteOpacityTop", opacity)) / 100f);
+                bottom.a *= Mathf.Clamp01((modern ? opacity : ReadNumber(raw, position, "noteOpacityBottom", opacity)) / 100f);
                 node.RainColorTop = DmColorArray(top);
                 node.RainColorBottom = DmColorArray(bottom);
+                node.RainGradientPaint = rainGradient?.RainPaint;
+                if (node.RainGradientPaint != null)
+                {
+                    node.RainGradientPaint.Opacity = Mathf.Clamp01(opacity / 100f);
+                    node.RainGradientPaint.BindEditableEndpoints(node.RainColorTop, node.RainColorBottom);
+                }
             }
-            if (raw["noteEnabled"] != null || position["noteEnabled"] != null)
-                node.RainEnabled = ReadBool(raw, position, "noteEnabled", true);
+            node.UseCustomRainGlow = true;
+            node.RainGlowEnabled = ReadBool(raw, position, "noteGlowEnabled", false);
+            if (node.RainGlowEnabled)
+            {
+                node.RainGlowRange = Mathf.Clamp(ReadNumber(raw, position, "noteGlowSize", 10f), 0f, 50f);
+                float alpha = ReadNumber(raw, position, "noteGlowOpacity", 70f);
+                float lo = Mathf.Clamp01(ReadNumber(raw, position, "noteGlowOpacityBottom", alpha) / 100f);
+                float hi = Mathf.Clamp01(ReadNumber(raw, position, "noteGlowOpacityTop", alpha) / 100f);
+                JToken glowToken = ReadDmNoteToken(raw, position, "noteGlowColor");
+                var gradient = TryReadGradientStops(ReadDmNoteToken(raw, position, "noteGlowGradient") as JObject,
+                    "noteGlowGradient", false, warnings) ?? TryReadGradientStops(glowToken as JObject, "noteGlowColor", false, warnings);
+                Color low = Color.white, high = Color.white;
+                if (gradient == null && glowToken == null && rainGradient != null)
+                    gradient = rainGradient.ColorOnly("noteGlowColor");
+                if (gradient != null)
+                {
+                    gradient.Vertical(out high, out low);
+                    if (gradient.RainPaint != null) warnings.Add(I18n.Tr("dmnote_flat_glow"));
+                }
+                else high = low = ReadColor(raw, position, glowToken == null ? "noteColor" : "noteGlowColor", Color.white);
+                node.RainGlowOpacity = Mathf.Max(lo, hi);
+                if (node.RainGlowOpacity > 0f)
+                {
+                    high.a *= hi / node.RainGlowOpacity;
+                    low.a *= lo / node.RainGlowOpacity;
+                }
+                node.RainGlowFollowBody = false;
+                node.RainGlowColor = DmColorArray(low);
+                if (!high.Equals(low)) node.RainGlowColorTop = DmColorArray(high);
+            }
             if (raw["quartzNoteShadow"] != null || position["quartzNoteShadow"] != null)
             {
                 node.UseCustomRainShadow = true;
@@ -733,21 +1142,10 @@ namespace JipperKeyViewer.KeyViewer
                 node.RainShadowOffsetX = Mathf.Clamp(ReadNumber(raw, position, "quartzNoteShadowX", 3f), -64f, 64f);
                 node.RainShadowOffsetY = Mathf.Clamp(ReadNumber(raw, position, "quartzNoteShadowY", -3f), -64f, 64f);
             }
-            // The border width lives under BOTH spellings. `borderWidth` is key-scoped and is what
-            // the real preset uses ("borderWidth": null next to a populated borderColor), while
-            // `noteBorderWidth` is the note-scoped variant. Only the note-scoped one was read, so
-            // every imported key resolved to a 0px border and the imported colours were never
-            // drawn — the key looked borderless even though borderColor and activeBorderColor were
-            // both present.
-            // 边框宽度在两种拼写下都存在：`borderWidth` 是按键作用域、也是真实预设使用的那个
-            // （与有值的 borderColor 并列出现 "borderWidth": null），`noteBorderWidth` 才是雨滴
-            // 作用域的变体。此前只读雨滴作用域那个，于是每个导入的按键边框宽度都是 0，那两个颜色
-            // 永远画不出来——明明 borderColor 与 activeBorderColor 都有值。
-            float borderWidth = Mathf.Clamp(
-                ReadNumber(raw, position, "borderWidth", "noteBorderWidth", 0f), 0f, 20f);
-
-            if (borderWidth > 0f || raw["noteBorderColor"] != null || position["noteBorderColor"] != null)
+            float borderWidth = ReadNumber(raw, position, "noteBorderWidth", float.NaN);
+            if (IsFinite(borderWidth) || HasAnyToken(raw, position, "noteBorderColor"))
             {
+                borderWidth = IsFinite(borderWidth) ? Mathf.Clamp(borderWidth, 0f, 20f) : 0f;
                 node.UseCustomRainOutline = true;
                 node.RainOutlineEnabled = borderWidth > 0f;
                 node.RainOutlineWidth = borderWidth;
@@ -774,26 +1172,52 @@ namespace JipperKeyViewer.KeyViewer
                 warnings.Add(I18n.Tr("dmnote_skip_ghost"));
         }
 
-        /// <summary>Pick the tab to import. The returned name is ALWAYS a tab that really exists in
-        /// the position tables (or "default" for a table-less document), so the element lookup and
-        /// the `keys[tab]` name array can never drift onto different tabs. The earlier version fell
-        /// back to the first array inside SelectDmNoteTabArray while still reading names for the
-        /// requested tab, which silently bound every key to the wrong name. Also: `||` binds looser
-        /// than `&&`, so a null selectedKeyType used to reach TabExists(stats, null) and throw
-        /// ArgumentNullException out of the JObject indexer. / 选中的 tab 名必定真实存在，避免元素与
-        /// 键名数组取自不同 tab；并修正 selectedKeyType 缺失时 JObject[null] 抛异常的优先级 bug。</summary>
-        private static string SelectDmNoteTab(JObject root, JToken keys, JToken stats)
+        /// <summary>Keep both position arrays, bindings and per-tab settings on the same page.
+        /// Only a missing selection can fall back to another page.</summary>
+        private static (string Name, JArray Keys, JArray Stats) SelectDmNoteTab(JObject root, JToken keys, JToken stats)
         {
+            (string Name, JArray Keys, JArray Stats) ReadTab(string tab)
+            {
+                var keyRows = SelectDmNoteTabArray(keys, tab);
+                var statRows = SelectDmNoteTabArray(stats, tab);
+                // Count all raw rows, including those that cannot produce a node, before
+                // probing a fallback page or constructing any nodes for the selected page.
+                if ((long)(keyRows?.Count ?? 0) + (statRows?.Count ?? 0) > MaxDmNoteElements)
+                    throw new FormatException("too many elements (max " + MaxDmNoteElements + ")");
+                return (tab, keyRows, statRows);
+            }
+
             string selected = root["selectedKeyType"]?.ToString();
             if (!string.IsNullOrWhiteSpace(selected)
                 && (TabExists(keys, selected) || TabExists(stats, selected)))
-                return selected;
-            string first = FirstTab(keys) ?? FirstTab(stats);
-            return string.IsNullOrEmpty(first) ? "default" : first;
-        }
+                return ReadTab(selected); // An explicitly empty page is still the user's selection.
 
-        private static string FirstTab(JToken table)
-            => table is JObject obj ? obj.Properties().Select(p => p.Name).FirstOrDefault() : null;
+            var inspected = new HashSet<JArray>();
+            bool HasNode(JArray rows, bool stat)
+            {
+                // In the legacy flat form the same array can accompany several named pages.
+                if (rows == null || rows.Count == 0 || !inspected.Add(rows)) return false;
+                foreach (var raw in rows.OfType<JObject>())
+                {
+                    int type = stat ? ResolveDmNoteStatType(raw, null) : 0;
+                    if ((!stat || type != 0) && TryReadDmNoteBounds(raw, raw["position"] as JObject, type, out _))
+                        return true;
+                }
+                return false;
+            }
+
+            var keyTabs = (keys as JObject)?.Properties() ?? Enumerable.Empty<JProperty>();
+            var statTabs = (stats as JObject)?.Properties() ?? Enumerable.Empty<JProperty>();
+            string firstWithRows = null;
+            foreach (var tab in keyTabs.Concat(statTabs))
+            {
+                var candidate = ReadTab(tab.Name);
+                if (HasNode(candidate.Keys, false) || HasNode(candidate.Stats, true)) return candidate;
+                if (candidate.Keys?.Count > 0 || candidate.Stats?.Count > 0) firstWithRows ??= tab.Name;
+            }
+            // With no usable page, preserve the distinction between unsupported rows and no rows.
+            return ReadTab(firstWithRows ?? "default");
+        }
 
         private static bool TabExists(JToken table, string tab)
         {
@@ -812,24 +1236,13 @@ namespace JipperKeyViewer.KeyViewer
             return null;
         }
 
-        /// <summary>Classify a stat panel. A panel with no statType and no type is a nameless panel,
-        /// NOT a key name — the caller only passes a name here when the key-name array is a true
-        /// parallel array of the stat elements, so a non-empty `name` really is a panel label and
-        /// there is no way to tell KPS from Total by it. Guessing "key" and dropping the panel is the
-        /// safe half; what matters is that the reason reaches the user instead of a generic
-        /// "unsupported panel" line that points at the wrong cause.
-        /// 判定统计面板的类型。没有 statType 也没有 type 的面板是**无名义面板**，不是键名——调用方
-        /// 只在键名数组确实是统计元素的等长平行数组时才会传名字，故非空 `name` 确实是面板标签，
-        /// 无法由它区分 KPS 与 Total。猜成「按键」并丢弃是安全的一半；关键是要让真实原因到达
-        /// 用户，而不是一条指向错误原因的泛化「不支持的面板」提示。
-        /// </summary>
-        private static int ResolveDmNoteStatType(JObject raw, string name, DmNoteWarnings warnings)
+        private static int ResolveDmNoteStatType(JObject raw, DmNoteWarnings warnings)
         {
             JObject position = raw["position"] as JObject ?? raw;
-            string type = ReadString(raw, position, "statType", ReadString(raw, position, "type", name)).ToLowerInvariant();
+            string type = ReadString(raw, position, "statType", ReadString(raw, position, "type", "")).ToLowerInvariant();
             if (type.Contains("total")) return 2;
             if (type.Contains("kps") && !type.Contains("avg") && !type.Contains("max")) return 1;
-            warnings.Add(string.IsNullOrEmpty(type)
+            warnings?.Add(string.IsNullOrEmpty(type)
                 ? I18n.Tr("dmnote_skip_stat_untyped")
                 : I18n.Tr("dmnote_skip_stat"));
             return 0;
@@ -842,10 +1255,57 @@ namespace JipperKeyViewer.KeyViewer
             return 1;
         }
 
+        private static string ApplyDmNoteKeySlot(FmNode node, JToken slot)
+        {
+            if (slot == null || slot.Type == JTokenType.Null) return "";
+            if (slot.Type == JTokenType.String || slot.Type == JTokenType.Integer)
+            {
+                string label = slot.ToString();
+                node.KeyBind = ResolveDmNoteKeyName(label);
+                return label;
+            }
+            if (slot is JObject multi && multi["keys"] is JArray members && members.Count >= 2
+                && members.Count <= FmKeyBinding.MaxMembers && multi["match"]?.Type == JTokenType.String)
+            {
+                string mode = (string)multi["match"];
+                if (mode == "all" || mode == "any")
+                {
+                    var names = new string[members.Count];
+                    for (int i = 0; i < members.Count; i++)
+                    {
+                        string member = members[i].Type == JTokenType.String ? (string)members[i] : "";
+                        if (member.IndexOf('+') < 0 && member.IndexOf('|') < 0)
+                            names[i] = ResolveDmNoteKeyName(member);
+                    }
+                    node.KeyBind = string.Join(mode == "any" ? "|" : "+", names);
+                    if (node.Binding.IsBound) return node.Binding.DisplayName;
+                    node.KeyBind = "";
+                }
+            }
+            // Never drop just the unknown member of a chord: doing so changes which presses count.
+            return "";
+        }
+
+        private static int ReadDmNoteCount(JObject raw, JObject position)
+        {
+            if (!(ReadDmNoteToken(raw, position, "count") is JValue token)) return 0;
+            string text = Convert.ToString(token.Value, CultureInfo.InvariantCulture);
+            if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long integer))
+                return (int)Math.Max(0L, Math.Min(int.MaxValue, integer));
+            if (token.Type == JTokenType.Integer) return text.StartsWith("-", StringComparison.Ordinal) ? 0 : int.MaxValue;
+            // Accept older fractional/numeric-string counts with the same midpoint rule, without
+            // passing through single precision. A double represents every destination int exactly.
+            if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double value)
+                || double.IsNaN(value) || double.IsInfinity(value)) return 0;
+            return (int)Math.Round(Math.Min(int.MaxValue, Math.Max(0d, value)), MidpointRounding.ToEven);
+        }
+
         private static string ResolveDmNoteKeyName(string value)
         {
             if (string.IsNullOrWhiteSpace(value)) return "";
             string label = value.Trim();
+            if (label == "=") return KeyCode.Equals.ToString();
+            if (label == "*") return KeyCode.KeypadMultiply.ToString();
             // DmNote names the main number row with single digits and uses multi-digit VK labels too.
             if (label.Length == 1 && label[0] >= '0' && label[0] <= '9')
                 return ((KeyCode)((int)KeyCode.Alpha0 + label[0] - '0')).ToString();
@@ -943,7 +1403,7 @@ namespace JipperKeyViewer.KeyViewer
                 case "EQUAL": case "EQUALS": return KeyCode.Equals.ToString();
                 case "SEMICOLON": return KeyCode.Semicolon.ToString();
                 case "QUOTE": return KeyCode.Quote.ToString();
-                case "BACKQUOTE": case "SECTION": return KeyCode.BackQuote.ToString();
+                case "BACKQUOTE": case "GRAVE": case "SECTION": return KeyCode.BackQuote.ToString();
                 case "SQUAREBRACKETOPEN": case "OPENBRACKET": case "LBRACKET": return KeyCode.LeftBracket.ToString();
                 case "SQUAREBRACKETCLOSE": case "CLOSEBRACKET": case "RBRACKET": return KeyCode.RightBracket.ToString();
                 case "BACKSLASH": return KeyCode.Backslash.ToString();
@@ -1027,18 +1487,44 @@ namespace JipperKeyViewer.KeyViewer
 
         private static float[] DmColorArray(Color c) => new[] { c.r, c.g, c.b, c.a };
 
-        private static bool TryReadGradient(JObject p, string name, out Color top, out Color bottom)
-            => TryReadGradient(p, null, name, out top, out bottom);
-
-        private static bool TryReadGradient(JObject outer, JObject inner, string name, out Color top, out Color bottom)
-            => TryReadGradientStops(ReadDmNoteToken(outer, inner, name) as JObject, out top, out bottom);
-
-        private static bool TryReadGradientStops(JObject gradient, out Color top, out Color bottom)
+        private static DmNoteGradient TryReadGradientStops(JObject gradient, string field, bool legacyHorizontal,
+            DmNoteWarnings warnings)
         {
-            bool hasTop = TryReadColor(gradient, "top", out top);
-            bool hasBottom = TryReadColor(gradient, "bottom", out bottom);
-            if (!hasBottom) bottom = top;
-            return hasTop || hasBottom;
+            if (gradient == null) return null;
+            if (!(gradient["stops"] is JArray stops))
+            {
+                bool hasTop = TryReadColor(gradient, "top", out Color top);
+                bool hasBottom = TryReadColor(gradient, "bottom", out Color bottom);
+                if (!hasTop && !hasBottom) return null;
+                // Old text profiles used top/bottom as their left/right stops.
+                return new DmNoteGradient(field, legacyHorizontal ? 90f : 180f, top,
+                    hasBottom ? bottom : top);
+            }
+
+            // DM Note clamps positions and stably sorts before keeping its first eight stops.
+            var sorted = new List<(float Position, Color Color)>(8);
+            foreach (JToken token in stops)
+            {
+                var stop = token as JObject;
+                float pos = ReadNumber(stop, null, "pos", float.NaN);
+                if (!IsFinite(pos) || !TryReadColor(stop, "color", out Color color))
+                {
+                    sorted.Clear();
+                    break;
+                }
+                pos = Mathf.Clamp01(pos);
+                int at = 0;
+                while (at < sorted.Count && sorted[at].Position <= pos) at++;
+                if (at == 8) continue;
+                if (sorted.Count == 8) sorted.RemoveAt(7);
+                sorted.Insert(at, (pos, color));
+            }
+            if (sorted.Count < 2 || HasUnreadableNumber(gradient, null, "angle"))
+            {
+                warnings?.Add(field + ": " + I18n.Tr("dmnote_gradient_invalid"));
+                return null;
+            }
+            return DmNoteGradient.FromStops(field, ReadNumber(gradient, null, "angle", 90f), sorted);
         }
 
         private static Color ReadColor(JObject outer, JObject inner, string name, Color fallback)

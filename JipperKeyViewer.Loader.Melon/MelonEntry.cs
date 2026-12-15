@@ -17,8 +17,7 @@ namespace JipperKeyViewer.LoaderMelon
         private Rect _settingsRect;
         private Vector2 _settingsScroll;
 
-        private static MelonPreferences_Category _prefs;
-        private static MelonPreferences_Entry<string> _hotkeyEntry;
+        private MelonPreferences_Entry<string> _hotkeyEntry;
         private bool _capturingHotkey;
 
         /// <summary>Window visibility for the rebind-capture gate (IModLoader). / 供改键捕获门控查询的窗口可见性(IModLoader)。</summary>
@@ -42,8 +41,8 @@ namespace JipperKeyViewer.LoaderMelon
             // **游戏安装目录**的状态。改为明确报错并保持关闭，让用户看得见原因并修好偏好文件。
             try
             {
-                _prefs = MelonPreferences.CreateCategory("JipperKeyViewer", "Jipper Key Viewer");
-                _hotkeyEntry = _prefs.CreateEntry("Hotkey", "F1",
+                var prefs = MelonPreferences.CreateCategory("JipperKeyViewer", "Jipper Key Viewer");
+                _hotkeyEntry = prefs.CreateEntry("Hotkey", "F1",
                     "Settings Hotkey", "Key to open/close settings window");
             }
             catch (System.Exception e)
@@ -70,7 +69,7 @@ namespace JipperKeyViewer.LoaderMelon
             // 任何东西能关掉它。随后用**新版 DLL** 重载会在旁边多出**第二个** JipperKeyViewer
             // 组件——两层画布叠加、两条 Update 循环读同一批物理按键，于是每次按压计数翻倍，
             // 而旧组件仍在写配置。
-            Main.Shutdown();
+            if (Main.IsActiveLoader(_handler)) Main.Shutdown();
             _handler = null;
             _initialized = false;
             _hotkeyEntry = null;
@@ -85,7 +84,7 @@ namespace JipperKeyViewer.LoaderMelon
                 // files into the game install folder.
                 // 仅在 Init 确实跑过时才启用。偏好创建失败时 EnableNow() 会在没有加载器的情况下
                 // 启动 Mod——正是过去会把 Mod 文件写进游戏安装目录的状态。
-                if (_handler == null) return;
+                if (!Main.IsActiveLoader(_handler)) return;
                 // Latch AFTER a SUCCESSFUL enable, not before. EnableKeyViewer swallows its own
                 // build failures into a logged clean-retry state, and Melon has no OnToggle to
                 // retry with — so a latch set before the call made a transient first-scene
@@ -114,7 +113,7 @@ namespace JipperKeyViewer.LoaderMelon
             // errors". / Init 在偏好创建失败时把它置 null（Mod 保持关闭）。MelonLoader 无论如何都
             // 每帧调 OnUpdate，故无此守卫时"保持关闭"的状态每秒产生 60+ 次 NullReferenceException
             // ——真正的那行错误会被上千条堆栈淹没，让"保持关闭"看起来像"疯狂报错"。
-            if (_hotkeyEntry == null) return;
+            if (_hotkeyEntry == null || !Main.IsActiveLoader(_handler)) return;
 
             if (_capturingHotkey)
             {
@@ -213,7 +212,7 @@ namespace JipperKeyViewer.LoaderMelon
 
         public override void OnGUI()
         {
-            if (!_settingsWindowVisible) return;
+            if (!_settingsWindowVisible || !Main.IsActiveLoader(_handler)) return;
 
             // Clamp window to current screen resolution / 根据当前分辨率更新窗口
             _settingsRect.width = Mathf.Min(_settingsRect.width, Screen.width);
@@ -236,6 +235,7 @@ namespace JipperKeyViewer.LoaderMelon
 
         public override void OnApplicationQuit()
         {
+            if (!Main.IsActiveLoader(_handler)) return;
             var kv = KeyViewer.KeyViewer.instance;
             if (kv != null) kv.SaveSettings();
         }

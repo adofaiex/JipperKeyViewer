@@ -131,11 +131,11 @@ internal static partial class Program
             (long)historyType.GetField("snapshotBytes", Hidden)!.GetValue(history)! == 0,
             "clearing history releases delete-count accounting");
 
-        // Explicit count edits retain their fixed before/after semantics; only deletion entries
-        // acquire the latest count before redo.
+        // Explicit count edits retain their fixed before/after semantics in both directions.
         object edit = Activator.CreateInstance(countType, Hidden, binder: null,
             args: new object[] { new Dictionary<int, int> { [3] = 20 }, 25 }, culture: null)!;
-        Method(countType, "CaptureBeforeRedo").Invoke(edit, new object[] { nodes });
+        Method(countType, "CaptureRemoving").Invoke(edit, new object[] { nodes, false });
+        Method(countType, "CaptureRemoving").Invoke(edit, new object[] { nodes, true });
         apply.Invoke(edit, new object[] { nodes, true });
         Check(survivor.Count == 20, "delete-count preservation does not change manual count undo semantics");
         apply.Invoke(edit, new object[] { nodes, false });

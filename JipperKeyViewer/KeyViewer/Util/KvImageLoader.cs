@@ -57,6 +57,7 @@ namespace JipperKeyViewer.KeyViewer.Util
         private static readonly Dictionary<string, CachedTexture> textureCache
             = new Dictionary<string, CachedTexture>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<Texture2D> cachedOwnership = new HashSet<Texture2D>();
+        internal static event Action<string, Texture2D> CachedImageChanged;
         /// <summary>Full-rect Sprite wrappers for cached textures. The wrapper is cheap, but
         /// creating one per drop would churn managed/GC state; key it alongside its texture so a
         /// texture refresh invalidates the wrapper too. / 缓存贴图的整图 Sprite 包装。包装本身
@@ -79,6 +80,15 @@ namespace JipperKeyViewer.KeyViewer.Util
         /// 与视频账本的 256 MB 保持一致。</summary>
         private const long MaxCachedImageBytes = 256L * 1024 * 1024;
         private static long liveCachedImageBytes;
+        private static ProfileData imageProfile;
+
+        internal static bool BeginProfile(ProfileData profile)
+        {
+            if (ReferenceEquals(imageProfile, profile)) return false;
+            ReleaseCachedTextures();
+            imageProfile = profile;
+            return true;
+        }
 
         /// <summary>Is this texture owned by the cross-rebuild cache? A caller that is tearing down
         /// per-rebuild state must NOT destroy it — the next rebuild will hand out the same instance.
@@ -87,11 +97,13 @@ namespace JipperKeyViewer.KeyViewer.Util
         internal static bool IsCacheOwned(Texture2D tex)
             => tex != null && cachedOwnership.Contains(tex);
 
-        /// <summary>Destroy every cached texture. Call on FULL teardown only (disable / OnDestroy),
-        /// never per rebuild. / 销毁全部缓存贴图。仅在**完全**拆解时调用（禁用 / OnDestroy），
-        /// 绝不可逐次构建调用。</summary>
+        /// <summary>Release the previous profile's cached sprites, textures and refusals on a
+        /// profile change or teardown. Same-profile rebuilds reuse them.</summary>
         internal static void ReleaseCachedTextures()
         {
+            imageProfile = null;
+            foreach (Sprite sprite in cachedSprites.Values)
+                if (sprite != null) UnityEngine.Object.Destroy(sprite);
             foreach (KeyValuePair<string, CachedTexture> pair in textureCache)
             {
                 Texture2D tex = pair.Value?.Texture;
@@ -112,6 +124,7 @@ namespace JipperKeyViewer.KeyViewer.Util
                 if (cache == null) continue;
                 foreach (KeyValuePair<string, CachedPreblur> pair in cache)
                 {
+                    if (pair.Value?.Sprite != null) UnityEngine.Object.Destroy(pair.Value.Sprite);
                     Texture2D tex = pair.Value?.Texture;
                     if (tex == null) continue;
                     try { UnityEngine.Object.Destroy(tex); }
@@ -160,13 +173,37 @@ namespace JipperKeyViewer.KeyViewer.Util
             = new Dictionary<string, CachedRefusal>(StringComparer.OrdinalIgnoreCase);
         private const int MaxTextureRefusals = 256;
 
+        internal static bool ImageFileExists(string fullPath)
+        {
+            if (File.Exists(fullPath)) return true;
+            // A missing file never reaches LoadTextureCached. Detach users of the old image
+            // when a lookup first observes its removal, including when a rain key requests it.
+            if (textureCache.TryGetValue(fullPath, out CachedTexture hit)) EvictImage(fullPath, hit);
+            return false;
+        }
+
+        private static void EvictImage(string path, CachedTexture hit)
+        {
+            textureCache.Remove(path);
+            cachedOwnership.Remove(hit.Texture);
+            liveCachedImageBytes = Math.Max(0L, liveCachedImageBytes - (long)hit.LastWidth * hit.LastHeight * 4L);
+            CachedImageChanged?.Invoke(path, null);
+            if (cachedSprites.TryGetValue(path, out Sprite sprite))
+            {
+                cachedSprites.Remove(path);
+                if (sprite != null) UnityEngine.Object.Destroy(sprite);
+            }
+            try { if (hit.Texture != null) UnityEngine.Object.Destroy(hit.Texture); }
+            catch (Exception) { /* already gone during teardown */ }
+        }
+
         /// <summary>Load a PNG, reusing the previous decode when the file is unchanged. For callers
         /// that re-request the same paths on every rebuild. / 加载 PNG，文件未变时复用上次的解码结果。
         /// 供那些每次重建都重新请求同一批路径的调用方使用。</summary>
         internal static Texture2D LoadTextureCached(string path)
         {
             if (string.IsNullOrEmpty(path)) return null;
-            if (textureCache.TryGetValue(path, out CachedTexture hit) && hit?.Texture != null)
+            if (textureCache.TryGetValue(path, out CachedTexture hit))
             {
                 // A stat is microseconds; a re-decode is tens of milliseconds. Comparing mtime+length
                 // is what keeps an image the user just replaced from showing the previous artwork.
@@ -175,21 +212,11 @@ namespace JipperKeyViewer.KeyViewer.Util
                 try
                 {
                     FileInfo fi = new FileInfo(path);
-                    if (fi.Exists && fi.LastWriteTimeUtc == hit.LastWriteUtc && fi.Length == hit.Length)
+                    if (hit.Texture != null && fi.Exists && fi.LastWriteTimeUtc == hit.LastWriteUtc && fi.Length == hit.Length)
                         return hit.Texture;
                 }
                 catch (Exception) { /* fall through to a reload */ }
-                textureCache.Remove(path);
-                cachedOwnership.Remove(hit.Texture);
-                try { UnityEngine.Object.Destroy(hit.Texture); }
-                catch (Exception) { /* already gone */ }
-                // Returning the evicted texture's bytes is what lets a document that swaps one
-                // large image for another keep working instead of slowly starving its own budget.
-                // 归还被逐出贴图的字节，一个把大图换成另一张的文档才能继续工作，而不是慢慢饿死
-                // 自己的预算。
-                liveCachedImageBytes -= (long)hit.LastWidth * hit.LastHeight * 4L;
-                if (liveCachedImageBytes < 0) liveCachedImageBytes = 0;
-                cachedSprites.Remove(path);
+                EvictImage(path, hit);
             }
             // Negative-cache gate: a stat is microseconds; re-reading + re-decoding a refused file
             // (and re-logging it) is the exact per-frame cost the rebuild loop cannot afford.
@@ -261,17 +288,26 @@ namespace JipperKeyViewer.KeyViewer.Util
                 // it is owned by the caller's usual teardown, which will destroy it as before.
                 // 无法记录缓存（两次打开之间路径消失）：仍把贴图交出去——它由调用方原有的拆除路径
                 // 持有，会照旧被销毁。
+                return loaded;
             }
+            CachedImageChanged?.Invoke(path, loaded);
             return loaded;
         }
 
-        /// <summary>Get or create a full-rect sprite for a cached rain texture. Use this only on
-        /// paths whose lifetime is owned by the cross-rebuild cache. / 获取或创建缓存雨滴贴图的
-        /// 整图 Sprite。仅用于由跨重建缓存持有生命周期的路径。</summary>
-        internal static Sprite GetOrCreateRainSprite(string path)
+        // Callers without their own texture lifetime cannot take an uncacheable decode.
+        internal static Texture2D LoadOwnedImage(string path)
         {
-            if (string.IsNullOrEmpty(path)) return null;
             Texture2D texture = LoadTextureCached(path);
+            if (texture == null || IsCacheOwned(texture)) return texture;
+            UnityEngine.Object.Destroy(texture);
+            return null;
+        }
+
+        internal static Sprite GetOrCreateImageSprite(string path) => SpriteForImage(path, LoadOwnedImage(path));
+
+        // Rebinding a live key after a cache replacement must not open the same file again.
+        internal static Sprite SpriteForImage(string path, Texture2D texture)
+        {
             if (texture == null) return null;
             if (cachedSprites.TryGetValue(path, out Sprite sprite) && sprite != null) return sprite;
             try
@@ -283,7 +319,7 @@ namespace JipperKeyViewer.KeyViewer.Util
             }
             catch (Exception e)
             {
-                Loader.Error($"KeyViewer: failed to create rain sprite from '{path}': {e.Message}");
+                Loader.Error($"KeyViewer: failed to create sprite from '{path}': {e.Message}");
                 return null;
             }
         }
@@ -374,9 +410,9 @@ namespace JipperKeyViewer.KeyViewer.Util
         internal static Sprite GetOrCreateRainSprite(string path, byte blurLevel)
         {
             if (string.IsNullOrEmpty(path)) return null;
-            if (blurLevel <= 0) return GetOrCreateRainSprite(path);
+            if (blurLevel <= 0) return GetOrCreateImageSprite(path);
             if (blurLevel > ProfileData.MaxRainBlurLevel) blurLevel = ProfileData.MaxRainBlurLevel;
-            Sprite baseSprite = GetOrCreateRainSprite(path);
+            Sprite baseSprite = GetOrCreateImageSprite(path);
             if (baseSprite == null) return null;
             Texture2D srcTex = baseSprite.texture;
             if (srcTex == null) return baseSprite;

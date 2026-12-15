@@ -120,6 +120,7 @@ namespace JipperKeyViewer.KeyViewer
         private float fmLastClickTime = -10f;
         private Vector2 fmLastClickPos = new Vector2(float.MinValue, float.MinValue);
         private FmNode fmCaptureNode;
+        private char fmCaptureJoin; // '\0' replaces; '+' and '|' extend the current binding.
         /// <summary>Node whose GHOST key is being captured (separate from the main binding
         /// capture). / 正在捕获鬼键的节点（与主键绑定捕获相互独立）。</summary>
         private FmNode fmCaptureGhostNode;
@@ -365,6 +366,7 @@ namespace JipperKeyViewer.KeyViewer
         private void EditorApplyPreset(int styleIndex, bool newProfile = true)
         {
             if (styleIndex < 0 || styleIndex >= 8) return; // 0-7 = 12K/16K/20K/10K/8K/14K/24K/108K
+            if (newProfile && (hostDestroyPending || !ReferenceEquals(instance, this))) return;
             KeyviewerStyle style = (KeyviewerStyle)styleIndex;
             List<FmNode> nodes = BuildPresetNodes(style, out int nextId);
             if (!newProfile)
@@ -376,7 +378,7 @@ namespace JipperKeyViewer.KeyViewer
                 // 追加进当前画布——现有节点原封不动（此前误做成整画布替换）。批次先落入自己的
                 // 新建图层组——按组的面板唯一性因此能保住预设的 KPS/Total（即使其它组已有
                 // 面板）。与现有节点重叠时整体挪到空白处。
-                string presetGroupId = "g" + Settings.Data.LayerGroupNextId++;
+                string presetGroupId = Settings.Data.AllocateLayerGroupId();
                 Settings.Data.LayerGroups.Add(new FmLayerGroup
                 {
                     Id = presetGroupId,
@@ -418,54 +420,68 @@ namespace JipperKeyViewer.KeyViewer
                 EnsureCustomNodes();
                 editorSelection.Clear();
                 editorSelection.AddRange(add);
-                PushEditorHistory(false);
+                PushEditorCreation(add);
                 EditorMutated();
                 return;
             }
-            // Flush the CURRENT layout to its file before switching. / 切换前先把当前布局落盘。
-            // Guarded: this is a GUILayout call site, so an IOException here would escape the
-            // callback and permanently corrupt the editor's layout — and the red banner (which
-            // only SaveSettings sets) would never appear.
-            // 加保护：这是 GUILayout 调用点，IOException 从此逃出会**永久**破坏编辑器布局，
-            // 而红色横幅（只有 SaveSettings 会设置）永远不会出现。
-            bool savedCurrent = false;
-            GuardedSave("the current layout", () => { SaveCurrentProfile(); savedCurrent = true; });
-            if (!savedCurrent) return;
-            // Free profile name: "16K-预设", "16K-预设 2", ... / 空闲配置名。
-            string baseName = KeyLayoutNames[styleIndex] + "-" + I18n.Tr("fm_presets");
-            var existing = new HashSet<string>(Settings.ProfileNames ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
-            // ALSO check the disk: ProfileNames is only refreshed when the list is expanded, so a
-            // file copied into Profiles/ by hand (or any orphan left behind) is not in the set —
-            // and the preset would silently overwrite it. .jkv import and Save-As already do this.
-            // 同时检查磁盘：ProfileNames 只在展开列表时同步，用户手动拷进 Profiles/ 的文件（或
-            // 任何孤儿文件）都不在集合里，预设会直接覆盖它。.jkv 导入与另存为都已这样做。
-            string name = baseName;
-            for (int k = 2; existing.Contains(name) || File.Exists(GetProfilePath(name)); k++) name = baseName + " " + k;
-            // Clone the whole ProfileData so global settings/colors/fonts carry over, then swap in
-            // the preset nodes. / 整体克隆 ProfileData 以携带全局设置/配色/字体，再换入预设节点。
-            ProfileData pd = JsonConvert.DeserializeObject<ProfileData>(
-                JsonConvert.SerializeObject(Settings.Data, ProfileData.ProfileSerializer),
-                ProfileData.ProfileSerializer);
-            if (pd == null) return;
-            // The preset batch lands in its own layer group here too. /
-            // 新建配置路径同样让预设批次落入自己的图层组。
-            string newGroupId = "g" + pd.LayerGroupNextId++;
-            pd.LayerGroups.Add(new FmLayerGroup { Id = newGroupId, Name = KeyLayoutNames[styleIndex] + "-" + I18n.Tr("fm_presets"), Visible = true });
-            foreach (FmNode n in nodes) n.GroupId = newGroupId;
-            pd.CustomNodes = nodes;
-            pd.CustomNodeNextId = nextId;
-            Settings.CurrentProfile = name;
-            var list = new List<string>(Settings.ProfileNames ?? Array.Empty<string>()) { name };
-            Settings.ProfileNames = list.ToArray();
-            Settings.Data = pd;
-            EnsureCustomNodes();
-            // The document identity changed along with the profile. Reuse the same full
-            // transient reset as SwitchProfile so stale selections, clipboard entries, capture
-            // state, gestures, and ghost-key edges cannot cross into the preset profile.
-            // 文档身份已随 Profile 更换；复用与 SwitchProfile 相同的瞬态清理，避免旧选区、
-            // 剪贴板、捕获、手势和鬼键边沿状态进入预设 Profile。
-            ResetEditorHistoryForProfileSwitch();
-            EditorMutated();
+            string oldName = Settings.CurrentProfile;
+            string[] oldNames = Settings.ProfileNames;
+            ProfileData oldData = Settings.Data;
+            // Serialization refreshes these mirrors and stamps even before the file write.
+            var oldNodes = oldData.CustomNodesData;
+            var oldGroups = oldData.LayerGroupsData;
+            int oldVersion = oldData.DataVersion, oldDefaults = oldData.NodeDefaultsVersion;
+            int oldTab = Settings.UiTab;
+            bool committed = false;
+            GuardedSave("the preset profile", () =>
+            {
+                if (profileLoadError != null) throw new IOException(profileLoadError);
+                string sourceJson = SerializeCurrentProfileForSave();
+                var preset = JsonConvert.DeserializeObject<ProfileData>(sourceJson, ProfileData.ProfileSerializer);
+                if (preset == null) throw new InvalidDataException("Could not clone the current profile");
+
+                string baseName = KeyLayoutNames[styleIndex] + "-" + I18n.Tr("fm_presets");
+                var used = new HashSet<string>(oldNames ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase) { oldName };
+                string name = baseName;
+                for (int k = 2; used.Contains(name) || File.Exists(GetProfilePath(name)); k++)
+                    name = baseName + " " + k;
+                string groupId = preset.AllocateLayerGroupId();
+                preset.LayerGroups.Add(new FmLayerGroup { Id = groupId, Name = baseName, Visible = true });
+                foreach (FmNode node in nodes) node.GroupId = groupId;
+                preset.CustomNodes = nodes;
+                preset.CustomNodeNextId = nextId;
+
+                Settings.CurrentProfile = name;
+                Settings.ProfileNames = (oldNames ?? Array.Empty<string>()).Concat(new[] { name }).ToArray();
+                Settings.Data = preset;
+                Settings.UiTab = settingsGuiTab;
+                EnsureCustomNodes();
+                if (IsCustomLayout) RecalculateCustomTotalCount();
+                SavePresetWithOutgoingProfile(oldName, oldData, sourceJson);
+                committed = true;
+            }, () =>
+            {
+                Settings.CurrentProfile = oldName;
+                Settings.ProfileNames = oldNames;
+                Settings.Data = oldData;
+                oldData.CustomNodesData = oldNodes;
+                oldData.LayerGroupsData = oldGroups;
+                oldData.DataVersion = oldVersion;
+                oldData.NodeDefaultsVersion = oldDefaults;
+                Settings.UiTab = oldTab;
+            });
+            if (!committed) return;
+
+            guiSaveDirty = false;
+            // History, selection, preview textures and the live overlay still belong to the
+            // old canvas until both the preset file and its active name are on disk.
+            try
+            {
+                ResetEditorHistoryForProfileSwitch();
+                if (KeyViewerObject == null) KvImageLoader.BeginProfile(Settings.Data);
+                else if (IsCustomLayout) ResetKeyViewer();
+            }
+            catch (Exception e) { Loader.Error($"Preset '{Settings.CurrentProfile}' was saved but could not be displayed: {e.Message}"); }
         }
 
         private List<FmNode> BuildPresetNodes(KeyviewerStyle style, out int nextId)
@@ -532,7 +548,6 @@ namespace JipperKeyViewer.KeyViewer
                     FmNode n = NewNode(0, x, cy, w, h);
                     KeyCode kc = s.idx < binds.Length ? binds[s.idx] : KeyCode.None;
                     if (kc != KeyCode.None) n.KeyBind = kc.ToString();
-                    if (s.idx < counts.Length) n.Count = counts[s.idx];
                     nodes.Add(n);
                 }
                 if (Settings.Data.FullKeyboardShowKpsTotal)
@@ -823,7 +838,7 @@ namespace JipperKeyViewer.KeyViewer
             // 目标都是刚创建的这个。
             fmActiveNode = node;
             if (focusVideoPath) fmFocusVideoPathNextPass = true;
-            PushEditorHistory(false);
+            PushEditorCreation(editorSelection);
             EditorMutated();
         }
 
@@ -921,7 +936,7 @@ namespace JipperKeyViewer.KeyViewer
             if (pasted.Count == 0) return;
             editorSelection.Clear();
             editorSelection.AddRange(pasted);
-            PushEditorHistory(false);
+            PushEditorCreation(pasted);
             EditorMutated();
         }
 
@@ -1131,8 +1146,14 @@ namespace JipperKeyViewer.KeyViewer
                 stamped++;
             }
             if (stamped == 0) return;
-            PushEditorHistory(false);
+            PushEditorCreation(editorSelection.Skip(templates.Count));
             EditorMutated();
+        }
+
+        private void PushEditorCreation(IEnumerable<FmNode> created)
+        {
+            try { editorHistory.PushCountEdit(SnapshotEditorDocument(), EditorHistory.CountEdit.ForCreatedNodes(created)); }
+            catch (Exception e) { Loader.Warning($"KeyViewer: editor snapshot failed: {e.Message}"); }
         }
 
         private void EditorMutated()
@@ -1221,6 +1242,8 @@ namespace JipperKeyViewer.KeyViewer
             // 只有快照成功后才标记基线；序列化失败时后续仍可重试，而不是永久禁用撤销。
             editorBaselineSeeded = PushEditorHistory(false);
         }
+
+        internal void ResetEditorHistoryCounts() => editorHistory.ResetCountEdits();
 
         /// <summary>A profile switch swaps the whole document out from under the editor: drop the
         /// old timeline (restoring it would write the previous profile's nodes into the new one)
@@ -1448,6 +1471,7 @@ namespace JipperKeyViewer.KeyViewer
             try { current = SnapshotEditorDocument(); }
             catch (Exception e) { Loader.Warning($"KeyViewer: editor snapshot failed: {e.Message}"); return; }
             var counts = editorHistory.CountsToUndo;
+            counts?.CaptureRemoving(Settings.Data.CustomNodes, undo: true);
             RestoreEditorSnapshot(editorHistory.Undo(current), counts, undo: true);
         }
 
@@ -1895,6 +1919,7 @@ namespace JipperKeyViewer.KeyViewer
         private void ApplyLiveGeometry()
         {
             if (Keys == null || keyShapeLayer == null) return;
+            overlayCenterDirty = true;
             foreach (FmNode node in editorSelection)
             {
                 if (node == null || node.RuntimeKey == null) continue;
@@ -2318,41 +2343,7 @@ namespace JipperKeyViewer.KeyViewer
                 string assignTip = string.Format(I18n.Tr("fm_gtip_assign"), editorSelection.Count, g.Name);
                 if (GUILayout.Button(new GUIContent("＋" + editorSelection.Count, assignTip), GUILayout.Width(52f)))
                 {
-                    // Enforce the same per-group budgets every other mutation (add/paste/array)
-                    // checks up front. The bare loop used to move ALL selected nodes into the
-                    // target group, and the immediate EditorMutated → EnsureCustomNodes walk then
-                    // SILENTLY DELETED the excess — irreversibly, since undo restores into the
-                    // same trim. Assigning a full 108-key group onto a non-empty group reached
-                    // that with one click.
-                    // 施加与其它所有变更（新增/粘贴/阵列）一致上的每组预算。过去这个裸循环把全部
-                    // 选中节点移入目标组，紧随的 EditorMutated → EnsureCustomNodes 走查随即**静默
-                    // 删除**超额者——且不可恢复，因为撤销恢复后同样会被裁剪。把整组 108 键指派到
-                    // 一个非空组上，一次点击即可触发。
-                    int keyRoom = CustomKeyNodeCap - KeyLikeCountInGroup(g.Id);
-                    int imageRoom = 8 - UnboundImageCountInGroup(g.Id);
-                    int skipped = 0;
-                    foreach (FmNode n in editorSelection)
-                    {
-                        if (n == null) continue;
-                        // Already a member: a no-op move must not consume budget twice.
-                        // 已是成员：空操作不得重复占用预算。
-                        if ((n.GroupId ?? "") == g.Id) continue;
-                        if (CustomNodeHasKey(n))
-                        {
-                            if (keyRoom <= 0) { skipped++; continue; }
-                            keyRoom--;
-                        }
-                        else
-                        {
-                            if (imageRoom <= 0) { skipped++; continue; }
-                            imageRoom--;
-                        }
-                        n.GroupId = g.Id;
-                    }
-                    if (skipped > 0)
-                        Loader.Warning($"KeyViewer: group assign skipped {skipped} node(s) — per-group cap reached");
-                    PushEditorHistory(false);
-                    EditorMutated();
+                    AssignSelectionToGroup(g.Id);
                 }
                 GUI.enabled = true;
                 if (GUILayout.Button(new GUIContent("✕", I18n.Tr("fm_gtip_del")), GUILayout.Width(30f))
@@ -2365,23 +2356,42 @@ namespace JipperKeyViewer.KeyViewer
             }
             if (GUILayout.Button(I18n.Tr("fm_group_add"), GUILayout.MinWidth(140f)))
             {
-                // Id stays monotonic (uniqueness); the NAME reuses the smallest free number —
-                // it used to follow the Id counter, so names climbed to "组 18" forever even
-                // after deleting old groups. / Id 保持单调（保唯一性）；名称复用最小空闲编号
-                // ——此前跟随 Id 计数器，删掉旧组后编号仍一路涨到"组 18"。
-                int n = Settings.Data.LayerGroupNextId++;
-                string name = I18n.Tr("fm_group") + " " + (groups.Count + 1);
-                while (groups.Exists(g => g != null && g.Name == name))
-                {
-                    int sep = name.LastIndexOf(' ');
-                    if (sep < 0) break;
-                    if (!int.TryParse(name.Substring(sep + 1), out int num)) break;
-                    name = name.Substring(0, sep + 1) + (num + 1);
-                }
-                groups.Add(new FmLayerGroup { Id = "g" + n, Name = name, Visible = true });
-                PushEditorHistory(false);
+                EditorAddGroup();
                 SaveSettingsFromGui();
             }
+        }
+
+        private void EditorAddGroup()
+        {
+            var groups = Settings.Data.LayerGroups;
+            string prefix = I18n.Tr("fm_group") + " ";
+            int suffix = groups.Count + 1;
+            string name;
+            do { name = prefix + suffix++; } while (groups.Exists(g => g != null && g.Name == name));
+            groups.Add(new FmLayerGroup { Id = Settings.Data.AllocateLayerGroupId(), Name = name,
+                Visible = true, KeepWhenEmpty = true });
+            PushEditorHistory(false);
+        }
+
+        private void AssignSelectionToGroup(string target)
+        {
+            int keysLeft = CustomKeyNodeCap - KeyLikeCountInGroup(target);
+            int imagesLeft = 8 - UnboundImageCountInGroup(target);
+            bool moved = false;
+            int skipped = 0;
+            foreach (FmNode node in editorSelection)
+            {
+                if ((node.GroupId ?? "") == target) continue;
+                bool keyLike = CustomNodeHasKey(node);
+                if (keyLike ? keysLeft <= 0 : imagesLeft <= 0) { skipped++; continue; }
+                if (keyLike) keysLeft--; else imagesLeft--;
+                node.GroupId = target;
+                moved = true;
+            }
+            if (skipped != 0) Loader.Warning($"KeyViewer: group assign skipped {skipped} node(s) — per-group cap reached");
+            if (!moved) return;
+            PushEditorHistory(false);
+            EditorMutated();
         }
 
         private bool EditorDeleteGroup(int index)
@@ -2890,7 +2900,7 @@ namespace JipperKeyViewer.KeyViewer
             }
             if (node.NodeType == 3)
             {
-                Texture2D tex = EditorNodeTexture(node);
+                Texture2D tex = EditorNodeTexture(node.ImagePath);
                 if (tex != null)
                 {
                     Color prev = GUI.color;
@@ -2969,13 +2979,29 @@ namespace JipperKeyViewer.KeyViewer
                     else
                         DrawRectOutline(clipped, WithAlpha(ol, dim), sq);
                 }
+                if (Event.current.type == EventType.Repaint && node.NodeType == 0 && !string.IsNullOrWhiteSpace(node.DmNoteIconPath))
+                {
+                    Texture2D glyph = EditorDmNoteGlyphTexture(node);
+                    if (glyph != null)
+                    {
+                        float pad = Mathf.Max(0f, node.BorderThickness) * fmZoom;
+                        var area = new Rect(sr.x + pad, sr.y + pad, Mathf.Max(0f, sr.width - 2f * pad), Mathf.Max(0f, sr.height - 2f * pad));
+                        if (ClipEditorGlyph(area, canvasRect, glyph.width, glyph.height, out Rect dest, out Rect uv))
+                        {
+                            Color previous = GUI.color;
+                            GUI.color = WithAlpha(Color.white, Mathf.Clamp01(node.Opacity) * dim);
+                            GUI.DrawTextureWithTexCoords(dest, glyph, uv);
+                            GUI.color = previous;
+                        }
+                    }
+                }
                 string label = node.NodeType == 1
                     ? (string.IsNullOrEmpty(node.CustomText) ? "KPS" : node.CustomText)
                     : node.NodeType == 2
                         ? (string.IsNullOrEmpty(node.CustomText) ? "Total" : node.CustomText)
                         : !string.IsNullOrEmpty(node.CustomText)
                             ? node.CustomText
-                            : KeyToString(CustomNodeKeyCode(node));
+                            : node.Binding.DisplayName;
                 if (fmNodeLabelStyle == null)
                     fmNodeLabelStyle = new GUIStyle(GUI.skin.label)
                     {
@@ -2985,7 +3011,8 @@ namespace JipperKeyViewer.KeyViewer
                     };
                 fmNodeLabelStyle.fontSize = Mathf.Max(7, Mathf.RoundToInt(18f * fmZoom));
                 fmNodeLabelStyle.normal.textColor = WithAlpha(d.Text, dim);
-                GUI.Label(ClipRect(sr, canvasRect), label, fmNodeLabelStyle);
+                if (node.NodeType != 0 || !node.HideLabel)
+                    GUI.Label(ClipRect(sr, canvasRect), label, fmNodeLabelStyle);
             }
             if (selected)
             {
@@ -3009,8 +3036,7 @@ namespace JipperKeyViewer.KeyViewer
             if (node.NodeType == 3)
                 return string.IsNullOrWhiteSpace(node.ImagePath) ? I18n.Tr("fm_add_image") : System.IO.Path.GetFileName(node.ImagePath);
             if (!string.IsNullOrEmpty(node.CustomText)) return node.CustomText;
-            KeyCode kc = CustomNodeKeyCode(node);
-            return kc != KeyCode.None ? KeyToString(kc) : "?";
+            return node.Binding.IsBound ? node.Binding.DisplayName : "?";
         }
 
         private static Color WithAlpha(Color c, float mul)
@@ -3019,9 +3045,35 @@ namespace JipperKeyViewer.KeyViewer
             return c;
         }
 
-        private Texture2D EditorNodeTexture(FmNode node)
+        private Texture2D EditorDmNoteGlyphTexture(FmNode node)
         {
-            string path = ResolveCustomImagePath(node.ImagePath);
+            if (node.RuntimeKey != null)
+            {
+                var image = node.RuntimeKey.DmNoteIcon;
+                return image != null && image.sprite != null ? image.sprite.texture : null;
+            }
+            if (KeyViewerObject == null) KvImageLoader.BeginProfile(Settings.Data);
+            return KvImageLoader.LoadOwnedImage(ResolveCustomImagePath(node.DmNoteIconPath));
+        }
+
+        private static bool ClipEditorGlyph(Rect area, Rect canvas, int width, int height, out Rect dest, out Rect uv)
+        {
+            dest = uv = default;
+            if (width <= 0 || height <= 0 || area.width <= 0f || area.height <= 0f) return false;
+            float scale = Mathf.Min(area.width / width, area.height / height);
+            var size = new Vector2(width * scale, height * scale);
+            var fit = new Rect(area.center - size * 0.5f, size);
+            dest = ClipRect(fit, canvas);
+            if (dest.width <= 0f || dest.height <= 0f) return false;
+            // Screen Y increases downwards; texture V increases upwards.
+            uv = new Rect((dest.xMin - fit.xMin) / fit.width, (fit.yMax - dest.yMax) / fit.height,
+                dest.width / fit.width, dest.height / fit.height);
+            return true;
+        }
+
+        private Texture2D EditorNodeTexture(string configured)
+        {
+            string path = ResolveCustomImagePath(configured);
             if (path == null) return null;
             // Negative cache, kept OUT of the texture dictionary. Caching a failed load in the same
             // map meant a corrupt or oversized file was re-read from disk and re-logged on EVERY
@@ -3208,11 +3260,11 @@ namespace JipperKeyViewer.KeyViewer
         /// 把被选中节点的雨滴贴图列表补齐到活动节点的长度，并保证非 null。多选编辑曾**直接**按下标
         /// 访问该列表，故贴图数少于活动节点的被选节点会抛 ArgumentOutOfRangeException——而异常会中断
         /// 整个 OnGUI 过程，于是它之后绘制的一切控件（更下面的描边/边框区）干脆从不出现。</summary>
-        private static void EnsureRainSpriteSlots(FmNode n, int count)
+        private static RainSpriteConfig GetOrAddRainSpriteSlot(FmNode n, int index)
         {
-            if (n == null) return;
             if (n.RainSprites == null) n.RainSprites = new List<RainSpriteConfig>();
-            while (n.RainSprites.Count < count) n.RainSprites.Add(new RainSpriteConfig());
+            while (n.RainSprites.Count <= index) n.RainSprites.Add(new RainSpriteConfig());
+            return n.RainSprites[index] ??= new RainSpriteConfig();
         }
 
         private void DrawEditorProperties()
@@ -3455,6 +3507,11 @@ namespace JipperKeyViewer.KeyViewer
             // CustomText、PressedText、CountInTotal、PerKeyKps 的消费完全一致）。
             if (first.NodeType == 1 || first.NodeType == 2)
             {
+                DrawEditorToggle(I18n.Tr("fm_stat_whole_layout"), first.StatCountsWholeLayout, v =>
+                {
+                    foreach (FmNode n in editorSelection)
+                        if (n.NodeType == 1 || n.NodeType == 2) n.StatCountsWholeLayout = v;
+                });
                 DrawEditorToggle(I18n.Tr("stat_independent_positions"), first.IndependentStatTextPositions, v =>
                 {
                     foreach (FmNode n in editorSelection)
@@ -3712,11 +3769,7 @@ namespace JipperKeyViewer.KeyViewer
                             if (!string.Equals(newPath, sprite.Path ?? "", StringComparison.Ordinal))
                             {
                                 foreach (FmNode n in editorSelection)
-                                {
-                                    while (n.RainSprites.Count < first.RainSprites.Count) n.RainSprites.Add(new RainSpriteConfig());
-                                    if (n.RainSprites.Count > first.RainSprites.Count) n.RainSprites.RemoveRange(first.RainSprites.Count, n.RainSprites.Count - first.RainSprites.Count);
-                                    n.RainSprites[spriteIndex].Path = newPath;
-                                }
+                                    GetOrAddRainSpriteSlot(n, spriteIndex).Path = newPath;
                                 if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
                                 EditorPropertyChanged();
                             }
@@ -3730,10 +3783,7 @@ namespace JipperKeyViewer.KeyViewer
                             if (newRepeat != sprite.Count)
                             {
                                 foreach (FmNode n in editorSelection)
-                                {
-                                    EnsureRainSpriteSlots(n, first.RainSprites.Count);
-                                    n.RainSprites[spriteIndex].Count = newRepeat;
-                                }
+                                    GetOrAddRainSpriteSlot(n, spriteIndex).Count = newRepeat;
                                 if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
                                 EditorPropertyChanged();
                             }
@@ -3747,10 +3797,7 @@ namespace JipperKeyViewer.KeyViewer
                             if (Math.Abs(newCorner - sprite.CornerRadius) > 0.001f)
                             {
                                 foreach (FmNode n in editorSelection)
-                                {
-                                    EnsureRainSpriteSlots(n, first.RainSprites.Count);
-                                    n.RainSprites[spriteIndex].CornerRadius = newCorner;
-                                }
+                                    GetOrAddRainSpriteSlot(n, spriteIndex).CornerRadius = newCorner;
                                 if (rainSystem != null && Keys != null) rainSystem.ClearActiveDrops(Keys);
                                 EditorPropertyChanged();
                             }
@@ -4017,8 +4064,8 @@ namespace JipperKeyViewer.KeyViewer
                 {
                     foreach (FmNode n in editorSelection)
                     {
+                        if (v && !n.UseCustomRainEntryFade) n.TrailEntryFadePx = Settings.Data.RainEntryFadePx;
                         n.UseCustomRainEntryFade = v;
-                        if (v) n.TrailEntryFadePx = Settings.Data.RainEntryFadePx;
                     }
                     EditorRainEntryPropertyChanged();
                 }, "fm_help_rain_entry");
@@ -4186,7 +4233,12 @@ namespace JipperKeyViewer.KeyViewer
                     DrawEditorToggle(I18n.Tr("fm_rain_glow"), first.RainGlowEnabled, v => { foreach (FmNode n in editorSelection) n.RainGlowEnabled = v; }, "fm_help_rain_glow");
                     DrawEditorToggle(I18n.Tr("fm_rain_glow_follow_body"), first.RainGlowFollowBody, v => { foreach (FmNode n in editorSelection) n.RainGlowFollowBody = v; });
                     if (!first.RainGlowFollowBody)
+                    {
                         DrawEditorColorField(I18n.Tr("fm_rain_glow_color"), first.RainGlowColor, Color.white, arr => { foreach (FmNode n in editorSelection) n.RainGlowColor = arr; });
+                        if (first.RainGlowColorTop != null)
+                            DrawEditorColorField(I18n.Tr("fm_rain_glow_top_color"), first.RainGlowColorTop, Color.white,
+                                arr => { foreach (FmNode n in editorSelection) n.RainGlowColorTop = arr; });
+                    }
                     DrawEditorFloatField(I18n.Tr("fm_rain_glow_range"), "fme_rgr_" + first.Id, n => n.RainGlowRange, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainGlowRange = Mathf.Clamp(v, 0f, 50f);
@@ -4486,9 +4538,7 @@ namespace JipperKeyViewer.KeyViewer
                 GUILayout.Label(I18n.Tr("fm_group") + ": " + (grp != null ? grp.Name : first.GroupId));
                 if (GUILayout.Button(I18n.Tr("fm_group_ungroup"), GUILayout.MinWidth(140f)))
                 {
-                    foreach (FmNode n in editorSelection) n.GroupId = "";
-                    PushEditorHistory(false);
-                    EditorMutated();
+                    AssignSelectionToGroup("");
                 }
             }
 
@@ -4581,10 +4631,10 @@ namespace JipperKeyViewer.KeyViewer
                         n.UseTextCornerGradient = v;
                         if (v)
                         {
-                            n.TextGradientTopLeft = n.TextGradientLeft;
-                            n.TextGradientTopRight = n.TextGradientRight;
-                            n.TextGradientBottomLeft = n.TextGradientLeft;
-                            n.TextGradientBottomRight = n.TextGradientRight;
+                            n.TextGradientTopLeft ??= n.TextGradientLeft;
+                            n.TextGradientTopRight ??= n.TextGradientRight;
+                            n.TextGradientBottomLeft ??= n.TextGradientLeft;
+                            n.TextGradientBottomRight ??= n.TextGradientRight;
                         }
                     }
                     EditorTextGradientPropertyChanged();
@@ -4656,10 +4706,10 @@ namespace JipperKeyViewer.KeyViewer
                         n.UseCountTextCornerGradient = v;
                         if (v)
                         {
-                            n.CountTextGradientTopLeft = n.CountTextGradientLeft;
-                            n.CountTextGradientTopRight = n.CountTextGradientRight;
-                            n.CountTextGradientBottomLeft = n.CountTextGradientLeft;
-                            n.CountTextGradientBottomRight = n.CountTextGradientRight;
+                            n.CountTextGradientTopLeft ??= n.CountTextGradientLeft;
+                            n.CountTextGradientTopRight ??= n.CountTextGradientRight;
+                            n.CountTextGradientBottomLeft ??= n.CountTextGradientLeft;
+                            n.CountTextGradientBottomRight ??= n.CountTextGradientRight;
                         }
                     }
                     EditorTextGradientPropertyChanged();
@@ -4937,9 +4987,7 @@ namespace JipperKeyViewer.KeyViewer
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(I18n.Tr("fm_count_value"), EditorFieldLabelWidth);
                 DrawEditorHelpMarker("fm_help_count_value");
-                string countText = TextInputField("fme_cnt_" + first.Id,
-                    countMixed ? "—" : seedCount.ToString(), EditorFieldEditWidth);
-                if (int.TryParse(countText.Replace("—", "").Trim(), out int typedCount) && typedCount >= 0
+                if (TryEditCountField("fme_cnt_" + first.Id, countMixed ? "—" : seedCount.ToString(), EditorFieldEditWidth, out int typedCount)
                     && (countMixed || typedCount != seedCount))
                     ApplyEditorCountEdit(typedCount, clearKeyKps: false);
                 GUILayout.EndHorizontal();
@@ -5071,41 +5119,66 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
+        private bool TrySetEditorKeyBinding(FmNode node, KeyCode code)
+        {
+            bool bind = code != KeyCode.None;
+            if (node.NodeType == 3 && bind != CustomNodeHasKey(node)
+                && (bind ? KeyLikeCountInGroup(node.GroupId) >= CustomKeyNodeCap : UnboundImageCountInGroup(node.GroupId) >= 8))
+            {
+                Loader.Warning("KeyViewer: binding change refused — per-group node cap reached");
+                return false;
+            }
+            node.KeyBind = bind ? code.ToString() : "";
+            node.CustomText = bind ? KeyToString(code) : "";
+            return true;
+        }
+
+        private static bool TryAppendEditorKeyBinding(FmNode node, KeyCode code, bool matchAny)
+        {
+            FmKeyBinding previous = node.Binding;
+            string binding = previous.WithMember(code, matchAny);
+            if (binding == null) return false;
+            bool defaultLabel = string.IsNullOrEmpty(node.CustomText) || node.CustomText == previous.DisplayName
+                || node.CustomText == previous.Source;
+            node.KeyBind = binding;
+            if (defaultLabel) node.CustomText = node.Binding.DisplayName;
+            return true;
+        }
+
+        private void ArmEditorBindingCapture(FmNode node, char join)
+        {
+            bool cancel = fmCaptureNode == node && fmCaptureJoin == join;
+            SelectedKey = -1;
+            changeState = 0;
+            fmCaptureGhostNode = null;
+            fmCaptureNode = cancel ? null : node;
+            fmCaptureJoin = join;
+        }
+
         private void DrawEditorKeyBindCapture(FmNode node)
         {
             GUILayout.BeginHorizontal();
             string bound = string.IsNullOrEmpty(node.KeyBind) ? "None" : node.KeyBind;
             GUILayout.Label(I18n.Tr("fm_bind") + ": " + bound, GUILayout.Width(160f));
             bool capturing = fmCaptureNode == node;
-            if (GUILayout.Button(capturing ? I18n.Tr("fm_wait_key") : I18n.Tr("fm_bind"), GUILayout.MinWidth(90f)))
-            {
-                // Arming a node capture while the SETTINGS window still has a rebind armed means one
-                // physical press is consumed by both: ProcessKeySelection polls in Update and would
-                // rebind a fixed-layout slot as well. Disarm the settings side explicitly.
-                // 在设置窗口仍处于改键捕获态时又武装节点捕获，同一次物理按键会被两边同时消费：
-                // ProcessKeySelection 在 Update 里轮询，会顺带改掉固定布局的槽位绑定。
-                SelectedKey = -1;
-                changeState = 0;
-                if (capturing) fmCaptureNode = null;
-                else
-                {
-                    // Also release the ghost capture: both blocks run in the same pass, so two
-                    // armed captures meant one KeyDown was handled twice.
-                    // 同时解除鬼键捕获：两个捕获块在同一 pass 运行，两个都武装时同一次 KeyDown
-                    // 会被处理两遍。
-                    fmCaptureGhostNode = null;
-                    fmCaptureNode = node;
-                }
-            }
+            if (GUILayout.Button(capturing && fmCaptureJoin == '\0' ? I18n.Tr("fm_wait_key") : I18n.Tr("fm_bind"), GUILayout.MinWidth(90f)))
+                ArmEditorBindingCapture(node, '\0');
             if (GUILayout.Button(I18n.Tr("fm_clear"), GUILayout.MinWidth(60f)))
             {
-                node.KeyBind = "";
-                node.CustomText = "";
                 fmCaptureNode = null;
-                EditorPropertyChanged();
+                if (TrySetEditorKeyBinding(node, KeyCode.None)) EditorPropertyChanged();
             }
             DrawEditorHelpMarker("fm_help_keybind");
             GUILayout.EndHorizontal();
+            if (node.Binding.IsBound)
+            {
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button(I18n.Tr(capturing && fmCaptureJoin == '+' ? "fm_wait_key" : "fm_bind_all")))
+                    ArmEditorBindingCapture(node, '+');
+                if (GUILayout.Button(I18n.Tr(capturing && fmCaptureJoin == '|' ? "fm_wait_key" : "fm_bind_any")))
+                    ArmEditorBindingCapture(node, '|');
+                GUILayout.EndHorizontal();
+            }
             DrawEditorHelpBox("fm_help_keybind");
             if (capturing)
             {
@@ -5128,11 +5201,12 @@ namespace JipperKeyViewer.KeyViewer
                         // 又关掉窗口。
                         && e.keyCode != EditorSettingsHotkey())
                     {
-                        node.KeyBind = e.keyCode.ToString();
-                        node.CustomText = KeyToString(e.keyCode);
+                        KeyCode code = e.keyCode;
                         fmCaptureNode = null;
                         e.Use();
-                        EditorPropertyChanged();
+                        bool changed = fmCaptureJoin == '\0' ? TrySetEditorKeyBinding(node, code)
+                            : TryAppendEditorKeyBinding(node, code, fmCaptureJoin == '|');
+                        if (changed) EditorPropertyChanged();
                     }
                 }
             }

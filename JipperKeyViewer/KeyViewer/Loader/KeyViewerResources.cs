@@ -254,7 +254,6 @@ namespace JipperKeyViewer.KeyViewer
             keyBackgroundSprite = LoadSpriteFromFile(Path.Combine(assetsDir, "KeyBackground.png"));
             keyOutlineSprite = LoadSpriteFromFile(Path.Combine(assetsDir, "KeyOutline.png"));
             ghostRainSprite = LoadSpriteFromFile(Path.Combine(assetsDir, "GhostRain.png"));
-            LoadCustomOutlineSprite();
 
             LoadFontFromFile(assetsDir, "MAPLESTORY_OTF_BOLD.OTF", "MapleStory", ref mapleFont, fontList);
             LoadCJKFontFromFile(assetsDir, "cjkFonts-regular-normalized.otf", "CJK (Default)", fontList);
@@ -275,6 +274,14 @@ namespace JipperKeyViewer.KeyViewer
             ResolveFontSelectionIndex(Settings.Data, fontList);
 
             return true;
+        }
+
+        private void BindProfileVisualResources(bool newLayer = false)
+        {
+            bool changedProfile = KvImageLoader.BeginProfile(Settings.Data);
+            if (!changedProfile && !newLayer) return;
+            LoadCustomOutlineSprite();
+            if (keyShapeLayer != null) keyShapeLayer.SetSprites(keyBackgroundSprite, OutlineSprite);
         }
 
         private void LoadCustomOutlineSprite()
@@ -564,7 +571,7 @@ namespace JipperKeyViewer.KeyViewer
                 for (int i = 0; i < Keys.Length; i++)
                 {
                     if (Keys[i] == null) continue;
-                    int pi = i;
+                    int pi = FixedFontSizeSlot(i);
                     Settings.FmNode node = Keys[i].CustomNode;
                     UpdateText(Keys[i].text, node, false);
                     ApplyPerKeyOverride(Keys[i].text, pi);
