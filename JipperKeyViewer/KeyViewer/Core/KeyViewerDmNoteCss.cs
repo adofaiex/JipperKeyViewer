@@ -529,7 +529,15 @@ namespace JipperKeyViewer.KeyViewer
                     // 只在下方由类名表设定，此处尚无法判断该属性描述的是计数还是按键。就地写进
                     // `State` 会让任何同时带两个属性的选择器把计数状态泄漏到按键轴上（反之亦然）。
                     else if (attrName.Equals("data-counter-state", StringComparison.OrdinalIgnoreCase))
-                        rule.CounterState = attrValue;
+                    {
+                        if (attrValue != null)
+                        {
+                            if (rule.CounterState != null
+                                && !string.Equals(rule.CounterState, attrValue, StringComparison.Ordinal))
+                                return false;
+                            rule.CounterState = attrValue;
+                        }
+                    }
                     else if (attrName.Equals("data-counter-emphasis", StringComparison.OrdinalIgnoreCase))
                         rule.Emphasis = attrValue;
                     else
@@ -585,6 +593,11 @@ namespace JipperKeyViewer.KeyViewer
             // `[data-state="active"] .counter[...]`），计数作用域必须由计数轴决定。
             if (rule.CounterState != null)
             {
+                // In DmNote's rendered markup the key and its counter use the same active signal.
+                // Keep both constraints when they agree, and reject an impossible combination
+                // instead of letting the counter state overwrite the parent key state.
+                if (rule.State != null && !string.Equals(rule.State, rule.CounterState, StringComparison.Ordinal))
+                    return false;
                 rule.Counter = true;
                 rule.State = rule.CounterState;
             }

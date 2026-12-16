@@ -362,6 +362,23 @@ internal static partial class Program
             && selectorValues.Nodes[0].BgPressed!.SequenceEqual(new[] { 0f, 0f, 1f, 1f }),
             "CSS marker values, state casing and repeated contradictory state constraints are matched exactly");
 
+        var counterStateConstraints = ReviewDmImport(sandbox, "CounterStateConstraints", JObject.Parse("""
+            {"keys":{"play":["A"]},"keyPositions":{"play":[
+              {"x":0,"y":0,"counter":{"enabled":true,"placement":"inside"}}]}}
+            """), """
+            .counter[data-counter-state="inactive"][data-counter-state="active"] { --counter-color:#ff0000; }
+            .counter[data-counter-state="inactive"] { --counter-color:#00ff00; }
+            [data-state="active"] .counter[data-counter-state="inactive"] { --counter-color:#ff00ff; }
+            [data-state="active"] .counter[data-counter-state="active"] { --counter-color:#0000ff; }
+            """);
+        string counterStateDetail = counterStateConstraints.Nodes.Length == 0 ? "no node"
+            : $"idle={string.Join(',', counterStateConstraints.Nodes[0].CountTextColor ?? Array.Empty<float>())}; active={string.Join(',', counterStateConstraints.Nodes[0].CountTextColorPressed ?? Array.Empty<float>())}";
+        Check(counterStateConstraints.Ok
+            && counterStateConstraints.Nodes.Length == 1
+            && counterStateConstraints.Nodes[0].CountTextColor!.SequenceEqual(new[] { 0f, 1f, 0f, 1f })
+            && counterStateConstraints.Nodes[0].CountTextColorPressed!.SequenceEqual(new[] { 0f, 0f, 1f, 1f }),
+            "DmNote counter CSS rejects contradictory counter-state selectors and preserves matching parent/counter state pairs (" + counterStateDetail + ")");
+
         var reservedClass = ReviewDmImport(sandbox, "ReservedCounterCase", JObject.Parse("""
             {"keys":{"play":["A","B"]},"keyPositions":{"play":[
               {"x":0,"y":0,"className":"Counter"},{"x":60,"y":0}]}}
