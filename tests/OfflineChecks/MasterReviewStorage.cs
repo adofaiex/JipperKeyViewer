@@ -110,6 +110,19 @@ internal static partial class Program
             && (version != 3 || (int)finished["Count"]![24]! == 23)
             && JObject.Parse(File.ReadAllText(meta)).Value<int>("Version") == 6,
             $"an unlocked inactive v{version} file is retried and migrated exactly once before the gate advances");
+        string stampPath = Path.Combine(work, "config", "migration-stamps.json");
+        bool stampsExist = File.Exists(stampPath);
+        var migrationStamps = stampsExist ? JObject.Parse(File.ReadAllText(stampPath)) : new JObject();
+        var inactiveStamp = migrationStamps.GetValue("Other", StringComparison.OrdinalIgnoreCase) as JObject;
+        Check(inactiveStamp != null, stampsExist
+            ? "the inactive profile's migration stamp is present (" + string.Join(",", migrationStamps.Properties().Select(property => property.Name)) + ")"
+            : "the inactive profile migration stamp file was created");
+        if (inactiveStamp == null) return;
+        var inactiveInfo = new FileInfo(other);
+        Check(inactiveStamp.Value<long>("ProfileLength") == inactiveInfo.Length
+            && inactiveStamp.Value<long>("ProfileMtimeFt") == inactiveInfo.LastWriteTimeUtc.ToFileTimeUtc()
+            && inactiveStamp.Value<int>("DataVersion") == finished.Value<int>("DataVersion"),
+            $"the inactive v{version} migration sidecar fingerprint matches the rewritten profile");
     }
 
     private static void MasterDeferredProfile(string work, int version)
