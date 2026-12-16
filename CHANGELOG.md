@@ -2,6 +2,7 @@
 
 - Profile switches save an active document if its file disappears while the list is open, and save it before reloading after the file returns. Profile-save and metadata-save failures keep separate warning state. Count-history entries from before a global reset no longer undo later presses. DmNote transparency disables separately drawn key glow while retaining and positioning outside counters by their alignment and gap. CSS marker values and state comparisons now follow the rendered attributes, and .Counter stays distinct from the reserved .counter class.
 - DmNote CSS now rejects contradictory repeated data-counter-state constraints and skips selectors whose parent-key state conflicts with their counter state, instead of applying them to the wrong counter state.
+- Batch migrations refresh each rewritten inactive profile's sidecar fingerprint after writing the migrated document.
 - Matching combined key and counter states continue to apply, while contradictory repeated counter-state attributes or parent/counter state pairs are rejected.
 
 - A hidden or idle eight-stop DmNote paint no longer stops rain on unrelated keys. Rain admission now charges each live drop for its own geometry and keeps ghost tiling separate. Crowded layouts reserve space for each visible face and outline before subdividing gradients. If the remaining vertices all miss a visible band, the face or outline uses a representative color from that band at its original opacity.

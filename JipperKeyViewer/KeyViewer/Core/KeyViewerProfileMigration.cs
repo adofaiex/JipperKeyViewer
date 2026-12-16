@@ -114,6 +114,7 @@ namespace JipperKeyViewer.KeyViewer
             ApplyProfileValueMigrations(pd, positions);
             pd.SyncListsToArrays();
             WriteAllTextSafe(path, JsonConvert.SerializeObject(pd, Formatting.Indented, ProfileData.ProfileSerializer));
+            WriteMigrationStamp(name, pd);
         }
 
         private static void ApplyProfileValueMigrations(ProfileData pd, ProfilePanelPositions positions)
