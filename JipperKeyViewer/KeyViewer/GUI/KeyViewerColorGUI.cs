@@ -247,6 +247,9 @@ namespace JipperKeyViewer.KeyViewer
         }
 
         private string TextInputField(string ctrlName, string modelText, params GUILayoutOption[] options)
+            => TextInputField(ctrlName, modelText, out _, options);
+
+        private string TextInputField(string ctrlName, string modelText, out bool edited, GUILayoutOption[] options)
         {
             GUI.SetNextControlName(ctrlName);
             textCtrlsDrawnThisPass.Add(ctrlName);
@@ -254,9 +257,35 @@ namespace JipperKeyViewer.KeyViewer
             string display = focused && textInputBuffer.TryGetValue(ctrlName, out string pending)
                 ? pending : modelText;
             string txt = GUILayout.TextField(display, options);
+            edited = !string.Equals(txt, display, System.StringComparison.Ordinal);
             if (focused) textInputBuffer[ctrlName] = txt;
             else textInputBuffer.Remove(ctrlName);
             return txt;
+        }
+
+        private bool TryEditCountField(string ctrl, string model, GUILayoutOption width, out int value)
+        {
+            singleOptionHolder[0] = width;
+            string text = TextInputField(ctrl, model, out bool edited, singleOptionHolder);
+            bool valid = int.TryParse(text.Replace("—", "").Trim(), out value) && value >= 0;
+            // Only keep incomplete input. A complete number must follow subsequent gameplay
+            // even while this control retains keyboard focus.
+            if (valid || text == model) textInputBuffer.Remove(ctrl);
+            return edited && valid;
+        }
+
+        private static void SetFixedSlotCount(ProfileData data, int slot, int value)
+        {
+            long total = (long)data.TotalCount + value - data.Count[slot];
+            if (data.TotalCount == int.MaxValue || total >= int.MaxValue)
+            {
+                long slots = data.FixedSlotSum();
+                int unslotted = data.FixedUnslottedCount(slots);
+                total = slots - System.Math.Max(0, data.Count[slot]) + value + unslotted;
+                data.FixedUnslottedCountAtLimit = total >= int.MaxValue ? unslotted : (int?)null;
+            }
+            data.Count[slot] = value;
+            data.TotalCount = (int)System.Math.Max(0L, System.Math.Min(int.MaxValue, total));
         }
 
         /// <summary>Single-option overload. Unity's GUILayout.TextField only accepts
@@ -857,13 +886,10 @@ namespace JipperKeyViewer.KeyViewer
                 perKeyResetLabelLang[s] = I18n.Lang;
                 perKeyResetLabelText[s] = I18n.Tr("reset_counts") + " (" + displayedCount.ToString() + ")";
             }
-            string typed = TextInputField(PerKeyCountCtrl(s), displayedCount.ToString(), perKeyCountWidth);
-            if (int.TryParse((typed ?? "").Replace("—", "").Trim(), out int newCount)
-                && newCount >= 0 && newCount != Settings.Data.Count[s])
+            if (TryEditCountField(PerKeyCountCtrl(s), displayedCount.ToString(), perKeyCountWidth, out int newCount)
+                && newCount != displayedCount)
             {
-                Settings.Data.TotalCount += newCount - Settings.Data.Count[s];
-                if (Settings.Data.TotalCount < 0) Settings.Data.TotalCount = 0;
-                Settings.Data.Count[s] = newCount;
+                SetFixedSlotCount(Settings.Data, s, newCount);
                 if (Keys != null && s < Keys.Length && Keys[s]?.value != null)
                     Keys[s].value.text = newCount.ToString();
                 SaveSettingsFromGui();
@@ -874,9 +900,7 @@ namespace JipperKeyViewer.KeyViewer
                 // previously the per-key reset zeroed the count but left the Total counting
                 // them forever. / 把该键的按压还给 Total，与 FreeMake 重置对齐——此前每键
                 // 重置只清零计数，Total 却永远算着这些按压。
-                Settings.Data.TotalCount -= Settings.Data.Count[s];
-                if (Settings.Data.TotalCount < 0) Settings.Data.TotalCount = 0;
-                Settings.Data.Count[s] = 0;
+                SetFixedSlotCount(Settings.Data, s, 0);
                 if (keyPressTimes != null && s < keyPressTimes.Length && keyPressTimes[s] != null)
                     keyPressTimes[s].Clear();
                 if (lastPerKeyKps != null && s < lastPerKeyKps.Length)

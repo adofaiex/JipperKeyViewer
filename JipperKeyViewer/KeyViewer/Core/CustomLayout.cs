@@ -71,6 +71,7 @@ namespace JipperKeyViewer.KeyViewer
             if (g.Length == 0 || !customKpsGroups.Contains(g)) return;
             if (!customGroupPresses.TryGetValue(g, out Queue<long> q))
                 customGroupPresses[g] = q = new Queue<long>(64);
+            while (q.Count > 0 && timeMs - q.Peek() > 1000) q.Dequeue();
             q.Enqueue(timeMs);
         }
 
@@ -96,12 +97,12 @@ namespace JipperKeyViewer.KeyViewer
             // Incremental, not a scan. This is called once per Total panel PER FRAME, and the scan
             // it replaced was a full CustomNodes walk with a string comparison per node — so P
             // panels cost O(P × N) node visits every frame. The two places a count changes are
-            // ApplyCustomKeyEdge (one press, incremental below) and RecalculateCustomTotalCount
+            // RecordCustomPressCount (one press, incremental below) and RecalculateCustomTotalCount
             // (a structural/membership change, which invalidates and rebuilds). First use after a
             // rebuild builds lazily, so the table is always derived from the live document.
             // 增量维护而非扫描。该方法每帧被每块 Total 面板各调一次，而它取代的扫描是带每节点一次
             // 字符串比较的完整 CustomNodes 遍历——P 块面板即每帧 O(P × N) 次节点访问。计数变化的
-            // 只有两处：ApplyCustomKeyEdge（一次按压，下方增量）与 RecalculateCustomTotalCount
+            // 只有两处：RecordCustomPressCount（一次按压，下方增量）与 RecalculateCustomTotalCount
             // （结构/成员变化，令缓存失效并重建）。重建后的首次使用走惰性构建，故该表始终由
             // 实时文档推导而来。
             if (!groupTotalsValid || !ReferenceEquals(groupTotalsSource, Settings.Data)) RebuildGroupTotals();
@@ -147,8 +148,7 @@ namespace JipperKeyViewer.KeyViewer
                 for (int i = 0; i < nodes.Count; i++)
                 {
                     FmNode n = nodes[i];
-                    if (n == null || !n.CountInTotal || n.Count <= 0
-                        || (n.NodeType != 0 && n.NodeType != 3) || !CustomNodeHasKey(n)) continue;
+                    if (!ContributesCustomTotal(n)) continue;
                     total += n.Count;
                     string g = n.GroupId;
                     if (string.IsNullOrEmpty(g)) continue;
@@ -161,12 +161,17 @@ namespace JipperKeyViewer.KeyViewer
             return (int)Math.Min(int.MaxValue, total);
         }
 
+        private static bool ContributesCustomTotal(FmNode node)
+            => node != null && node.CountInTotal && node.Count > 0
+                && (node.NodeType == 0 || node.NodeType == 3) && CustomNodeHasKey(node);
+
         /// <summary>Recompute the global Custom Total from the node document. CountInTotal is a
         /// membership switch, so toggling it must reconcile existing node counts rather than
         /// leaving the old accumulator value behind. / 从节点文档重算 Custom 全局 Total。
         /// CountInTotal 是成员开关，切换时必须重算已有节点计数，不能留下旧累计值。 </summary>
         private void RecalculateCustomTotalCount()
         {
+            Settings.Data.FixedLayoutTotalBeforeCustom ??= Settings.Data.TotalCount;
             Settings.Data.TotalCount = RebuildGroupTotals();
         }
 
@@ -191,7 +196,7 @@ namespace JipperKeyViewer.KeyViewer
         private void RefreshCustomStatKey(Key key)
         {
             if (key == null || key.CustomNode == null) return;
-            string g = key.CustomNode.GroupId ?? "";
+            string g = key.CustomNode.StatGroupId;
             if (key.CustomNode.NodeType == 1)
             {
                 long now = Stopwatch != null ? Stopwatch.ElapsedMilliseconds : 0L;
@@ -330,6 +335,7 @@ namespace JipperKeyViewer.KeyViewer
         // MaxKeySlots(40) tie couldn't hold a 108K preset. / 108 键（全键盘预设）+ KPS/Total
         // 面板 + 少量余量。此前与 MaxKeySlots(40) 绑定的上限装不下 108K 预设。
         internal static int CustomKeyNodeCap => 112;
+        private const int MaxVisibleCustomKeySlots = 2048;
 
         /// <summary>Shape-layer slot budget for stat panels: custom layouts carry one slot PER
         /// VISIBLE panel (several may exist — one per layer group); fixed layouts have exactly
@@ -349,6 +355,14 @@ namespace JipperKeyViewer.KeyViewer
         private static bool CustomNodeHasKey(FmNode node)
         {
             return node != null && (node.NodeType != 3 || !string.IsNullOrWhiteSpace(node.KeyBind));
+        }
+
+        internal static HashSet<string> CollectCustomKpsGroups(IEnumerable<FmNode> runtimeNodes)
+        {
+            var groups = new HashSet<string>(StringComparer.Ordinal);
+            foreach (FmNode node in runtimeNodes)
+                if (node != null && node.NodeType == 1) groups.Add(node.StatGroupId);
+            return groups;
         }
 
         /// <summary>Rain row (0/1/2) → the RawRain color byte (0 = row 1, 1 = row 2, 3 = row 3). /
@@ -497,6 +511,11 @@ namespace JipperKeyViewer.KeyViewer
                 node.CountTextShadowOffsetX = SanitizeTextStyle(node.CountTextShadowOffsetX, 1f, -20f, 20f);
                 node.CountTextShadowOffsetY = SanitizeTextStyle(node.CountTextShadowOffsetY, -1f, -20f, 20f);
                 node.CountTextShadowSoftness = SanitizeTextStyle(node.CountTextShadowSoftness, 0f, 0f, 64f);
+                node.DmNoteCounterOutsideGap = float.IsNaN(node.DmNoteCounterOutsideGap) || float.IsInfinity(node.DmNoteCounterOutsideGap)
+                    ? 5f : Mathf.Clamp(node.DmNoteCounterOutsideGap, 0f, 500f);
+                if (node.DmNoteCounterOutsideAlign != "bottom" && node.DmNoteCounterOutsideAlign != "left"
+                    && node.DmNoteCounterOutsideAlign != "right")
+                    node.DmNoteCounterOutsideAlign = "top";
                 node.GlowSize = float.IsNaN(node.GlowSize) || float.IsInfinity(node.GlowSize) ? 20f : Mathf.Clamp(node.GlowSize, 0f, 50f);
                 node.GlowOpacity = float.IsNaN(node.GlowOpacity) || float.IsInfinity(node.GlowOpacity) ? 0.7f : Mathf.Clamp01(node.GlowOpacity);
                 node.GlowSizePressed = float.IsNaN(node.GlowSizePressed) || float.IsInfinity(node.GlowSizePressed) ? 20f : Mathf.Clamp(node.GlowSizePressed, 0f, 50f);
@@ -579,6 +598,7 @@ namespace JipperKeyViewer.KeyViewer
                 node.CountTextColorPressed = SanitizeNodeColor(node.CountTextColorPressed);
                 node.GlowColor = SanitizeNodeColor(node.GlowColor);
                 node.GlowColorPressed = SanitizeNodeColor(node.GlowColorPressed);
+                node.SanitizeGradientPaints();
                 node.BackgroundGradientTop = SanitizeNodeColor(node.BackgroundGradientTop);
                 node.BackgroundGradientBottom = SanitizeNodeColor(node.BackgroundGradientBottom);
                 node.BackgroundGradientTopPressed = SanitizeNodeColor(node.BackgroundGradientTopPressed);
@@ -638,6 +658,7 @@ namespace JipperKeyViewer.KeyViewer
                 node.RainShadowColor = SanitizeNodeColor(node.RainShadowColor);
                 node.RainOutlineColor = SanitizeNodeColor(node.RainOutlineColor);
                 node.RainGlowColor = SanitizeNodeColor(node.RainGlowColor);
+                node.RainGlowColorTop = SanitizeNodeColor(node.RainGlowColorTop);
                 node.GhostRainShadowColor = SanitizeNodeColor(node.GhostRainShadowColor);
                 node.GhostRainOutlineColor = SanitizeNodeColor(node.GhostRainOutlineColor);
                 node.PressAnimScale = float.IsNaN(node.PressAnimScale) ? 0.9f : Mathf.Clamp(node.PressAnimScale, 0.3f, 2f);
@@ -748,16 +769,13 @@ namespace JipperKeyViewer.KeyViewer
                 if (!string.IsNullOrEmpty(node.GroupId) && !groups.Exists(g => g.Id == node.GroupId))
                     node.GroupId = "";
 
-            // Groups with no surviving members serve no purpose — drop them, or empty groups
-            // linger after deleting a whole batch. / 无存活成员的组没有意义——剔除，否则整批
-            // 删除后空组残留。
+            // Auto-generated groups are pruned with their last member. A group explicitly
+            // created (or saved) while empty remains available for assignment after redo.
             for (int i = groups.Count - 1; i >= 0; i--)
             {
-                string gid = groups[i].Id;
-                bool any = false;
-                foreach (FmNode node in nodes)
-                    if (node.GroupId == gid) { any = true; break; }
-                if (!any) groups.RemoveAt(i);
+                var group = groups[i];
+                if (!group.KeepWhenEmpty && !keyLikeByGroup.ContainsKey(group.Id) && !imagesByGroup.ContainsKey(group.Id))
+                    groups.RemoveAt(i);
             }
         }
 
@@ -878,15 +896,6 @@ namespace JipperKeyViewer.KeyViewer
             customStatSlotCursor = Keys.Length;
             customGroupPresses.Clear();
             customKpsGroups.Clear();
-            if (nodes != null)
-            {
-                for (int i = 0; i < nodes.Count; i++)
-                {
-                    FmNode n = nodes[i];
-                    if (n != null && n.NodeType == 1 && CustomNodeVisible(n))
-                        customKpsGroups.Add(n.GroupId ?? "");
-                }
-            }
             customImageRects.Clear();
             customImageRaws.Clear();
             customGlowImages.Clear();
@@ -904,14 +913,30 @@ namespace JipperKeyViewer.KeyViewer
                 .Where(CustomNodeVisible)
                 .Where(CustomNodeHasKey)
                 .OrderBy(n => n.Depth)
-                .Take(2048) // absolute guard vs pathological files only — per-group caps live in EnsureCustomNodes / 仅防病态文件的绝对上限——按组上限在 EnsureCustomNodes
+                .Take(MaxVisibleCustomKeySlots)
                 .ToList();
+            customKpsGroups.UnionWith(CollectCustomKpsGroups(slotNodes));
             int slot = 0;
+            int runStart = 0;
+            KeyShapeLayer run = keyShapeLayer;
+            bool afterIcon = false;
             foreach (FmNode node in slotNodes)
             {
-                Keys[slot] = CreateCustomKey(node, slot);
-                slot++;
+                if (afterIcon && node.NodeType != 3 && run != null)
+                {
+                    // Insert the next shapes after the previous icon's TextRoot and before
+                    // this key's texts. Image nodes draw their bodies in the separate image layer.
+                    run.SetDrawSlots(Keys, runStart, slot);
+                    run = AppendCustomShapeRun(run);
+                    runStart = slot;
+                    afterIcon = false;
+                }
+                Key key = CreateCustomKey(node, slot);
+                Keys[slot++] = key;
+                if (key.DmNoteIcon != null) afterIcon = true;
             }
+            if ((afterIcon || runStart != 0) && run != null)
+                run.SetDrawSlots(Keys, runStart, slot);
             // Dedicated Kps/Total references point at their nodes' keys (created above). /
             // 专用 Kps/Total 引用指向上面创建的对应节点按键。
             Kps = slotNodes.FirstOrDefault(n => n.NodeType == 1)?.RuntimeKey;
@@ -946,6 +971,15 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
+        private KeyShapeLayer AppendCustomShapeRun(KeyShapeLayer previous)
+        {
+            RectTransform background = CreateFullStretchRect("KeyShapes", textLayer);
+            var run = background.gameObject.AddComponent<KeyShapeLayer>();
+            var outline = CreateFullStretchRect("KeyOutlines", background).gameObject.AddComponent<KeyShapeLayer>();
+            previous.AttachNextRun(run, outline);
+            return run;
+        }
+
         private void ApplyCustomGlow(FmNode node, bool pressed)
         {
             if (node == null || keyGlowLayer == null) return;
@@ -958,7 +992,7 @@ namespace JipperKeyViewer.KeyViewer
             float opacity = float.IsNaN(rawOpacity) || float.IsInfinity(rawOpacity)
                 ? 0.7f : Mathf.Clamp01(rawOpacity);
             bool visible = CustomNodeVisible(node);
-            if (!visible || !node.UseGlow || size <= 0f)
+            if (!visible || node.IsDmNoteTransparent(pressed) || !node.UseGlow || size <= 0f)
             {
                 if (customGlowImages.TryGetValue(node, out image) && image != null)
                     image.enabled = false;
@@ -971,6 +1005,7 @@ namespace JipperKeyViewer.KeyViewer
                 glowObject.transform.SetParent(keyGlowLayer, false);
                 RectTransform rect = glowObject.AddComponent<RectTransform>();
                 rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0f, 1f);
+                if (node.UseDmNoteLayout) rect.pivot = new Vector2(.5f, .5f);
                 image = glowObject.AddComponent<Image>();
                 image.sprite = GetCustomGlowSprite();
                 image.type = Image.Type.Sliced;
@@ -981,6 +1016,11 @@ namespace JipperKeyViewer.KeyViewer
             float pad = Mathf.Max(2f, size);
             RectTransform glowRect = (RectTransform)image.transform;
             Vector2 wantedPos = new Vector2(node.X - pad, -(node.Y - pad));
+            if (node.UseDmNoteLayout)
+            {
+                wantedPos = new Vector2(node.X + node.Width * .5f, -node.Y - node.Height * .5f);
+                glowRect.localRotation = Quaternion.Euler(0f, 0f, pressed && node.UsePressedRotation ? node.RotationZPressed : node.RotationZ);
+            }
             Vector2 wantedSize = new Vector2(node.Width + pad * 2f, node.Height + pad * 2f);
             // This runs on EVERY press/release. Writing anchoredPosition/sizeDelta/sibling index
             // unconditionally dirties the canvas batch for a rect that almost never moved; only the
@@ -1018,8 +1058,15 @@ namespace JipperKeyViewer.KeyViewer
             // is nothing to clear — calling the setter with a negative index was a dead call.
             // slot<0 表示节点没有形状槽位（未绑定图片/面板），无需清理；此前是无效调用。
             if (slot < 0) return;
+            if (node.IsDmNoteTransparent(pressed))
+            {
+                keyShapeLayer.SetGradientPaint(slot, false, null);
+                keyShapeLayer.SetBackgroundGradient(slot, false, Color.clear, Color.clear);
+                return;
+            }
             if (!node.UseBackgroundGradient)
             {
+                keyShapeLayer.SetGradientPaint(slot, false, null);
                 keyShapeLayer.SetBackgroundGradient(slot, false, Color.white, Color.white);
                 return;
             }
@@ -1039,6 +1086,7 @@ namespace JipperKeyViewer.KeyViewer
                 usePressed ? active : normal);
             Color bottom = NodeColor(usePressed ? node.BackgroundGradientBottomPressed : node.BackgroundGradientBottom,
                 usePressed ? active : normal);
+            keyShapeLayer.SetGradientPaint(slot, false, node.GetShapeGradientPaint(false, pressed));
             keyShapeLayer.SetBackgroundGradient(slot, true, top, bottom);
         }
 
@@ -1047,6 +1095,12 @@ namespace JipperKeyViewer.KeyViewer
             if (node == null || keyShapeLayer == null || node.RuntimeKey == null) return;
             int slot = node.RuntimeKey.shapeSlot;
             if (slot < 0) return;
+            if (node.IsDmNoteTransparent(pressed))
+            {
+                keyShapeLayer.SetGradientPaint(slot, true, null);
+                keyShapeLayer.SetOutlineGradient(slot, false, Color.clear, Color.clear);
+                return;
+            }
 
             Color normal = node.NodeType == 1
                 ? node.UseCustomColor ? NodeColor(node.Outline, Settings.Data.KpsOutline) : Settings.Data.KpsOutline
@@ -1069,6 +1123,7 @@ namespace JipperKeyViewer.KeyViewer
             // 提前返回：旧的提前返回会把下面的一切吞掉，那会让逐边颜色在渐变关闭时（常见情形）
             // 永远无法生效。
             bool usePressed = pressed && node.UsePressedOutlineGradient;
+            keyShapeLayer.SetGradientPaint(slot, true, node.GetShapeGradientPaint(true, pressed));
             if (!node.UseOutlineGradient)
                 keyShapeLayer.SetOutlineGradient(slot, false, Color.white, Color.white);
             else
@@ -1265,6 +1320,8 @@ namespace JipperKeyViewer.KeyViewer
             }
             key.CustomNode = node;
             node.RuntimeKey = key;
+            if (node.NodeType == 0 && !string.IsNullOrWhiteSpace(node.DmNoteIconPath))
+                CreateDmNoteIcon(key, node);
 
             if (isImage)
             {
@@ -1337,9 +1394,35 @@ namespace JipperKeyViewer.KeyViewer
             ApplyCustomShapeStyle(key, node);
             ApplyCustomTextStyles(key, node);
             if (!statHideLabel) LayoutCustomTexts(key, node);
+            LayoutDmNoteOutsideCounter(key, node);
             ApplyCustomTextOffsets(key, node);
             ApplyCustomGlow(node, false);
             return key;
+        }
+
+        private static void LayoutDmNoteOutsideCounter(Key key, FmNode node)
+        {
+            if (key?.value == null || node == null || !node.DmNoteCounterOutside) return;
+            RectTransform rect = key.value.rectTransform;
+            Vector2 textSize = rect.sizeDelta;
+            rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0.5f, 0.5f);
+            rect.anchoredPosition = ResolveDmNoteOutsideCounterPosition(node, key.keySize, textSize);
+            key.value.alignment = TextAlignmentOptions.Center;
+        }
+
+        internal static Vector2 ResolveDmNoteOutsideCounterPosition(FmNode node, Vector2 keySize, Vector2 textSize)
+        {
+            float gap = Mathf.Clamp(node.DmNoteCounterOutsideGap, 0f, 500f);
+            float halfWidth = keySize.x * 0.5f;
+            float halfHeight = keySize.y * 0.5f;
+            float halfTextHeight = textSize.y * 0.5f;
+            switch (node.DmNoteCounterOutsideAlign)
+            {
+                case "bottom": return new Vector2(0f, -halfHeight - gap + halfTextHeight);
+                case "left": return new Vector2(-halfWidth - gap - textSize.x * 0.5f, 0f);
+                case "right": return new Vector2(halfWidth + gap + textSize.x * 0.5f, 0f);
+                default: return new Vector2(0f, halfHeight + gap - halfTextHeight);
+            }
         }
 
         /// <summary>Re-layout label/count texts after HideLabel/HideCount: hiding the count
@@ -1460,6 +1543,8 @@ namespace JipperKeyViewer.KeyViewer
         /// RawImage。携带按键时它就是按键的视觉本体（按压时切换贴图）；否则为纯装饰。</summary>
         private void CreateCustomImageObject(FmNode node, Key key = null)
         {
+            // An unbound decoration can be a node that had a Key before this rebuild.
+            node.RuntimeKey = key;
             GameObject go = new GameObject("CustomImage_" + node.Id);
             RectTransform rt = go.AddComponent<RectTransform>();
             rt.SetParent(KeyViewerSizeObject.transform, false);
@@ -1484,8 +1569,7 @@ namespace JipperKeyViewer.KeyViewer
             RenderTexture video = string.IsNullOrWhiteSpace(node.VideoPath)
                 ? null
                 : KvVideoTextureManager.GetOrCreate(node.Id, node.VideoPath, node.VideoLoop, node.Width, node.Height);
-            Texture2D normal = video == null || key != null
-                ? KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePath)) : null;
+            Texture2D normal = BindLayoutImage(raw, node, key, pressed: false, load: video == null || key != null);
             if (video == null && normal == null &&
                 (!string.IsNullOrWhiteSpace(node.ImagePath) || !string.IsNullOrWhiteSpace(node.VideoPath)))
                 Loader.Warning($"KeyViewer: custom image/video '{node.ImagePath}{node.VideoPath}' not found, drew a placeholder");
@@ -1496,16 +1580,121 @@ namespace JipperKeyViewer.KeyViewer
                 key.CustomImage = raw;
                 key.CustomVideoTexture = video;
                 key.CustomTexNormal = normal;
-                key.CustomTexPressed = KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePathPressed));
+                key.CustomTexPressed = BindLayoutImage(raw, node, key, pressed: true);
                 ApplyCustomKeyImage(key, node);
             }
             else
             {
-                if (normal != null) customDecorationTextures.Add(normal);
                 SetCustomImageTexture(raw, video != null ? (Texture)video : normal, node.Opacity);
             }
             customImageRects[node] = rt;
             ApplyImageCornerGradient(node, raw);
+        }
+
+        private struct LiveImageBinding
+        {
+            public Graphic Target;
+            public FmNode Node;
+            public Key Key;
+            public bool Pressed;
+        }
+
+        private readonly Dictionary<string, List<LiveImageBinding>> liveImages =
+            new Dictionary<string, List<LiveImageBinding>>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<Texture2D> uncachedLayoutTextures = new List<Texture2D>();
+
+        private Texture2D BindLayoutImage(RawImage raw, FmNode node, Key key, bool pressed, bool load = true)
+        {
+            string configured = pressed ? node.ImagePathPressed : node.ImagePath;
+            bool exists = LocateCustomImage(configured, out string path);
+            if (path == null) return null;
+            Texture2D texture = load && exists ? LoadLayoutTexture(path) : null;
+            TrackLiveImage(path, new LiveImageBinding { Target = raw, Node = node, Key = key, Pressed = pressed });
+            return texture;
+        }
+
+        private Texture2D LoadLayoutTexture(string path)
+        {
+            Texture2D texture = KvImageLoader.LoadTextureCached(path);
+            // A file can disappear after decode but before the cache records its identity.
+            // Keep ownership even if a later refresh replaces the displayed texture.
+            if (texture != null && !KvImageLoader.IsCacheOwned(texture)) uncachedLayoutTextures.Add(texture);
+            return texture;
+        }
+
+        private void CreateDmNoteIcon(Key key, FmNode node)
+        {
+            bool exists = LocateCustomImage(node.DmNoteIconPath, out string path);
+            if (path == null) return;
+            Sprite sprite = exists ? KvImageLoader.GetOrCreateImageSprite(path) : null;
+            var go = new GameObject("DmNoteIcon", typeof(RectTransform), typeof(Image));
+            var rect = (RectTransform)go.transform;
+            rect.SetParent(key.visuals, false);
+            rect.SetAsFirstSibling(); // The label and count still draw above the glyph.
+            rect.anchorMin = Vector2.zero;
+            rect.anchorMax = Vector2.one;
+            Vector2 inset = Vector2.one * Mathf.Clamp(node.BorderThickness, 0f, Mathf.Min(node.Width, node.Height) * 0.5f);
+            rect.offsetMin = inset;
+            rect.offsetMax = -inset;
+            var image = go.GetComponent<Image>();
+            image.raycastTarget = false;
+            // Reserve the correct draw position even when the file has not been converted yet.
+            image.enabled = sprite != null;
+            image.sprite = sprite;
+            image.preserveAspect = true;
+            image.color = new Color(1f, 1f, 1f, Mathf.Clamp01(node.Opacity));
+            key.DmNoteIcon = image;
+            TrackLiveImage(path, new LiveImageBinding { Target = image });
+        }
+
+        private void TrackLiveImage(string path, LiveImageBinding binding)
+        {
+            if (liveImages.Count == 0) KvImageLoader.CachedImageChanged += RefreshLiveImages;
+            if (!liveImages.TryGetValue(path, out List<LiveImageBinding> bindings))
+            {
+                bindings = new List<LiveImageBinding>();
+                liveImages.Add(path, bindings);
+            }
+            bindings.Add(binding);
+        }
+
+        private void RefreshLiveImages(string path, Texture2D texture)
+        {
+            if (!liveImages.TryGetValue(path, out List<LiveImageBinding> bindings)) return;
+            foreach (LiveImageBinding binding in bindings)
+            {
+                if (binding.Target == null) continue;
+                if (binding.Target is Image glyph)
+                {
+                    Sprite sprite = KvImageLoader.SpriteForImage(path, texture);
+                    glyph.sprite = sprite;
+                    glyph.enabled = sprite != null;
+                }
+                else if (binding.Key != null)
+                {
+                    if (binding.Pressed) binding.Key.CustomTexPressed = texture;
+                    else binding.Key.CustomTexNormal = texture;
+                    ApplyCustomKeyImage(binding.Key, binding.Node);
+                }
+                else if (binding.Target is RawImage decoration && !(decoration.texture is RenderTexture))
+                {
+                    // A playing video owns its displayed frame; the PNG is only a fallback.
+                    SetCustomImageTexture(decoration, texture, binding.Node.Opacity);
+                }
+            }
+        }
+
+        private void ClearLiveImages()
+        {
+            if (liveImages != null && liveImages.Count != 0)
+            {
+                KvImageLoader.CachedImageChanged -= RefreshLiveImages;
+                liveImages.Clear();
+            }
+            if (uncachedLayoutTextures == null) return;
+            foreach (Texture2D texture in uncachedLayoutTextures)
+                if (texture != null) Destroy(texture);
+            uncachedLayoutTextures.Clear();
         }
 
         private static Texture ResolveCustomKeyImage(Key key)
@@ -1591,14 +1780,6 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
-        // Textures loaded for DECORATION image nodes (keyed ones live on Key.CustomTexNormal/
-        // Pressed). Destroying the RawImage or its GameObject does NOT destroy the Texture2D —
-        // without this list every layout rebuild leaked one GPU texture per decoration node.
-        // / 装饰图片节点加载的贴图（带键的存于 Key.CustomTexNormal/Pressed）。销毁 RawImage
-        // 或其 GameObject 并不会销毁 Texture2D——没有这份清单，每次布局重建每个装饰节点
-        // 都泄漏一张 GPU 贴图。
-        private readonly List<Texture2D> customDecorationTextures = new List<Texture2D>();
-
         /// <summary>Destroy every custom-image texture (keyed + decoration) and drop the
         /// references. Unity's overloaded null makes this idempotent — a second call is a no-op.
         /// Called from ResetKeyViewer/DisableKeyViewer BEFORE the GameObjects go away.
@@ -1622,6 +1803,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private void ReleaseCustomTextures()
         {
+            ClearLiveImages();
             ClearTextGradientStates();
             ClearFixedGlowImages();
             ClearCustomGlowImages();
@@ -1664,54 +1846,48 @@ namespace JipperKeyViewer.KeyViewer
                     // 若没有，该按键仍会画出它的图片而不是变空白。**没有泄漏**：贴图仍归缓存所有，
                     // 仍只在完全拆解时释放一次。
                     if (!KvImageLoader.IsCacheOwned(k.CustomTexNormal))
-                    {
-                        DestroyCustomImageTexture(k.CustomTexNormal);
                         k.CustomTexNormal = null;
-                    }
                     if (!KvImageLoader.IsCacheOwned(k.CustomTexPressed))
-                    {
-                        DestroyCustomImageTexture(k.CustomTexPressed);
                         k.CustomTexPressed = null;
-                    }
                     k.CustomImage = null;
                     k.CustomImageRect = null;
                     k.CustomVideoTexture = null;
                 }
             }
-            for (int i = 0; i < customDecorationTextures.Count; i++)
-                DestroyCustomImageTexture(customDecorationTextures[i]);
-            customDecorationTextures.Clear();
             customImageRects.Clear();
             customImageRaws.Clear();
             customGlowImages.Clear();
             customVideoFallbackApplied.Clear();
         }
 
-        /// <summary>Destroy a custom image texture unless the cross-rebuild cache owns it. /
-        /// 销毁自定义图片贴图，除非它由跨重建缓存持有。</summary>
-        private static void DestroyCustomImageTexture(Texture2D tex)
-        {
-            if (tex == null) return;
-            if (KvImageLoader.IsCacheOwned(tex)) return;
-            Destroy(tex);
-        }
-
         /// <summary>Resolve an image reference: absolute path as-is, otherwise relative to
         /// CustomImages/ under the mod directory. / 解析图片引用：绝对路径原样，否则相对 Mod
         /// 目录下 CustomImages/。</summary>
         internal static string ResolveCustomImagePath(string path)
+            => LocateCustomImage(path, out string location) ? location : null;
+
+        // Even when a relative file is missing, a live RawImage can subscribe to its
+        // canonical CustomImages path and pick up a later successful load.
+        private static bool LocateCustomImage(string path, out string location)
         {
-            if (string.IsNullOrWhiteSpace(path)) return null;
+            location = null;
+            if (string.IsNullOrWhiteSpace(path)) return false;
             try
             {
-                if (Path.IsPathRooted(path)) return File.Exists(path) ? path : null;
-                string rel = Path.Combine(Loader.ResolveModPath(), "CustomImages", path);
-                if (File.Exists(rel)) return rel;
-                return File.Exists(path) ? path : null;
+                bool absolute = Path.IsPathRooted(path);
+                location = Path.GetFullPath(absolute ? path : Path.Combine(Loader.ResolveModPath(), "CustomImages", path));
+                if (KvImageLoader.ImageFileExists(location)) return true;
+                if (!absolute)
+                {
+                    string legacy = Path.GetFullPath(path);
+                    if (KvImageLoader.ImageFileExists(legacy)) { location = legacy; return true; }
+                }
+                return false;
             }
             catch (Exception)
             {
-                return null;
+                location = null;
+                return false;
             }
         }
 
@@ -1805,6 +1981,10 @@ namespace JipperKeyViewer.KeyViewer
                 ? new Vector3(node.RotationXPressed, node.RotationYPressed, node.RotationZPressed)
                 : new Vector3(node.RotationX, node.RotationY, node.RotationZ);
             keyShapeLayer.SetRotation(key.shapeSlot, rotation);
+            if (node.UseDmNoteLayout && key.visuals != null)
+                key.visuals.localRotation = Quaternion.Euler(rotation);
+            else if (key.DmNoteIcon != null)
+                key.DmNoteIcon.rectTransform.localRotation = Quaternion.Euler(rotation);
         }
 
         /// <summary>A label/count opacity of 0 does not mean "make it invisible" — it means the
@@ -1855,6 +2035,10 @@ namespace JipperKeyViewer.KeyViewer
                 Color bgPressed = node.UseCustomColor ? NodeColor(node.BgPressed, d.BackgroundClicked) : d.BackgroundClicked;
                 Color ol = node.UseCustomColor ? NodeColor(node.Outline, d.Outline) : d.Outline;
                 Color olPressed = node.UseCustomColor ? NodeColor(node.OutlinePressed, d.OutlineClicked) : d.OutlineClicked;
+                bg = node.ApplyDmNoteTransparency(bg, pressed);
+                bgPressed = node.ApplyDmNoteTransparency(bgPressed, pressed);
+                ol = node.ApplyDmNoteTransparency(ol, pressed);
+                olPressed = node.ApplyDmNoteTransparency(olPressed, pressed);
                 SetShapeColors(key, pressed ? bgPressed : bg, pressed ? olPressed : ol);
                 ApplyCustomBoxRotation(key, node, pressed);
             }
@@ -1862,6 +2046,11 @@ namespace JipperKeyViewer.KeyViewer
             /// 节点级文本颜色（数组为空回落全局）。</summary>
             Color txt = node.UseCustomColor && node.TextColor != null ? NodeColor(node.TextColor, d.Text) : d.Text;
             Color txtPressed = node.UseCustomColor && node.TextColorPressed != null ? NodeColor(node.TextColorPressed, d.TextClicked) : d.TextClicked;
+            if (key.text != null)
+                key.text.enabled = !node.IsDmNoteTransparent(pressed) && !node.HideLabel && (!pressed || !node.HideLabelWhilePressed);
+            if (key.value != null)
+                key.value.enabled = !node.IsDmNoteCounterTransparent(pressed) && !node.HideCount && (!pressed || node.CountShowWhilePressed);
+            if (key.DmNoteIcon != null) key.DmNoteIcon.enabled = !node.IsDmNoteTransparent(pressed);
             Color labelColor = pressed ? txtPressed : txt;
             labelColor.a *= EffectiveLabelOpacity(node);
             // With a glyph gradient active, the SOLID colour must stay white. TMP's colour setter
@@ -1918,32 +2107,51 @@ namespace JipperKeyViewer.KeyViewer
                 ol = isKps ? Settings.Data.KpsOutline : Settings.Data.TotalOutline;
                 olP = ol;
             }
+            bg = node.ApplyDmNoteTransparency(bg, pressed);
+            bgP = node.ApplyDmNoteTransparency(bgP, pressed);
+            ol = node.ApplyDmNoteTransparency(ol, pressed);
+            olP = node.ApplyDmNoteTransparency(olP, pressed);
             SetShapeColors(key, pressed ? bgP : bg, pressed ? olP : ol);
             ApplyCustomBoxRotation(key, node, pressed);
             // Per-node text colors on stat panels: base falls back to the dedicated Kps/Total
             // text color, the pressed variant to the node's own base (dedicated sets have no
             // pressed variant). / 面板节点的节点级文本颜色：常态回落专属 Kps/Total 文本色，
             // 按压变体回落节点自身常态色（专属色无按压变体）。
-            Color statBase = isKps ? Settings.Data.KpsText : Settings.Data.TotalText;
-            Color statTxt = node.UseCustomColor && node.TextColor != null ? NodeColor(node.TextColor, statBase) : statBase;
-            Color statTxtP = node.UseCustomColor && node.TextColorPressed != null ? NodeColor(node.TextColorPressed, statTxt) : statTxt;
-            Color labelColor = pressed ? statTxtP : statTxt;
-            labelColor.a *= EffectiveLabelOpacity(node);
-            // Same gradient rule as ApplyCustomKeyColors. / 与 ApplyCustomKeyColors 同一渐变规则。
-            key.text.color = node.UseTextGradient ? Color.white : labelColor;
-            if (key.value != null)
+            void SetColor(TMP_Text text, bool count)
             {
-                Color countTxt = node.UseCustomCountTextColor && node.CountTextColor != null
-                    ? NodeColor(node.CountTextColor, statTxt) : statTxt;
-                Color countTxtP = node.UseCustomCountTextColor && node.CountTextColorPressed != null
-                    ? NodeColor(node.CountTextColorPressed, statTxtP) : statTxtP;
-                countTxt.a *= EffectiveCountOpacity(node);
-                countTxtP.a *= EffectiveCountOpacity(node);
-                key.value.color = node.UseCountTextGradient ? Color.white : (pressed ? countTxtP : countTxt);
+                if (text == null) return;
+                text.enabled = !node.IsDmNoteTransparent(pressed) && (count ? !node.HideCount && (!pressed || node.CountShowWhilePressed)
+                    : !node.HideLabel && (!pressed || !node.HideLabelWhilePressed));
+                Color color = ResolveCustomStatColor(node, count, pressed);
+                color.a *= EffectiveTextOpacity(node, count);
+                text.color = (count ? node.UseCountTextGradient : node.UseTextGradient) ? Color.white : color;
             }
+            SetColor(key.text, PrimaryTextShowsStatValue(key, node, pressed));
+            SetColor(key.value, true);
             ApplyCustomGlow(node, pressed);
             ApplyCustomBackgroundGradient(node, pressed);
             ApplyCustomOutlineGradient(node, pressed);
+        }
+
+        private bool PrimaryTextShowsStatValue(Key key, FmNode node, bool pressed)
+        {
+            if (node == null || (node.NodeType != 1 && node.NodeType != 2) || key.value != null) return false;
+            StatTextMode(node, out _, out _, out _, out bool valueOnly);
+            var visibility = ResolveStatTextVisibility(node, valueOnly, pressed);
+            return !visibility.Label && visibility.Value;
+        }
+
+        private static Color ResolveCustomStatColor(FmNode node, bool count, bool pressed)
+        {
+            Color color = node.NodeType == 1 ? Settings.Data.KpsText : Settings.Data.TotalText;
+            if (node.UseCustomColor)
+            {
+                color = NodeColor(node.TextColor, color);
+                if (pressed) color = NodeColor(node.TextColorPressed, color);
+            }
+            if (count && node.UseCustomCountTextColor)
+                color = NodeColor(pressed ? node.CountTextColorPressed : node.CountTextColor, color);
+            return color;
         }
 
         private void UpdateCustomKeyLabel(Key key, FmNode node, bool pressed)
@@ -1951,7 +2159,7 @@ namespace JipperKeyViewer.KeyViewer
             string label = pressed && !string.IsNullOrEmpty(node.PressedText) ? node.PressedText
                 : !string.IsNullOrEmpty(node.CustomText)
                     ? node.CustomText
-                    : KeyToString(CustomNodeKeyCode(node));
+                    : node.Binding.DisplayName;
             key.text.text = label;
         }
 
@@ -1997,9 +2205,8 @@ namespace JipperKeyViewer.KeyViewer
                 Texture2D normal = key != null ? key.CustomTexNormal : null;
                 if (normal == null)
                 {
-                    normal = KvImageLoader.LoadTextureCached(ResolveCustomImagePath(node.ImagePath));
+                    normal = LoadLayoutTexture(ResolveCustomImagePath(node.ImagePath));
                     if (key != null) key.CustomTexNormal = normal;
-                    else if (normal != null) customDecorationTextures.Add(normal);
                 }
                 if (key != null) ApplyCustomKeyImage(key, node);
                 else SetCustomImageTexture(raw, normal, node.Opacity);
@@ -2075,32 +2282,22 @@ namespace JipperKeyViewer.KeyViewer
                 Key key = Keys[i];
                 if (key == null || key.CustomNode == null) continue;
                 FmNode node = key.CustomNode;
+                bool current = key.SampleCustomBinding(KeySource.GetKey, out int presses, out bool bindingChanged);
 
                 if (node.NodeType == 0 || node.NodeType == 3)
                 {
-                    // Cache the parsed binding; reparse only when the raw string changes. /
-                    // 缓存解析结果，仅当原始字符串变化时重解析。
-                    if (!string.Equals(key.CustomKeyBindCached, node.KeyBind, StringComparison.Ordinal))
+                    if (bindingChanged)
                     {
-                        key.CustomKeyBindCached = node.KeyBind;
-                        key.CustomKeyCode = CustomNodeKeyCode(node);
-                        // Bindings changed → the on-screen label follows the new key. /
-                        // 绑定变更 → 屏幕文本跟随新按键。
-                        UpdateCustomKeyLabel(key, node, key.isPressed);
-                    }
-                    bool current = key.CustomKeyCode != KeyCode.None && KeySource.GetKey(key.CustomKeyCode);
-                    // First sight after a rebuild: seed from the physical reading with visuals
-                    // only — a held key must not register a fresh press edge per rebuild (same
-                    // defect as the fixed layouts' ProcessKeyGroup). / 重建后的首见：以物理读数
-                    // 播种、只施加视觉——按住的键不得在每次重建时注册全新按下边沿（与固定布局
-                    // ProcessKeyGroup 的同款缺陷）。
-                    if (!key.PressStateSeeded)
-                    {
-                        key.PressStateSeeded = true;
+                        if (rainEnabled && node.RainEnabled && key.isPressed)
+                            rainSystem.ReleaseRainEffect(key.shapeSlot, key);
                         ApplyCustomKeyPressVisuals(key, node, current);
+                        UpdateCustomKeyLabel(key, node, current);
                     }
                     else if (current != key.isPressed)
-                        ApplyCustomKeyEdge(key, node, current, nowMs, d);
+                        ApplyCustomKeyEdge(key, node, current, d);
+
+                    for (int press = 0; press < presses; press++)
+                        RecordCustomInputPress(key, node, nowMs, d);
 
                     // Ghost binding: same edge semantics as the fixed layouts' ghost keys, and the
                     // same parse caching as the main binding above. / 鬼键：与固定布局鬼键相同的
@@ -2150,29 +2347,13 @@ namespace JipperKeyViewer.KeyViewer
                         }
                     }
                 }
-                else
+                else if (current != key.isPressed)
                 {
-                    // KPS/Total nodes only track press visuals (no counting of their own). The
-                    // binding is cached exactly like the main and ghost ones — parsing it every
-                    // frame was O(nodes × 500) OrdinalIgnoreCase comparisons.
-                    // KPS/Total 节点只跟踪按压视觉（自身不计数）。绑定与主键、鬼键一样缓存——
-                    // 此前每帧解析即 O(节点数 × 500) 次 OrdinalIgnoreCase 比较。
-                    if (!string.Equals(key.CustomPanelBindCached, node.KeyBind, StringComparison.Ordinal))
-                    {
-                        key.CustomPanelBindCached = node.KeyBind;
-                        key.CustomPanelCode = string.IsNullOrWhiteSpace(node.KeyBind)
-                            || !Enum.TryParse(node.KeyBind, true, out KeyCode parsedPanel)
-                            ? KeyCode.None : parsedPanel;
-                    }
-                    bool statPressed = key.CustomPanelCode != KeyCode.None
-                        && KeySource.GetKey(key.CustomPanelCode);
-                    if (statPressed != key.isPressed)
-                    {
-                        key.isPressed = statPressed;
-                        ApplyCustomPressedTextTransform(key, node, statPressed);
-                        ApplyCustomSpecialColors(key, node, statPressed);
-                        RefreshCustomStatKey(key);
-                    }
+                    // KPS/Total bindings drive appearance only, never their own counts.
+                    key.isPressed = current;
+                    ApplyCustomPressedTextTransform(key, node, current);
+                    ApplyCustomSpecialColors(key, node, current);
+                    RefreshCustomStatKey(key);
                 }
             }
             if (rainEnabled) rainSystem.UpdateEffects(Keys);
@@ -2199,7 +2380,7 @@ namespace JipperKeyViewer.KeyViewer
             if (!string.IsNullOrEmpty(node.PressedText)) UpdateCustomKeyLabel(key, node, down);
         }
 
-        private void ApplyCustomKeyEdge(Key key, FmNode node, bool down, long timeMs, ProfileData d)
+        private void ApplyCustomKeyEdge(Key key, FmNode node, bool down, ProfileData d)
         {
             ApplyCustomKeyPressVisuals(key, node, down);
             // Press scale — the same animation the fixed layouts run from ProcessKeyGroup; the
@@ -2216,12 +2397,15 @@ namespace JipperKeyViewer.KeyViewer
                     StopCoroutine(key.currentAnim);
                 key.currentAnim = StartCoroutine(AnimateKeyScale(key, scaleTarget, PressAnimDurationFor(key)));
             }
-            if (!down)
+            if (d.EnableRainEffect && node.RainEnabled)
             {
-                if (d.EnableRainEffect && node.RainEnabled)
-                    rainSystem.ReleaseRainEffect(key.shapeSlot, key);
-                return;
+                if (down) rainSystem.TriggerRainEffect(key.shapeSlot, key);
+                else rainSystem.ReleaseRainEffect(key.shapeSlot, key);
             }
+        }
+
+        private void RecordCustomInputPress(Key key, FmNode node, long timeMs, ProfileData d)
+        {
             bool countChanged = RecordCustomPressCount(node, d);
             // CountInTotal controls Total membership only. KPS must continue to see every
             // physical/replay press, including nodes excluded from Total. / CountInTotal 只控制
@@ -2262,8 +2446,6 @@ namespace JipperKeyViewer.KeyViewer
                 NumBuffer.Format(node.Count, NodeThousands(node), out var buf, out int off, out int len);
                 key.value.SetText(buf, off, len);
             }
-            if (d.EnableRainEffect && node.RainEnabled)
-                rainSystem.TriggerRainEffect(key.shapeSlot, key);
         }
 
         private void ApplyCustomAllColors()

@@ -45,6 +45,8 @@ namespace JipperKeyViewer.KeyViewer
         public Vector2 BounceBasePos;
         /// <summary>Active rain drops list / 活跃中的雨滴列表</summary>
         public List<RawRain> rainList = new List<RawRain>();
+        // The next image-list slot belongs to the key, not to the subset of drops still on screen.
+        internal long rainSpriteCursor;
         /// <summary>Whether this key is currently pressed / 当前是否被按下</summary>
         public bool isPressed;
         /// <summary>UnscaledTime of this key's last rain press/release edge (-1 = none yet).
@@ -98,9 +100,20 @@ namespace JipperKeyViewer.KeyViewer
         public float rainWidth = 50f;
         /// <summary>Backing node when this key belongs to a Custom layout / 自定义布局时对应的节点</summary>
         public FmNode CustomNode;
-        /// <summary>Parsed KeyBind of CustomNode, cached with the raw string it was parsed from / CustomNode 绑定键的解析缓存（附解析时的原始字符串）</summary>
-        public KeyCode CustomKeyCode;
-        public string CustomKeyBindCached;
+        private FmKeyBinding sampledBinding;
+        private int heldMemberMask;
+
+        internal bool SampleCustomBinding(System.Func<KeyCode, bool> isHeld, out int presses, out bool bindingChanged)
+        {
+            FmKeyBinding binding = CustomNode.Binding;
+            bindingChanged = !ReferenceEquals(binding, sampledBinding);
+            bool active = binding.Sample(isHeld, ref heldMemberMask, out presses);
+            // On build or rebind, seed from held keys without manufacturing a count.
+            if (bindingChanged) presses = 0;
+            sampledBinding = binding;
+            return active;
+        }
+
         /// <summary>Same caching for the node's GHOST binding. Enum.TryParse scans ~500 KeyCode
         /// names with OrdinalIgnoreCase comparisons, so doing it per node per frame cost O(nodes ×
         /// 500) string compares every frame while the main binding above was already cached.
@@ -109,10 +122,6 @@ namespace JipperKeyViewer.KeyViewer
         /// 的主绑定早已缓存。</summary>
         public KeyCode CustomGhostCode;
         public string CustomGhostBindCached;
-        /// <summary>Same caching for a stat panel's own KeyBind (KPS/Total nodes bind a key too).
-        /// 统计面板自身 KeyBind 的同款缓存（KPS/Total 节点也绑定按键）。</summary>
-        public KeyCode CustomPanelCode;
-        public string CustomPanelBindCached;
         /// <summary>Per-key KPS press log for Custom nodes (ephemeral, rebuilt with the overlay) / 自定义节点的每键 KPS 队列（临时态，随覆盖层重建）</summary>
         public readonly Queue<long> KpsLog = new Queue<long>(32);
         /// <summary>Last per-key KPS value written to the counter text / 上一次写入计数文本的每键 KPS 值</summary>
@@ -129,6 +138,7 @@ namespace JipperKeyViewer.KeyViewer
         /// <summary>Image-key visuals: the RawImage replaces the shape-layer box, and the two
         /// textures swap on press / 图片按键视觉：RawImage 取代形状层盒子，两张贴图按压时切换</summary>
         public RectTransform CustomImageRect;
+        internal Image DmNoteIcon;
         public RawImage CustomImage;
         public Texture2D CustomTexNormal;
         public Texture2D CustomTexPressed;

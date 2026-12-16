@@ -101,6 +101,21 @@ namespace JipperKeyViewer.KeyViewer
                 throw new ProfileMigrationChoiceRequiredException();
         }
 
+        private static void MigrateInactiveProfile(string name, string path, ProfileData pd, ProfilePanelPositions positions)
+        {
+            // Leave this file unstamped and untouched. Selecting it later rechecks the original
+            // bytes and offers a copy; a healthy active profile does not need to wait for that.
+            if (ProfileMigrationNeedsChoice(pd, positions))
+            {
+                Loader.Warning($"KeyViewer: deferred migration of '{name}'; select the profile to choose how to recover a copy.");
+                return;
+            }
+
+            ApplyProfileValueMigrations(pd, positions);
+            pd.SyncListsToArrays();
+            WriteAllTextSafe(path, JsonConvert.SerializeObject(pd, Formatting.Indented, ProfileData.ProfileSerializer));
+        }
+
         private static void ApplyProfileValueMigrations(ProfileData pd, ProfilePanelPositions positions)
         {
             MigrateFootSlots(pd);

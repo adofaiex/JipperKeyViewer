@@ -73,61 +73,15 @@ namespace JipperKeyViewer.KeyViewer.Rain
         /// 抛 ArgumentException，且抛出前已 mesh.Clear()——溢出不是裁剪，而是整块雨滴画布消失
         /// 且每帧抛异常。60000 与形状层的预算式指引取同样的安全余量。</summary>
         internal const int RainMeshVertBudget = 60000;
-        /// <summary>Conservative geometry cost cached by SyncCachedSpeeds. Rounded outlines and
-        /// glow rings include their tessellated arcs; fade boundaries can split a quad in two.
-        /// Emitters also enforce the actual mesh ceiling, including tiled ghost sprites.
-        /// / 缓存保守几何成本：圆角描边和光晕计入弧段，渐隐边界可能把四边形分成两块；
-        /// 发射器另按实际顶点数兜底（含平铺鬼雨）。</summary>
-        private int worstRainVertsPerDrop;
-        /// <summary>Cache-gate inputs for the vertex budget. The budget is derived inside
-        /// SyncCachedSpeeds, whose early-return compares only the 18 speed/height/start-Y values —
-        /// so toggling dotted rain mid-session (a GUI change that refreshes rain in place, no
-        /// rebuild) left a stale 12-verts/drop budget while drops actually cost 288. The global
-        /// toggle is O(1) to compare; the node-override scan is approximated by the document
-        /// LENGTH (a same-length flag flip stays stale until the next full rebuild — documented,
-        /// and the flag flip path goes through the editor which rebuilds on apply).
-        /// / 顶点预算的缓存门输入。预算在 SyncCachedSpeeds 里推导，而其提前返回只比较 18 个
-        /// 速度/高度/起始 Y 值——于是会话中途切换点状雨滴（GUI 就地刷新雨滴、不重建）时，
-        /// 12 顶点/滴的陈旧预算还在，而雨滴实际要 288。全局开关比较是 O(1)；节点覆盖扫描用
-        /// 文档**长度**近似（同长度的标志翻转在下一次完整重建前保持陈旧——已如实记录，且该
-        /// 路径经编辑器 apply 时会重建）。</summary>
-        private bool cachedDottedToggle;
-        private int cachedNodeDottedCount = -1;
-        private bool cachedRainRoundedToggle;
-        private bool cachedRainGlowToggle;
-        private int cachedRainGlowNodeCount = -1;
-        private bool cachedEntryFadeEnabled;
-        private bool entryFadeBudgetPossible;
+        // Keep the old plain-layout simulation cap independently of either mesh's vertex budget.
+        private const int MaxLiveDrops = 1250;
+        private readonly HashSet<RawRain> liveDrops = new HashSet<RawRain>();
+        private long liveLayerVertices;
+        private bool cachedEntryFadeEnabled, cachedExitFadeEnabled;
         private bool geometryBudgetDirty = true;
+        private int liveSpriteDropCount;
 
         internal void InvalidateGeometryBudget() => geometryBudgetDirty = true;
-        /// <summary>Worst-case vertices one drop can emit under the given dotted possibility. Pure
-        /// so the Harness can pin the arithmetic. / 给定点状可能性时单滴的最坏顶点数。纯函数，
-        /// 供 Harness 锁死算术。</summary>
-        internal static int WorstRainVertsPerDrop(bool dottedPossible, bool glowPossible)
-            => RainVertsPerDrop(dottedPossible, glowPossible, true);
-
-        internal static int RainVertsPerDrop(bool dottedPossible, bool glowPossible, bool roundedPossible)
-            // Outline: 4 sides * 2 fade pieces * 4 vertices, plus 4 * 12 * 4 arc vertices.
-            // Body + shadow: 2 * 2 pieces * 4 = 16. Dotted may replace all three with 24 bands,
-            // while a non-dotted rounded drop may still coexist with it in the same document.
-            // Glow: four strips and four 12-step arcs = 208, independent of dotted bands.
-            => (dottedPossible ? 3 * 24 * 8 : roundedPossible ? 224 + 16 : 32 + 16)
-                + (glowPossible ? 208 : 0);
-        /// <summary>Global live-drop ceiling implied by conservative per-drop geometry; each
-        /// renderer additionally checks its actual emitted vertices. / 保守几何成本推出全局存活上限，
-        /// 各渲染器再检查实际发出的顶点数。</summary>
-        internal static int MaxTotalLiveDropsForVerts(int vertsPerDrop)
-            => vertsPerDrop <= 0 ? int.MaxValue : RainMeshVertBudget / vertsPerDrop;
-        /// <summary>Exact count of LIVE drops (birth in CreateRainDropForKey, single death funnel
-        /// ReturnRawRain — verified: every removal path, including ClearActiveDrops/ClearRowDrops
-        /// and the per-key eviction, passes through it exactly once, and ReturnRawRainAndRemove
-        /// removes the record from rainList before returning). / 存活雨滴的精确计数
-        /// （出生在 CreateRainDropForKey，死亡只经 ReturnRawRain 这一个漏斗——已核实：包括
-        /// ClearActiveDrops/ClearRowDrops 与每键回收在内的所有移除路径都恰好经过它一次，
-        /// 且 ReturnRawRainAndRemove 在回收前先把记录移出 rainList）。</summary>
-        private int liveRainDropCount;
-        private int liveSpriteDropCount;
         internal bool HasLiveSpriteDrops => liveSpriteDropCount > 0;
         /// <summary>Height of the old per-key rain container; drops measured their top from it / 旧每键雨滴容器的高度；雨滴顶边以此为基准</summary>
         private const float RainContainerHeight = 275f;
@@ -154,6 +108,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
         {
             Layer = layer;
             GhostLayer = ghostLayer;
+            InvalidateGeometryBudget();
             if (layer != null) layer.System = this;
             if (ghostLayer != null) ghostLayer.System = this;
         }
@@ -163,6 +118,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
             Layer = null;
             GhostLayer = null;
             Keys = null;
+            InvalidateGeometryBudget();
         }
 
         public void UpdateEffects(Key[] keys)
@@ -238,7 +194,9 @@ namespace JipperKeyViewer.KeyViewer.Rain
         private void SyncCachedSpeeds()
         {
             bool entryFadePossible = ResolveRainEntryFade(null, settings.Data) > 0f;
+            bool globalExitFade = ResolveRainExitFade(null, settings.Data) > 0.5f;
             if (!geometryBudgetDirty && cachedEntryFadeEnabled == entryFadePossible &&
+                cachedExitFadeEnabled == globalExitFade &&
                 SameCached(cachedRainSpeed1, settings.Data.RainSpeedRow1) && SameCached(cachedRainSpeed2, settings.Data.RainSpeedRow2) &&
                 SameCached(cachedRainSpeed3, settings.Data.RainSpeedRow3) && SameCached(cachedRainHeight1, settings.Data.RainHeightRow1) &&
                 SameCached(cachedRainHeight2, settings.Data.RainHeightRow2) && SameCached(cachedRainHeight3, settings.Data.RainHeightRow3) &&
@@ -247,12 +205,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 SameCached(cachedGhostHeight2, settings.Data.GhostRainHeightRow2) && SameCached(cachedGhostHeight3, settings.Data.GhostRainHeightRow3) &&
                 SameCached(cachedStartY1, settings.Data.RainStartYRow1) && SameCached(cachedStartY2, settings.Data.RainStartYRow2) &&
                 SameCached(cachedStartY3, settings.Data.RainStartYRow3) && SameCached(cachedGhostStartY1, settings.Data.GhostRainStartYRow1) &&
-                SameCached(cachedGhostStartY2, settings.Data.GhostRainStartYRow2) && SameCached(cachedGhostStartY3, settings.Data.GhostRainStartYRow3) &&
-                cachedDottedToggle == settings.Data.EnableRainDotted &&
-                cachedRainRoundedToggle == settings.Data.EnableRainRoundedOutline &&
-                cachedNodeDottedCount == (settings.Data.CustomNodes != null ? settings.Data.CustomNodes.Count : -1) &&
-                cachedRainGlowToggle == settings.Data.EnableRainGlow &&
-                cachedRainGlowNodeCount == (settings.Data.CustomNodes != null ? settings.Data.CustomNodes.Count : -1))
+                SameCached(cachedGhostStartY2, settings.Data.GhostRainStartYRow2) && SameCached(cachedGhostStartY3, settings.Data.GhostRainStartYRow3))
                 return;
             // Floor speeds and heights: typed values are stored unclamped, and a zero/negative
             // speed never lifts the drop past the track top (y stays <= height forever) — with
@@ -286,8 +239,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
             // below, and the argument is identical: unclamped text fields, hand-edited JSON and
             // .jkv imports. `Mathf.Max` is `a > b ? a : b`, so Mathf.Max(NaN, x) returns x and NaN
             // happens to be safe — but Mathf.Max(+Inf, x) returns +Inf and that is the bad case:
-            //   UpdateLocation: y = elapsedMs * Inf = +Inf
-            //   sizeY = FinalSize.y - dropY + height = Inf - Inf + height = NaN
+            //   UpdateLocation: y += deltaMs * Inf = +Inf
+            //   sizeY = (height - startY) - (y - FinalSize.y) = NaN
             //   `if (sizeY < 0)` is FALSE for NaN, so the drop never retires and writes NaN
             //   vertices into the shared mesh every frame for the rest of the session. Ghost
             //   drops never fade out, so an immortal ghost drop is guaranteed. A huge but finite
@@ -297,8 +250,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
             // 上限与下方高度同样的净化此前**唯独**漏了速度，理由完全相同：未钳制的文本框、手改 JSON、
             // .jkv 导入。`Mathf.Max` 是 `a > b ? a : b`，故 Mathf.Max(NaN, x) 返回 x——NaN 恰好安全；
             // 但 Mathf.Max(+Inf, x) 返回 +Inf，这才是坏的情形：
-            //   UpdateLocation: y = elapsedMs * Inf = +Inf
-            //   sizeY = FinalSize.y - dropY + height = Inf - Inf + height = NaN
+            //   UpdateLocation: y += deltaMs * Inf = +Inf
+            //   sizeY = (height - startY) - (y - FinalSize.y) = NaN
             //   `if (sizeY < 0)` 对 NaN 为**假**，故雨滴永不退役，每帧往共享 mesh 写 NaN 顶点直到
             //   会话结束。鬼雨从不淡出，故不死鬼雨是必然的。极大但有限的速度不崩但同样错：生长
             //   期间 FinalSize.y 每帧被重新赋为当前 y，于是 sizeY 代数上塌成一个常量，雨滴永远
@@ -329,38 +282,16 @@ namespace JipperKeyViewer.KeyViewer.Rain
             ghostRowStartYs[0] = SanitizeStartY(settings.Data.GhostRainStartYRow1);
             ghostRowStartYs[1] = SanitizeStartY(settings.Data.GhostRainStartYRow2);
             ghostRowStartYs[2] = SanitizeStartY(settings.Data.GhostRainStartYRow3);
-            // Budget every geometry path, not just body quads. Keep ordinary rectangular rain
-            // out of the larger rounded-arc budget unless the global setting or a node needs it.
-            // 按实际可能的几何路径估算；没有圆角的普通矩形配置不承担弧段的保守预算。
-            bool dottedPossible = settings.Data.EnableRainDotted;
-            bool glowPossible = settings.Data.EnableRainGlow;
-            bool roundedPossible = settings.Data.EnableRainRoundedOutline;
-            if (settings.Data.CustomNodes != null)
+            // The shape of a hidden or unpressed node has no mesh cost. Reprice only admitted
+            // drops, on live edits or a change to the clipping mode, never the entire document.
+            liveLayerVertices = 0;
+            foreach (RawRain drop in liveDrops)
             {
-                for (int i = 0; i < settings.Data.CustomNodes.Count; i++)
-                {
-                    FmNode n = settings.Data.CustomNodes[i];
-                    if (n == null) continue;
-                    dottedPossible |= (n.UseCustomRainDotted && n.RainDotLength > 0f)
-                        || (n.UseCustomGhostRainDotted && n.GhostRainDotLength > 0f);
-                    glowPossible |= n.UseCustomRainGlow && n.RainGlowEnabled;
-                    roundedPossible |= (n.UseCustomRainCornerRadius && n.RainCornerRadius > 0f)
-                        || (n.UseCustomGhostRainCornerRadius && n.GhostRainCornerRadius > 0f);
-                    entryFadePossible |= ResolveRainEntryFade(n, settings.Data) > 0f;
-                    if (dottedPossible && glowPossible && roundedPossible && entryFadePossible) break;
-                }
+                drop.ReservedLayerVertices = CurrentLayerVertexCost(drop);
+                liveLayerVertices += drop.ReservedLayerVertices;
             }
-            worstRainVertsPerDrop = RainVertsPerDrop(dottedPossible, glowPossible, roundedPossible)
-                * (entryFadePossible ? KvRainEntryFade.VertexBudgetMultiplier : 1);
-            entryFadeBudgetPossible = entryFadePossible;
-            // Record the gate inputs LAST — if this body throws midway the next frame retries it.
-            // 最后记录缓存门输入——本体中途抛出时下一帧会重试。
-            cachedDottedToggle = settings.Data.EnableRainDotted;
-            cachedRainRoundedToggle = settings.Data.EnableRainRoundedOutline;
-            cachedNodeDottedCount = settings.Data.CustomNodes != null ? settings.Data.CustomNodes.Count : -1;
-            cachedRainGlowToggle = settings.Data.EnableRainGlow;
-            cachedRainGlowNodeCount = settings.Data.CustomNodes != null ? settings.Data.CustomNodes.Count : -1;
-            cachedEntryFadeEnabled = ResolveRainEntryFade(null, settings.Data) > 0f;
+            cachedExitFadeEnabled = globalExitFade;
+            cachedEntryFadeEnabled = entryFadePossible;
             geometryBudgetDirty = false;
             cachedRainSpeed1 = settings.Data.RainSpeedRow1;
             cachedRainSpeed2 = settings.Data.RainSpeedRow2;
@@ -484,13 +415,20 @@ namespace JipperKeyViewer.KeyViewer.Rain
 
         private void UpdateRectAndTrail(RawRain rain, Key key, int keyIndex, Vector2 keyPos, float height, float keyScale)
         {
-            float trailEdgeDist = rain.DistanceTravelled;
-            float drawH = trailEdgeDist > height
-                ? rain.FinalSize.y - trailEdgeDist + height
-                : (rain.growing ? trailEdgeDist : rain.FinalSize.y);
-            rain.dFar = Mathf.Min(trailEdgeDist, height);
-            rain.dNear = rain.dFar - drawH;
-            rain.trackHeight = height;
+            // Take both distances from the same clipped motion state as the emitted rectangle.
+            // A ghost can start part-way along the normal track; its own entrance is still distance zero.
+            float travel = rain.anchoredPosition.Value.y - rain.startY;
+            float h = rain.sizeDelta?.y ?? rain.FinalSize.y;
+            rain.trackHeight = Mathf.Max(0f, height - rain.startY);
+            if (!rain.isGhost && key.CustomNode?.ReverseRainTravel == true)
+                travel = rain.trackHeight - (travel - h); // mirror the occupied interval, not the key itself
+            rain.dFar = travel;
+            rain.dNear = travel - h;
+            FmNode node = key.CustomNode;
+            bool followFace = node != null && node.UseDmNoteLayout;
+            rain.PaintInTrackSpace = followFace && !rain.isGhost;
+            rain.TrackRotation = !followFace ? 0f : key.isPressed && node.UsePressedRotation ? node.RotationZPressed : node.RotationZ;
+            if (rain.TrackRotation != 0f) rain.TrackPivot = new Vector2(keyPos.x + key.keySize.x * 0.5f, keyPos.y);
             // Trail-top fade px: per-node override (UseCustomRainFade), ghost stays hard-edged
             // like the global behavior. / 顶部渐隐像素：节点级覆盖（UseCustomRainFade），鬼雨
             // 与全局行为一致保持硬边。
@@ -502,16 +440,11 @@ namespace JipperKeyViewer.KeyViewer.Rain
             // EnsureCustomNodes; only the global read was exposed. The upper bound is deliberately
             // wider than the 1..200 the GUI slider allows, per the round-86 rule that a load-time
             // clamp must never narrow what the user can pick.
-            rain.fadePx = rain.isGhost ? 0f
-                : key.CustomNode != null && key.CustomNode.UseCustomRainFade
-                    ? (key.CustomNode.TrailFadeEnabled ? key.CustomNode.TrailFadePx : 0f)
-                    : (settings.Data.EnableRainGradient
-                        ? SanitizeRainGeometry(settings.Data.RainFadePx, 40f, 0f, 200f) : 0f);
+            rain.fadePx = rain.isGhost ? 0f : ResolveRainExitFade(key.CustomNode, settings.Data);
             // Read live like the exit fade: edits affect in-flight drops without rebuilding keys.
             rain.entryFadePx = ResolveRainEntryFade(key.CustomNode, settings.Data);
 
             float w = rain.sizeDelta?.x ?? rain.FinalSize.x;
-            float h = rain.sizeDelta?.y ?? rain.FinalSize.y;
             // Old layout: the 275px container anchored to the key rect's BOTTOM-LEFT corner, and the
             // drop hung on the container's top-center anchor — so X centers on the container column,
             // Y measures from (key bottom + start-Y + container height). Start-Y (normal and ghost)
@@ -523,7 +456,6 @@ namespace JipperKeyViewer.KeyViewer.Rain
             float baseStart = rain.HasTrackBase
                 ? rain.TrackBaseY + rain.StartOffsetY
                 : (rain.isGhost ? ghostRowStartYs[ri] : rowStartYs[ri]) + rain.StartOffsetY;
-            float travel = rain.anchoredPosition.Value.y - rain.startY;
             float ox = rain.HasOffsetX ? rain.OffsetXOverride : key.rainOffsetX;
             int direction = Mathf.Clamp(rain.direction, 0, 3);
             float alignOffset = 0f;
@@ -559,25 +491,12 @@ namespace JipperKeyViewer.KeyViewer.Rain
             float cx = keyPos.x + alignOffset + ox + w * 0.5f;
             float topY = keyPos.y - key.keySize.y * 0.5f + baseStart + RainContainerHeight + travel;
 
-            float s = keyScale;
-            rain.scaleF = s;
-            if (s != 1f)
-            {
-                // Scale around the key box center — what the old root-scale + compensation achieved /
-                // 围绕按键框中心缩放——与旧根缩放 + 位置补偿等效
-                float kcx = keyPos.x + key.keySize.x * 0.5f;
-                cx = kcx + (cx - kcx) * s;
-                w *= s;
-                topY = keyPos.y + (topY - keyPos.y) * s;
-                h *= s;
-            }
             // Horizontal directions mirror the vertical model, axis-swapped: the trail's LENGTH is
             // h (the same motion-model length the Up direction uses), the cross-axis EXTENT is the
             // drop's width w (centred vertically on the node), and the motion recycles by the same
-            // height track. The legacy Up path is byte-for-byte unchanged. /
+            // height track. At neutral scale the legacy Up rect is unchanged. /
             // 水平方向是垂直模型的轴交换版：轨迹**长度**取 h（与 Up 方向同一运动模型长度），横轴
-            // **跨度**取雨滴宽度 w（以节点垂直居中），回收仍按同一 height 轨道。旧的向上路径逐字节
-            // 不变。
+            // **跨度**取雨滴宽度 w（以节点垂直居中），回收仍按同一 height 轨道。未缩放时向上矩形不变。
             //
             // The key root is built with pivot (0, 0.5) (CreateKey): `keyPos.x` is the node's LEFT
             // EDGE and `keyPos.y` is its vertical CENTRE. The first cut wrote `keyPos.y + half`
@@ -591,9 +510,17 @@ namespace JipperKeyViewer.KeyViewer.Rain
             // 轨迹整体上移半个节点高——节点较高时轨迹甚至完全不与该节点的侧边相交。向下是镜像的
             // 同一类错误：它从**底边**减去了 `(baseStart + container)`（Up 轨道的顶边偏移，其值
             // 本就是节点高 + 2），结果低了整整一个节点高，轨迹悬在按键下方而不是从按键长出。
-            float crossCenterY = keyPos.y;
-            rain.rect = ComputeDirectionalRect(direction, cx, keyPos, key.keySize, w, h,
+            float crossCenterY = keyPos.y + rain.StartOffsetY;
+            Rect rect = ComputeDirectionalRect(direction, cx, keyPos, key.keySize, w, h,
                 baseStart, travel, ox, topY, crossCenterY, RainContainerHeight);
+            rain.scaleF = keyScale;
+            if (keyScale != 1f)
+            {
+                var pivot = new Vector2(keyPos.x + key.keySize.x * 0.5f, keyPos.y);
+                rect.position = pivot + (rect.position - pivot) * keyScale;
+                rect.size *= keyScale;
+            }
+            rain.rect = rect;
         }
 
         /// <summary>The rect for one rain direction, as a pure function so the Harness can pin the
@@ -698,19 +625,25 @@ namespace JipperKeyViewer.KeyViewer.Rain
         private void ApplyNormalRainPress(RawRain rain, FmNode node, int row, Color fallback, float now, RainPressChannels channels)
         {
             if ((channels & RainPressChannels.Width) != 0)
-                rain.NodeWidth = Mathf.Lerp(rain.IdleWidth, Mathf.Min(node.RainWidthPressed, 2000f),
-                    SampleDropPressWeight(rain, node.RainWidthEasePress, node.RainWidthDurPress,
-                        node.RainWidthEaseRelease, node.RainWidthDurRelease, now));
+            {
+                float t = SampleDropPressWeight(rain, node.RainWidthEasePress, node.RainWidthDurPress,
+                    node.RainWidthEaseRelease, node.RainWidthDurRelease, now);
+                rain.NodeWidth = Mathf.Clamp(Mathf.LerpUnclamped(rain.IdleWidth, Mathf.Min(node.RainWidthPressed, 2000f), t), 0f, 2000f);
+            }
             if ((channels & RainPressChannels.Height) != 0)
-                rain.NodeHeight = Mathf.Lerp(rain.IdleHeight > 0f ? rain.IdleHeight : rowHeights[row],
-                    Mathf.Min(node.RainHeightPressed, 2000f),
-                    SampleDropPressWeight(rain, node.RainHeightEasePress, node.RainHeightDurPress,
-                        node.RainHeightEaseRelease, node.RainHeightDurRelease, now));
+            {
+                float t = SampleDropPressWeight(rain, node.RainHeightEasePress, node.RainHeightDurPress,
+                    node.RainHeightEaseRelease, node.RainHeightDurRelease, now);
+                float idle = rain.IdleHeight > 0f ? rain.IdleHeight : rowHeights[row];
+                rain.NodeHeight = Mathf.Clamp(Mathf.LerpUnclamped(idle, Mathf.Min(node.RainHeightPressed, 2000f), t), float.Epsilon, 2000f);
+            }
             if ((channels & RainPressChannels.Speed) != 0)
-                rain.NodeSpeed = Mathf.Lerp(rain.IdleSpeed > 0f ? rain.IdleSpeed : rowSpeeds[row] * 300f,
-                    Mathf.Min(node.RainSpeedPressed, 5000f),
-                    SampleDropPressWeight(rain, node.RainSpeedEasePress, node.RainSpeedDurPress,
-                        node.RainSpeedEaseRelease, node.RainSpeedDurRelease, now));
+            {
+                float t = SampleDropPressWeight(rain, node.RainSpeedEasePress, node.RainSpeedDurPress,
+                    node.RainSpeedEaseRelease, node.RainSpeedDurRelease, now);
+                float idle = rain.IdleSpeed > 0f ? rain.IdleSpeed : rowSpeeds[row] * 300f;
+                rain.NodeSpeed = Mathf.Max(MinDropSpeed * 300f, Mathf.LerpUnclamped(idle, Mathf.Min(node.RainSpeedPressed, 5000f), t));
+            }
             if ((channels & RainPressChannels.Color) != 0)
             {
                 ResolveNormalRainColors(rain, node, fallback, now, out rain.mainColor, out rain.ColorTop);
@@ -815,24 +748,38 @@ namespace JipperKeyViewer.KeyViewer.Rain
             // 把陈旧下标留在 rainActiveKeys 里——而那些下标正是 UpdateEffects 用来索引的。
             // 本类其它早退（UpdateEffects、UpdateSingleRainDrop、TriggerRainEffect、UpdateFade）
             // 都会照常做记账。
-            bool hadActiveKeys = rainActiveKeys.Count != 0;
+            bool hadActiveKeys = rainActiveKeys.Count != 0 || liveDrops.Count != 0;
             rainActiveKeys.Clear();
             rainActiveSet.Clear();
-            ghostBudgetDrops.Clear();
             // Disabling rain is checked from Update every frame. Once the first clear has retired all
             // drops, subsequent frames must be a true no-op: walking every key/rainList and dirtying
             // both merged meshes here recreated a full uGUI rebuild storm while rain was disabled.
             // 雨滴关闭状态下 Update 每帧都会检查。第一次清理完成后，后续帧必须是真正的空操作：否则
             // 每帧遍历所有键/雨滴并标脏两层合并 Mesh，会在关闭雨滴时持续触发完整 uGUI 重建。
             if (!hadActiveKeys) return;
-            if (keys == null) return;
-            foreach (var key in keys)
+            if (keys != null)
             {
-                if (key == null) continue;
-                foreach (var rain in key.rainList)
-                    ReturnRawRain(rain);
-                key.rainList.Clear();
+                foreach (var key in keys)
+                {
+                    if (key == null) continue;
+                    foreach (var rain in key.rainList)
+                        ReturnRawRain(rain);
+                    key.rainList.Clear();
+                }
             }
+            // If the previous key array is no longer available, its records must not retain
+            // a reservation that a later per-key replacement could credit a second time.
+            foreach (RawRain orphan in liveDrops)
+            {
+                orphan.removed = true;
+                orphan.ReservedLayerVertices = 0;
+                orphan.BudgetNode = null;
+                orphan.BodyPaint = null;
+            }
+            liveDrops.Clear();
+            ghostBudgetDrops.Clear();
+            liveLayerVertices = 0;
+            liveSpriteDropCount = 0;
             if (Layer != null) Layer.MarkDirty();
         }
 
@@ -870,20 +817,30 @@ namespace JipperKeyViewer.KeyViewer.Rain
         private static void ResolveNormalRainColors(RawRain rain, FmNode node, Color fallback, float now,
             out Color bottom, out Color top)
         {
+            rain.BodyPaintPressWeight = 0f;
             bottom = top = fallback;
             if (node == null || !node.UseCustomRainColor) return;
             bottom = KeyViewer.NodeColor(node.RainColorBottom, fallback);
+            top = KeyViewer.NodeColor(node.RainColorTop, bottom);
             if (node.UseRainColorPressed && (node.RainColorBottomPressed != null || node.RainColorTopPressed != null))
             {
-                float weight = SampleDropPressWeight(rain, node.RainColorEasePress, node.RainColorDurPress,
-                    node.RainColorEaseRelease, node.RainColorDurRelease, now);
-                if (node.RainColorBottomPressed != null)
-                    bottom = Color.Lerp(bottom, KeyViewer.NodeColor(node.RainColorBottomPressed, fallback), weight);
-                top = KeyViewer.NodeColor(node.RainColorTop, bottom);
-                if (node.RainColorTopPressed != null)
-                    top = Color.Lerp(top, KeyViewer.NodeColor(node.RainColorTopPressed, bottom), weight);
+                // Zero-duration colors use the birth (pressed) palette, including when a live
+                // color edit repaints a released drop. Resolve inheritance BEFORE interpolating.
+                float weight = (rain.PressChannels & RainPressChannels.Color) == 0 ? 1f
+                    : SampleDropPressWeight(rain, node.RainColorEasePress, node.RainColorDurPress,
+                        node.RainColorEaseRelease, node.RainColorDurRelease, now);
+                Color pressedBottom = KeyViewer.NodeColor(node.RainColorBottomPressed, bottom);
+                Color pressedTop = KeyViewer.NodeColor(node.RainColorTopPressed,
+                    node.RainColorTop == null ? pressedBottom : top);
+                if (node.GetRainGradientPaint() != null)
+                {
+                    rain.BodyPaintPressWeight = weight;
+                    rain.PressedBodyBottom = pressedBottom;
+                    rain.PressedBodyTop = pressedTop;
+                }
+                bottom = Color.LerpUnclamped(bottom, pressedBottom, weight);
+                top = Color.LerpUnclamped(top, pressedTop, weight);
             }
-            else top = KeyViewer.NodeColor(node.RainColorTop, bottom);
         }
 
         private static bool HasRainPressDuration(float pressMs, float releaseMs)
@@ -899,7 +856,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
             // Early release starts from the value actually reached by this drop's press.
             // 提前松开时从本滴按下曲线已达到的值开始回退。
             float atRelease = SampleRainPressWeight(rain.PressStartedAt, durPressMs, true, easePress, rain.ReleaseStartedAt);
-            return Mathf.Clamp01(atRelease) * remaining;
+            return atRelease * remaining;
         }
 
         // Consumers interpolate idle→pressed, so release must decrease the pressed weight.
@@ -951,6 +908,14 @@ namespace JipperKeyViewer.KeyViewer.Rain
             bool changed = false;
             if (!isGhost)
             {
+                Color? glowTop = cn.UseCustomRainGlow && !cn.RainGlowFollowBody && cn.RainGlowColorTop != null
+                    ? (Color?)KeyViewer.NodeColor(cn.RainGlowColorTop, rawRain.glowColor) : null;
+                changed |= rawRain.GlowColorTop != glowTop;
+                rawRain.GlowColorTop = glowTop;
+                var paint = cn.GetRainGradientPaint();
+                if (paint != null && !paint.IsWellFormed()) paint = null;
+                changed |= !ReferenceEquals(rawRain.BodyPaint, paint);
+                rawRain.BodyPaint = paint;
                 if (cn.UseCustomRainShadow)
                 {
                     changed |= rawRain.shadowEnabled != cn.RainShadowEnabled;
@@ -1038,6 +1003,9 @@ namespace JipperKeyViewer.KeyViewer.Rain
         /// </summary>
         public void RefreshDropColors(Key[] keys)
         {
+            // Swatches can detach or restore a multi-stop paint. Its mesh cost changes even
+            // if the edit was made while no drops were on screen.
+            InvalidateGeometryBudget();
             if (keys == null) return;
             float now = Time.unscaledTime;
             bool touched = false;
@@ -1071,7 +1039,12 @@ namespace JipperKeyViewer.KeyViewer.Rain
                             && perKeyGhost != null && i < perKeyGhost.Length
                             ? perKeyGhost[i] : GetGhostRainColor(key.color);
                     }
-                    else ResolveNormalRainColors(rain, key.CustomNode, key.rainColor, now, out bottom, out top);
+                    else
+                    {
+                        float previous = rain.BodyPaintPressWeight;
+                        ResolveNormalRainColors(rain, key.CustomNode, key.rainColor, now, out bottom, out top);
+                        touched |= previous != rain.BodyPaintPressWeight;
+                    }
                     // The top stop is the same value the drop was born with when the node has no
                     // gradient of its own, so repainting never invents a second colour.
                     // 节点自身没有渐变时，顶色就是雨滴出生时那个值，故重绘不会凭空造出第二种颜色。
@@ -1203,6 +1176,11 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 ? SanitizeRainGeometry(node.TrailEntryFadePx, 0f, 0f, 500f)
                 : SanitizeRainGeometry(data.RainEntryFadePx, 0f, 0f, 200f);
 
+        private static float ResolveRainExitFade(FmNode node, ProfileData data)
+            => node != null && node.UseCustomRainFade
+                ? (node.TrailFadeEnabled ? SanitizeRainGeometry(node.TrailFadePx, 0f, 0f, 500f) : 0f)
+                : (data.EnableRainGradient ? SanitizeRainGeometry(data.RainFadePx, 40f, 0f, 200f) : 0f);
+
         /// <summary>Do the cached settings still match? Compare with "same or both NaN" so a
         /// NaN value cannot make the cache permanently miss and re-run this every frame. / 缓存是否
         /// 仍然有效？按“相同或同为 NaN”比较，避免 NaN 让缓存永久不命中而每帧重算。</summary>
@@ -1228,7 +1206,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 r.PressChannels = RainPressChannels.None;
                 r.PressStartedAt = 0f;
                 r.ReleaseStartedAt = -1f;
-                r.GhostBudgetNode = null;
+                r.BudgetNode = null;
+                r.ReservedLayerVertices = 0;
                 r.GhostBudgetScaleBound = 0f;
                 r.rect = default;
                 r.mainColor = Color.white;
@@ -1246,6 +1225,10 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 r.fadingOut = false;
                 r.fadeTimer = 0f;
                 r.dNear = r.dFar = r.trackHeight = r.fadePx = 0f;
+                r.TrackRotation = 0f;
+                r.PaintInTrackSpace = false;
+                r.BodyPaint = null;
+                r.BodyPaintPressWeight = 0f;
                 r.shadowEnabled = false;
                 r.shadowColor = default;
                 r.shadowOffsetX = r.shadowOffsetY = 0f;
@@ -1254,6 +1237,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 r.outlineWidth = 0f;
                 r.glowEnabled = false;
                 r.glowColor = default;
+                r.GlowColorTop = null;
                 r.glowRange = 0f;
                 r.glowOpacity = 0.7f;
                 r.outlineCornerRadius = 0f;
@@ -1263,6 +1247,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 r.gapLength = 0f;
                 r.direction = 0;
                 r.sprite = null;
+                r.spriteGlowCornerRadius = null;
                 r.blurLevel = 0;
                 // Neutral scale is 1 (natural size), not 0: the renderer treats "scale != 1" as
                 // "a transform is present", so a reset-to-0 record with a sprite would be drawn
@@ -1283,21 +1268,14 @@ namespace JipperKeyViewer.KeyViewer.Rain
 
         public void ReturnRawRain(RawRain r)
         {
+            if (!liveDrops.Remove(r)) return;
+            liveLayerVertices -= r.ReservedLayerVertices;
+            r.ReservedLayerVertices = 0;
             if (r.isGhost) ghostBudgetDrops.Remove(r);
-            r.GhostBudgetNode = null;
+            r.BudgetNode = null;
+            r.BodyPaint = null;
             r.GhostBudgetScaleBound = 0f;
-            // The death bookkeeping happens BEFORE the pool early-out: a record dropped because
-            // the pool is full is just as dead as one that is pooled, and missing the decrement
-            // would permanently tighten the global vertex budget (rain would slowly stop spawning
-            // for the rest of the session). The `> 0` guard is pure paranoia — every removal path
-            // funnels through here exactly once — but a negative count would disable the budget
-            // check entirely (count >= Max is then never true), so drift in the WRONG direction
-            // must be impossible too.
-            // 死亡记账在池满早退**之前**：因池满而被丢弃的记录同样已经死亡，漏掉这次递减会让
-            // 全局顶点预算**永久收紧**（本场雨滴会越来越少直至不再生成）。`> 0` 守卫纯属偏执
-            // ——所有移除路径都恰好经过这里一次——但负计数会让预算检查完全失效（count >= Max
-            // 永不为真），所以反方向的漂移也必须不可能发生。
-            if (liveRainDropCount > 0) liveRainDropCount--;
+            // Retire the charge even when the reuse pool is full.
             if (!ReferenceEquals(r.sprite, null) && liveSpriteDropCount > 0) liveSpriteDropCount--;
             if (rawRainPool.Count >= MAX_RAWRAIN_POOL_SIZE) return;
             // `removed` is deliberately NOT cleared here. It is set by ReturnRawRainAndRemove just
@@ -1328,23 +1306,8 @@ namespace JipperKeyViewer.KeyViewer.Rain
         {
             if (KeyViewer.IsFullKeyboard) return;
             SyncCachedSpeeds();
-
-            // The shared geometry budget supplements the per-key cap. Rounded arcs, fade splits,
-            // dotted bands and glow all contribute: the 60,000-vertex budget admits 1,250 plain
-            // rectangular drops, 250 possibly-rounded drops, or 104 dotted drops without glow
-            // when entrance fade is off. Its clipping further lowers those ceilings.
-            // Actual emitters enforce the ceiling too, including when old drop snapshots coexist
-            // with changed settings. Saturation skips the new drop; existing trails keep moving.
-            // Keep this gate BEFORE GetRawRain: returning an acquired but not-yet-counted drop
-            // would decrement the live count and permanently loosen the budget (phantom death).
-            // Nothing is acquired here, so nothing is returned.
-            // 全局几何预算补充每键上限，计入圆角、淡出切片、点状与光晕；60,000 顶点对应无光晕时
-            // 关闭入场渐变时 1,250 滴普通矩形、250 滴可能圆角或 104 滴点状；入场裁剪会进一步降低
-            // 准入上限。底层发射器也强制上限，兜底旧滴快照与
-            // 设置变化共存的情况。饱和时跳过新滴，已有轨迹继续移动。闸必须在 GetRawRain 之前：
-            // 归还尚未计数的对象会制造「幻影死亡」、永久放松预算；此处未获取，也就无须归还。
-            if (liveRainDropCount >= MaxTotalLiveDropsForVerts(worstRainVertsPerDrop))
-                return;
+            RawRain replacing = key.rainList.Count >= MaxLiveDropsPerKey ? key.rainList[0] : null;
+            if (liveDrops.Count >= MaxLiveDrops && (replacing == null || !liveDrops.Contains(replacing))) return;
 
             // Custom nodes carry their own rain row; fixed layouts derive it from the slot
             // index. / 自定义节点自带雨滴排；固定布局按槽位序号推导。
@@ -1590,10 +1553,11 @@ namespace JipperKeyViewer.KeyViewer.Rain
             rawRain.growing = true;
             rawRain.direction = ResolveRainDirection(key, isGhost);
 
+            rawRain.BudgetNode = key.CustomNode;
+            long spriteCursor = key.rainSpriteCursor;
             if (isGhost)
             {
-                rawRain.GhostBudgetNode = key.CustomNode;
-                if (!CanAdmitGhostEntryDrop(rawRain, key.CustomNode))
+                if (!CanAdmitGhostEntryDrop(rawRain, key.CustomNode, replacing))
                 {
                     DiscardUncountedRain(rawRain);
                     return;
@@ -1607,38 +1571,24 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 ConfigureNormalRainPress(rawRain, key.CustomNode, row - 1, key.rainColor,
                     key.rainPressEdgeTime, rawRain.HasSpriteBody);
             }
-
-            // Hard ceiling on LIVE drops per key, independent of every setting. The height clamp
-            // in SyncCachedSpeeds bounds the lifetime, but a fast key at an extreme speed with a
-            // tall track can still stack far more drops than the merged mesh should ever carry —
-            // each one is 4 vertices (×2/×3 with shadow/outline) uploaded every frame. Recycling
-            // the OLDEST drop keeps the visual steady: the trail is a stream, so dropping its tail
-            // is invisible, and the frame time stops depending on how fast the user plays.
-            // 每键存活雨滴的硬上限，与所有设置无关。SyncCachedSpeeds 里的高度钳制限制了寿命，
-            // 但高速按键配高轨道仍可能堆出远超合并 mesh 应承载的雨滴数——每滴 4 顶点（开阴影/描边
-            // 再 ×2/×3）每帧上传。回收**最老**的一滴使观感稳定：轨迹是一条流，砍掉其尾部不可见，
-            // 且帧时间不再取决于用户打得有多快。
-            // Global vertex-budget gate on TOP of the per-key cap. The per-key cap is per key;
-            // the merged mesh is SHARED by every key, so 105 keys × 128 = 13440 drops of worst-case
-            // geometry is 3.9M vertices — uGUI's FillMesh throws past 65000 (after clearing the
-            // mesh), erasing the whole rain canvas. Dropping the NEWEST drop when the system is
-            // saturated is the correct bias: every OTHER policy (recycle-oldest) is already
-            // per-key, and a saturated system is by definition in the pathological regime where
-            // a missing tail drop is invisible. Normal play (~16 drops/key) is orders of
-            // magnitude below the 5000-drop plain budget.
-            // 在每键上限**之上**的全局顶点预算闸。每键上限是每键的；合并 mesh 由**所有**键共享，
-            // 105 键 × 128 = 13440 滴最坏几何即 390 万顶点——uGUI 的 FillMesh 越过 65000 就抛
-            // （且抛前先清 mesh），整块雨滴画布消失。系统饱和时丢**最新**的一滴是正确的偏向：
-            // 其它策略（回收最老）本就是每键的，而饱和本身即意味着已处于病态区间，缺一滴尾滴
-            // 不可见。正常游玩（约 16 滴/键）比 5000 滴的普通预算低了两个数量级。
-            if (key.rainList.Count >= MaxLiveDropsPerKey)
+            rawRain.ReservedLayerVertices = CurrentLayerVertexCost(rawRain);
+            if (rawRain.ReservedLayerVertices != 0
+                && liveLayerVertices - (replacing?.ReservedLayerVertices ?? 0) + rawRain.ReservedLayerVertices > RainMeshVertBudget)
             {
-                RawRain oldest = key.rainList[0];
+                key.rainSpriteCursor = spriteCursor;
+                DiscardUncountedRain(rawRain);
+                return;
+            }
+
+            // Only evict the oldest drop after both meshes have admitted its replacement.
+            if (replacing != null)
+            {
                 key.rainList.RemoveAt(0);
-                if (oldest != null) ReturnRawRain(oldest);
+                ReturnRawRain(replacing);
             }
             key.rainList.Add(rawRain);
-            liveRainDropCount++;
+            liveDrops.Add(rawRain);
+            liveLayerVertices += rawRain.ReservedLayerVertices;
             if (isGhost) ghostBudgetDrops.Add(rawRain);
             if (!ReferenceEquals(rawRain.sprite, null)) liveSpriteDropCount++;
 
@@ -1671,15 +1621,59 @@ namespace JipperKeyViewer.KeyViewer.Rain
             rain.gapLength = 0f;
         }
 
-        // Ghost bodies have their own mesh. Derive its weighted cost from live records at
-        // admission (not every frame), so removal and live setting edits cannot stale a ledger.
-        private bool CanAdmitGhostEntryDrop(RawRain candidate, FmNode node)
+        private int CurrentLayerVertexCost(RawRain drop)
         {
-            if (!entryFadeBudgetPossible || ReferenceEquals(GhostLayer, null)) return true;
+            bool entry = ResolveRainEntryFade(drop.BudgetNode, settings.Data) > 0f;
+            bool exit = !drop.isGhost && ResolveRainExitFade(drop.BudgetNode, settings.Data) > 0.5f;
+            bool drawBody = !drop.isGhost || ReferenceEquals(Layer, null) || Layer.DrawsSolidGhostBody;
+            return LayerVertexCost(drop, entry, exit, drawBody);
+        }
+
+        // Bound what THIS drop may emit over its lifetime into the ordinary layer. A ghost's
+        // tiled body belongs to a separate mesh; only its actual effects are charged here.
+        internal static int LayerVertexCost(RawRain drop, bool entry, bool exit, bool drawBody)
+        {
+            int segments = drop.HasDottedTrail ? RainDotPattern.MaxSegments : 1;
+            int shadow = drop.shadowEnabled ? segments : 0;
+            int glow = drop.glowEnabled && drop.glowRange > 0f && drop.glowOpacity > 0f ? 36 : 0;
+            int outline = 0;
+            if (drop.outlineEnabled && drop.outlineWidth > 0f)
+            {
+                int sides = drop.outlineSides == 0 ? 4 : 2;
+                outline = !drop.HasDottedTrail && drop.outlineCornerRadius > .5f ? 52 : segments * sides;
+            }
+            int clippedQuad = entry ? 4 * (exit ? KvRainEntryFade.BothFadesBudgetMultiplier : KvRainEntryFade.VertexBudgetMultiplier) : 4;
+            int rect = !entry && exit ? 8 : clippedQuad;
+            // Without the entry clipper the four sides of a dotted ring share eight vertices.
+            int outlineVerts = !entry && drop.HasDottedTrail && outline > 0 ? segments * 8 : outline * clippedQuad;
+            int effects = shadow * rect + glow * clippedQuad + outlineVerts;
+            if (!drawBody) return effects;
+            int body = segments * rect;
+            if (drop.HasSpriteBody && exit && !entry) body = 16;
+            if (drop.BodyPaint != null)
+            {
+                float[] cuts = drop.BodyPaint.BandCuts;
+                // Cuts outside the unit interval cannot split a body triangle.
+                int interior = 0;
+                foreach (float cut in cuts)
+                    if (cut > 0f && cut < 1f) interior++;
+                // Each cut adds at most two triangles per input triangle. The paint emitter
+                // already produces a triangle stream, not indexed quads: a single fade clips
+                // one triangle to at most 8 vertices (two pieces), both to at most 18.
+                int perTriangle = entry && exit ? 18 : entry || exit ? 8 : 3;
+                long painted = segments * (2L + 4L * interior) * perTriangle;
+                body = Mathf.Max(body, (int)System.Math.Min(painted, RainMeshVertBudget + 1L));
+            }
+            return body + effects;
+        }
+
+        private bool CanAdmitGhostEntryDrop(RawRain candidate, FmNode node, RawRain replacing)
+        {
+            if (ReferenceEquals(GhostLayer, null)) return true;
             long used = GhostEntryVertexCost(candidate, node);
             foreach (RawRain rain in ghostBudgetDrops)
             {
-                used += GhostEntryVertexCost(rain, rain.GhostBudgetNode);
+                if (!ReferenceEquals(rain, replacing)) used += GhostEntryVertexCost(rain, rain.BudgetNode);
                 if (used > RainMeshVertBudget) return false;
             }
             return used <= RainMeshVertBudget;
@@ -1692,12 +1686,24 @@ namespace JipperKeyViewer.KeyViewer.Rain
             float track = rain.NodeHeight > 0f ? rain.NodeHeight : ghostRowHeights[RowFromRainByte(rain.color)];
             // UpdateLocation grows until startY + travelled reaches the track end. A negative
             // start therefore permits a longer body than the nominal track, even before release.
-            float height = Mathf.Max(Mathf.Max(rain.trackHeight, rain.FinalSize.y), track + Mathf.Max(0f, -rain.startY));
-            height = Mathf.Max(height, rain.sizeDelta?.y ?? 0f);
+            float height = Mathf.Max(track - rain.startY, rain.sizeDelta?.y ?? 0f);
             float width = Mathf.Max(1f, Mathf.Max(rain.NodeWidth, rain.FinalSize.x)) * scale;
             height *= scale;
             bool horizontal = rain.direction == 2 || rain.direction == 3;
-            int source = GhostLayer.tileBudget.MaxSourceVertices(horizontal ? height : width, horizontal ? width : height);
+            int StripCost(float length) => horizontal
+                ? GhostLayer.tileBudget.MaxSourceVertices(length, width)
+                : GhostLayer.tileBudget.MaxSourceVertices(width, length);
+
+            int source;
+            if (rain.HasDottedTrail)
+            {
+                var dots = new RainDotPattern(rain, height);
+                if (dots.Count == 0) return 0;
+                float last = dots.LastLengthBound(height);
+                int full = StripCost(dots.DotLength);
+                source = (dots.Count - 1) * full + (last == dots.DotLength ? full : StripCost(last));
+            }
+            else source = StripCost(height);
             return source * (ResolveRainEntryFade(node, settings.Data) > 0f ? KvRainEntryFade.VertexBudgetMultiplier : 1);
         }
 
@@ -1727,7 +1733,10 @@ namespace JipperKeyViewer.KeyViewer.Rain
         {
             // Never use ReturnRawRain here: no live-count increment or registration occurred.
             rain.removed = true;
-            rain.GhostBudgetNode = null;
+            rain.BudgetNode = null;
+            rain.ReservedLayerVertices = 0;
+            rain.BodyPaint = null;
+            rain.sprite = null;
             rain.GhostBudgetScaleBound = 0f;
             if (rawRainPool.Count < MAX_RAWRAIN_POOL_SIZE) rawRainPool.Push(rain);
         }
@@ -1748,24 +1757,29 @@ namespace JipperKeyViewer.KeyViewer.Rain
             List<RainSpriteConfig> list = node != null && node.UseRainSpriteList
                 ? node.RainSprites
                 : settings.Data.UseRainSpriteList ? settings.Data.RainSprites : null;
-            if (list == null || list.Count == 0)
-            {
-                rawRain.sprite = null;
-                return;
-            }
-            int total = 0;
+            RainSpriteConfig entry = NextRainSprite(key, list);
+            if (entry == null) return;
+            string resolved = KeyViewer.ResolveCustomImagePath(entry.Path);
+            if (string.IsNullOrEmpty(resolved)) return;
+            rawRain.blurLevel = ResolveRainBlurLevel(node);
+            rawRain.sprite = Util.KvImageLoader.GetOrCreateRainSprite(resolved, rawRain.blurLevel);
+            if (rawRain.sprite != null)
+                rawRain.spriteGlowCornerRadius = SanitizeRainGeometry(entry.CornerRadius, 0f, 0f, 20f);
+        }
+
+        private static RainSpriteConfig NextRainSprite(Key key, List<RainSpriteConfig> list)
+        {
+            if (list == null) return null;
+            long total = 0;
             for (int i = 0; i < list.Count; i++)
             {
                 RainSpriteConfig entry = list[i];
                 if (entry != null && !string.IsNullOrWhiteSpace(entry.Path) && entry.Count > 0)
                     total += entry.Count;
             }
-            if (total <= 0)
-            {
-                rawRain.sprite = null;
-                return;
-            }
-            int slot = key.rainList.Count % total;
+            if (total == 0) return null;
+            long slot = key.rainSpriteCursor % total;
+            key.rainSpriteCursor = (slot + 1) % total;
             for (int i = 0; i < list.Count; i++)
             {
                 RainSpriteConfig entry = list[i];
@@ -1776,24 +1790,9 @@ namespace JipperKeyViewer.KeyViewer.Rain
                     slot -= entry.Count;
                     continue;
                 }
-                string resolved = KeyViewer.ResolveCustomImagePath(entry.Path);
-                if (string.IsNullOrEmpty(resolved))
-                {
-                    rawRain.sprite = null;
-                    return;
-                }
-                // Bake the level at birth: a drop keeps the texture it was born with, exactly like
-                // every other per-drop snapshot (colour, speed, corner radius). Level 0 asks for the
-                // original sprite, so a profile that never enables blur takes the untouched path and
-                // pays nothing.
-                // 在出生时就把档位烘进贴图：雨滴沿用出生时的那张纹理，与其它逐滴快照（颜色、速度、
-                // 圆角）一致。档位 0 直接取原图，故从未开启模糊的配置走原路径、零额外开销。
-                byte blurLevel = ResolveRainBlurLevel(node);
-                rawRain.blurLevel = blurLevel;
-                rawRain.sprite = Util.KvImageLoader.GetOrCreateRainSprite(resolved, blurLevel);
-                return;
+                return entry;
             }
-            rawRain.sprite = null;
+            return null;
         }
 
         /// <summary>Effective rain pre-blur level for a drop on this key: the node's own level wins
@@ -1824,16 +1823,16 @@ namespace JipperKeyViewer.KeyViewer.Rain
             // （中性）、旋转默认 0 度。钳制防止键入值撑爆合并 mesh。
             float fromScale = node.RainSpriteScale > 0f ? SanitizeSpriteTransform(node.RainSpriteScale, 1f) : 1f;
             float toScale = node.RainSpriteScalePressed > 0f ? SanitizeSpriteTransform(node.RainSpriteScalePressed, 1f) : 1f;
-            rawRain.spriteScale = Mathf.Clamp(Mathf.Lerp(fromScale, toScale, weight), 0.05f, 10f);
+            rawRain.spriteScale = Mathf.Clamp(Mathf.LerpUnclamped(fromScale, toScale, weight), 0.05f, 10f);
             float fromOx = SanitizeSpriteTransform(node.RainSpriteOffsetX, 0f);
             float toOx = SanitizeSpriteTransform(node.RainSpriteOffsetXPressed, fromOx);
-            rawRain.spriteOffsetX = Mathf.Clamp(Mathf.Lerp(fromOx, toOx, weight), -200f, 200f);
+            rawRain.spriteOffsetX = Mathf.Clamp(Mathf.LerpUnclamped(fromOx, toOx, weight), -200f, 200f);
             float fromOy = SanitizeSpriteTransform(node.RainSpriteOffsetY, 0f);
             float toOy = SanitizeSpriteTransform(node.RainSpriteOffsetYPressed, fromOy);
-            rawRain.spriteOffsetY = Mathf.Clamp(Mathf.Lerp(fromOy, toOy, weight), -200f, 200f);
+            rawRain.spriteOffsetY = Mathf.Clamp(Mathf.LerpUnclamped(fromOy, toOy, weight), -200f, 200f);
             float fromRot = SanitizeSpriteTransform(node.RainSpriteRotation, 0f);
             float toRot = SanitizeSpriteTransform(node.RainSpriteRotationPressed, fromRot);
-            rawRain.spriteRotation = Mathf.Clamp(Mathf.Lerp(fromRot, toRot, weight), -180f, 180f);
+            rawRain.spriteRotation = Mathf.Clamp(Mathf.LerpUnclamped(fromRot, toRot, weight), -180f, 180f);
         }
 
         private static float SanitizeSpriteTransform(float v, float fallback)

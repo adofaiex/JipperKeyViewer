@@ -110,6 +110,24 @@ internal static partial class Program
             + ".a[data-state='active'] { --key-bg:#00ff00; }", "a b");
         Check(states.Bg[2] == 1f && states.BgPressed[1] == 1f,
             "active class declarations cannot promote that class's inactive declarations");
+        FmNode spacedAttribute = Map(".plain { --key-bg:#0000ff; }"
+            + ".plain[data-state = \"active\"] { --key-bg:#ff0000; }", "plain");
+        Check(spacedAttribute.Bg[2] == 1f && spacedAttribute.BgPressed[0] == 1f,
+            "whitespace around an attribute selector equals sign preserves the active-state condition");
+        FmNode caseRed = Map(".red { --key-bg:#ff0000; } .Red { --key-bg:#0000ff; }", "red");
+        FmNode caseBlue = Map(".red { --key-bg:#ff0000; } .Red { --key-bg:#0000ff; }", "Red");
+        Check(caseRed.Bg[0] == 1f && caseBlue.Bg[2] == 1f,
+            "CSS class matching preserves case-sensitive red and Red names");
+        FmNode variableCase = Map(".case { --Brand:#ff0000; --brand:#0000ff; --key-bg:var(--Brand); }", "case");
+        Check(variableCase.Bg[0] == 1f,
+            "CSS custom property names remain case-sensitive while resolving var references");
+        object imageSelector = parse.Invoke(null, new object[] {
+            "[data-key-element][data-key-image='true'] { --key-bg:#ffffff; }" })!;
+        var plainNode = new FmNode();
+        apply.Invoke(null, new object[] { plainNode, imageSelector, "", true });
+        IEnumerable selectorWarnings = (IEnumerable)imageSelector.GetType().GetField("Warnings")!.GetValue(imageSelector)!;
+        Check(plainNode.Bg == null && selectorWarnings.Cast<string>().Any(w => w.Contains("data-key-image", StringComparison.Ordinal)),
+            "a selector with an unsupported image condition is skipped instead of matching ordinary keys");
         Check(Map(basis + " .a { --key-bg:#00ff00; }", "b a").Bg[1] == 1f,
             "a genuinely later declaration of the same property still wins");
         object shared = parse.Invoke(null, new object[] { "[data-state='inactive'] { --key-bg:#ff0000; } .a { --key-bg:#0000ff; }" })!;
@@ -124,14 +142,15 @@ internal static partial class Program
     private static void RainGeometryRegressions()
     {
         Type system = typeof(RainSystem);
-        var worst = Method(system, "WorstRainVertsPerDrop").CreateDelegate<Func<bool, bool, int>>();
-        var budget = Method(system, "RainVertsPerDrop").CreateDelegate<Func<bool, bool, bool, int>>();
-        var limit = Method(system, "MaxTotalLiveDropsForVerts").CreateDelegate<Func<int, int>>();
+        var cost = Method(system, "LayerVertexCost").CreateDelegate<Func<RawRain, bool, bool, bool, int>>();
+        int Budget(bool dotted, bool glow, bool rounded) => cost(new RawRain(0) {
+            dotted = dotted, dotLength = 1, gapLength = 1, glowEnabled = glow, glowRange = 20, glowOpacity = 1,
+            outlineEnabled = true, outlineWidth = 2, shadowEnabled = true, outlineCornerRadius = rounded ? 20 : 0 }, false, true, true);
         var capacity = Method(typeof(RainLayer), "HasVertexCapacity").CreateDelegate<Func<int, int, bool>>();
-        Check(worst(false, false) == 240 && worst(false, true) == 448
-            && worst(true, false) == 576 && worst(true, true) == 784,
+        Check(Budget(false, false, true) == 224 && Budget(false, true, true) == 368
+            && Budget(true, false, true) == 576 && Budget(true, true, true) == 720,
             "rain budgets include fade splits, rounded arcs and the independent glow ring");
-        Check(budget(false, false, false) == 48 && limit(48) == 1250,
+        Check(Budget(false, false, false) == 32 && cost(new RawRain(0), false, false, true) == 4,
             "ordinary non-rounded rain avoids the rounded tessellation budget");
         Check(capacity(59996, 4) && !capacity(60000, 4) && !capacity(-1, 4)
             && !capacity(0, -1) && !capacity(0, int.MaxValue),
@@ -149,7 +168,7 @@ internal static partial class Program
             object[] args = { vh, new Rect(0f, 0f, 80f, 200f), 2f, 24f, 0, Color.white,
                 0f, 200f, 200f, 80f, 200f, simple, horizontal, reversed };
             outline.Invoke(null, args);
-            Check(vh.currentVertCount > 0 && vh.currentVertCount <= worst(false, false) - 16,
+            Check(vh.currentVertCount > 0 && vh.currentVertCount <= Budget(false, false, true) - 16,
                 $"real rounded outline fits conservative budget, horizontal={horizontal} reversed={reversed} simple={simple}");
             vh.Clear();
             glow.Invoke(null, new object[] { vh, new Rect(0f, 0f, 80f, 200f), 24f, 16f, Color.white,
@@ -167,7 +186,7 @@ internal static partial class Program
             0f, 200f, 1000f, 0f, 200f, true, false, false };
         outline.Invoke(null, rounded);
         int one = vh.currentVertCount;
-        Check(one == 208 && limit(worst(false, false)) * one <= 60000,
+        Check(one == 208 && (60000 / Budget(false, false, true)) * one <= 60000,
             "real 208-vertex outline is covered before admission, not estimated as 12");
         for (int i = 1; i < 320; i++) outline.Invoke(null, rounded);
         Check(vh.currentVertCount == 60000,
@@ -229,22 +248,24 @@ internal static partial class Program
             "reset recovers from texture-run saturation");
 
         var system = new RainSystem(null!);
-        FieldInfo live = typeof(RainSystem).GetField("liveRainDropCount", Hidden)!;
+        var live = (HashSet<RawRain>)typeof(RainSystem).GetField("liveDrops", Hidden)!.GetValue(system)!;
         FieldInfo sprites = typeof(RainSystem).GetField("liveSpriteDropCount", Hidden)!;
         PropertyInfo hasSprites = typeof(RainSystem).GetProperty("HasLiveSpriteDrops", Hidden)!;
         var sprite = (Sprite)RuntimeHelpers.GetUninitializedObject(typeof(Sprite));
-        live.SetValue(system, 1); sprites.SetValue(system, 1);
+        sprites.SetValue(system, 1);
         var returned = new RawRain(0) { sprite = sprite };
+        live.Add(returned);
         system.ReturnRawRain(returned);
-        Check((int)live.GetValue(system)! == 0 && !(bool)hasSprites.GetValue(system)!
+        Check(live.Count == 0 && !(bool)hasSprites.GetValue(system)!
             && ReferenceEquals(returned.sprite, null), "recycling last sprite drop restores the solid fast path and clears its sprite");
         object pool = typeof(RainSystem).GetField("rawRainPool", Hidden)!.GetValue(system)!;
         int maxPool = (int)typeof(RainSystem).GetField("MAX_RAWRAIN_POOL_SIZE", Hidden)!.GetRawConstantValue()!;
         MethodInfo push = pool.GetType().GetMethod("Push")!;
         for (int i = 1; i < maxPool; i++) push.Invoke(pool, new object[] { new RawRain(0) });
-        live.SetValue(system, 1); sprites.SetValue(system, 1);
-        system.ReturnRawRain(new RawRain(0) { sprite = sprite });
-        Check((int)live.GetValue(system)! == 0 && !(bool)hasSprites.GetValue(system)!,
+        var discarded = new RawRain(0) { sprite = sprite };
+        live.Add(discarded); sprites.SetValue(system, 1);
+        system.ReturnRawRain(discarded);
+        Check(live.Count == 0 && !(bool)hasSprites.GetValue(system)!,
             "full pool still returns sprite bookkeeping before discarding the record");
     }
 }

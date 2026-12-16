@@ -102,6 +102,9 @@ namespace JipperKeyViewer
         /// </summary>
         public static bool EnableNow() => EnableKeyViewer();
 
+        public static bool IsActiveLoader(IModLoader loader)
+            => initialized && loader != null && ReferenceEquals(loader, subscribedLoader);
+
         internal static bool EnableKeyViewer()
         {
             GameObject created = null;

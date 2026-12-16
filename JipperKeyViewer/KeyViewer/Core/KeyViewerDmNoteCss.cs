@@ -1,34 +1,17 @@
 // DmNote CSS companion parsing / DmNote CSS 伴随文件解析
 //
-// WHY THIS FILE EXISTS
-// A DmNote preset stores almost none of its appearance in the JSON. In the real preset on the
-// user's disk every visual field is literally `null`:
-//
-//     "backgroundColor": null, "activeBackgroundColor": null,
-//     "borderColor": null,   "borderWidth": null,
-//     "borderRadius": null,   "fontColor": null, "activeFontColor": null,
-//     "fontSize": null,       "fontWeight": null,
-//     "className": "",        "inactiveImage": "", "activeImage": ""
-//
-// and the whole theme lives in `customCSS.content` (or a sibling .css file), keyed on
-// `[data-state="inactive"]` / `[data-state="active"]`. The importer read the JSON only, so an
-// imported layout came out as bare coloured squares: wrong colours, square corners, no glow,
-// wrong font — and, worst of all, NO ICONS AT ALL, because the clear/crown/fail/star glyphs
-// exist solely as `::before { mask-image: url(data:image/svg+xml;base64,…) }` rules selected by
-// the very `className` the JSON leaves empty.
+// The preset may contain both property-panel values and a theme. Resolve supported CSS
+// declarations here; node mapping combines them with JSON using the inline priority setting.
 //
 // SCOPE — a deliberate subset, not a CSS engine. Supported: rule blocks, comma lists,
 // `:where()` / `:is()` expansion, attribute selectors, class selectors, descendant combinators,
-// custom properties with `var()` and fallbacks, `!important` (stripped — there is no cascade to
-// honour, later rules simply win), @-keyframes/@media/@supports (skipped, reported).
+// custom properties with `var()` and fallbacks, importance, selector specificity and source
+// order. @keyframes/@media/@supports are skipped and reported.
 // Explicitly NOT supported, and reported rather than silently dropped: backdrop-filter,
 // letter-spacing, transition/animation, and JS plugins.
 //
-// ICON LIMITATION — the glyphs are SVG. This project loads images through
-// `ImageConversion.LoadImage`, which decodes PNG and JPEG only; there is no rasteriser here and
-// writing one for a cosmetic icon is not a trade worth making. The parser therefore EXTRACTS the
-// SVGs next to the preset and reports that a PNG conversion is required; if a converted PNG of the
-// same name already exists it is wired to the node automatically.
+// CSS mask images are staged under CustomImages/dmnote-icons. A converted PNG can
+// be displayed on the ordinary key; this parser does not run an SVG rasterizer.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -37,6 +20,27 @@ using System.Text;
 
 namespace JipperKeyViewer.KeyViewer
 {
+    internal readonly struct DmNoteCssDeclaration
+    {
+        public readonly string Value;
+        public readonly bool Important;
+        public readonly int Order;
+        public readonly (int Ids, int Classes, int Types) Specificity;
+
+        public DmNoteCssDeclaration(string value, bool important, int order,
+            (int Ids, int Classes, int Types) specificity = default)
+        {
+            Value = value;
+            Important = important;
+            Order = order;
+            Specificity = specificity;
+        }
+
+        public int CompareTo(DmNoteCssDeclaration other)
+            => (Important, Specificity, Order).CompareTo((other.Important, other.Specificity, other.Order));
+        public override string ToString() => Value;
+    }
+
     /// <summary>One parsed rule, already decomposed into the parts this importer can match.
     /// 单条已解析规则，分解为本导入器可匹配的部分。</summary>
     internal sealed class DmNoteCssRule
@@ -55,25 +59,41 @@ namespace JipperKeyViewer.KeyViewer
         public bool Counter;                 // inside a .counter block / 位于 .counter 块内
         public string Emphasis;              // [data-counter-emphasis="…"] / 计数强调变体
         public bool Before;                  // a ::before pseudo-element / 伪元素
+        public bool KeyElement;              // [data-key-element] or the presence-only [data-state]
+        public bool Label;                   // the child glyph-paint span [data-key-label]
         public readonly List<string> Classes = new List<string>();
         /// <summary>Not readonly: ParseBlock shares one declaration map across every selector the
         /// block expands to, so a rule is filled in after construction. / 非只读：ParseBlock 在同
         /// 一个块展开出的全部选择器间共享一份声明表，故规则在构造后才填入。
         /// </summary>
-        public Dictionary<string, string> Decls =
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        public int Order;                    // source order, later wins / 源码顺序，后者胜
+        public Dictionary<string, DmNoteCssDeclaration> Decls;
+        public (int Ids, int Classes, int Types) Specificity;
     }
 
     /// <summary>Resolved appearance for one DmNote state, or for its counter.
     /// 解析后的某一状态（或其计数）外观。</summary>
     internal sealed class DmNoteCssScope
     {
-        public readonly Dictionary<string, string> Decls =
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        public readonly Dictionary<string, int> DeclarationOrder =
-            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        public bool Has(string name) => Decls.ContainsKey(name);
+        public readonly Dictionary<string, DmNoteCssDeclaration> Decls =
+            new Dictionary<string, DmNoteCssDeclaration>(StringComparer.Ordinal);
+
+        public void Set(string name, DmNoteCssDeclaration candidate)
+        {
+            if (!Decls.TryGetValue(name, out var previous) || candidate.CompareTo(previous) >= 0)
+                Decls[name] = candidate;
+        }
+
+        public void MergeFrom(DmNoteCssScope source)
+        {
+            foreach (var kv in source.Decls) Set(kv.Key, kv.Value);
+        }
+
+        public void InheritVariables(DmNoteCssScope parent)
+        {
+            foreach (var kv in parent.Decls)
+                if (kv.Key.StartsWith("--", StringComparison.Ordinal) && !Decls.ContainsKey(kv.Key))
+                    Decls[kv.Key] = new DmNoteCssDeclaration(parent.Get(kv.Key), false, -1);
+        }
 
         /// <summary>A detached copy, so layering one scope over another never edits the parsed
         /// theme that the next node will read. / 独立副本：叠加作用域时不会改到下一个节点要读的
@@ -81,26 +101,42 @@ namespace JipperKeyViewer.KeyViewer
         public DmNoteCssScope Copy()
         {
             var copy = new DmNoteCssScope();
-            foreach (KeyValuePair<string, string> kv in Decls) copy.Decls[kv.Key] = kv.Value;
-            foreach (KeyValuePair<string, int> kv in DeclarationOrder) copy.DeclarationOrder[kv.Key] = kv.Value;
+            copy.MergeFrom(this);
             return copy;
         }
 
         public string Get(string name, string fallback = null)
-            => Decls.TryGetValue(name, out string v) ? v : fallback;
+            => Decls.TryGetValue(name, out var decl)
+                ? DmNoteCss.ResolveVars(decl.Value, Decls, 0, name.StartsWith("label:", StringComparison.Ordinal)) : fallback;
+
+        // An important custom property wins against other definitions of the VARIABLE. It does
+        // not make the default rule using var(...) important against an inline PROPERTY.
+        public string Property(string property, string variable, bool inline, string shorthand = null)
+        {
+            Decls.TryGetValue(property, out var direct);
+            if (shorthand != null && Decls.TryGetValue(shorthand, out var other)
+                && (direct.Value == null || other.CompareTo(direct) > 0))
+                direct = other;
+            if (direct.Value != null && (!inline || direct.Important))
+                return DmNoteCss.ResolveVars(direct.Value, Decls, 0, property.StartsWith("label:", StringComparison.Ordinal));
+            return !inline && variable != null ? Get(variable) : null;
+        }
     }
 
-    /// <summary>Everything the importer needs out of a DmNote stylesheet.
-    /// 从 DmNote 样式表中取出的全部内容。</summary>
-    internal sealed class DmNoteCssTheme
+    internal class DmNoteCounterCss
+    {
+        public readonly DmNoteCssScope CounterIdle = new DmNoteCssScope();
+        public readonly DmNoteCssScope CounterActive = new DmNoteCssScope();
+        public readonly DmNoteCssScope CounterEmphasisIdle = new DmNoteCssScope();
+        public readonly DmNoteCssScope CounterEmphasisActive = new DmNoteCssScope();
+    }
+
+    /// <summary>Everything the importer needs out of a DmNote stylesheet.</summary>
+    internal sealed class DmNoteCssTheme : DmNoteCounterCss
     {
         public bool HasAny;
-        public DmNoteCssScope Idle = new DmNoteCssScope();
-        public DmNoteCssScope Active = new DmNoteCssScope();
-        public DmNoteCssScope CounterIdle = new DmNoteCssScope();
-        public DmNoteCssScope CounterActive = new DmNoteCssScope();
-        public DmNoteCssScope CounterEmphasisIdle = new DmNoteCssScope();
-        public DmNoteCssScope CounterEmphasisActive = new DmNoteCssScope();
+        public readonly DmNoteCssScope Idle = new DmNoteCssScope();
+        public readonly DmNoteCssScope Active = new DmNoteCssScope();
         /// <summary>Per-CLASS scopes. A rule whose selector names a class (`.clear`, `.fail`, …)
         /// describes only nodes carrying that className — in the shipped themes those rules exist
         /// purely to hide the label and paint a logo. Merging them into the global scope would
@@ -110,16 +146,19 @@ namespace JipperKeyViewer.KeyViewer
         /// 与主题意图完全相反。
         /// </summary>
         public readonly Dictionary<string, DmNoteCssScope> ClassIdle =
-            new Dictionary<string, DmNoteCssScope>(StringComparer.OrdinalIgnoreCase);
+            new Dictionary<string, DmNoteCssScope>(StringComparer.Ordinal);
         public readonly Dictionary<string, DmNoteCssScope> ClassActive =
-            new Dictionary<string, DmNoteCssScope>(StringComparer.OrdinalIgnoreCase);
-        /// <summary>class name → the base64 SVG data URI from its ::before mask-image.
-        /// 类名 → 其 ::before mask-image 中的 base64 SVG data URI。</summary>
+            new Dictionary<string, DmNoteCssScope>(StringComparer.Ordinal);
+        // A counter inside .red must not colour the counters of unrelated keys.
+        internal readonly Dictionary<string, DmNoteCounterCss> ClassCounters =
+            new Dictionary<string, DmNoteCounterCss>(StringComparer.Ordinal);
+        /// <summary>Class name → data URI from its last ::before mask-image declaration.</summary>
         public readonly Dictionary<string, string> IconSvg =
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            new Dictionary<string, string>(StringComparer.Ordinal);
+        public readonly DmNoteCssScope IconMasks = new DmNoteCssScope();
         /// <summary>class name → --logo-color, when the stylesheet overrides it. / 类名 → --logo-color。</summary>
         public readonly Dictionary<string, string> LogoColor =
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            new Dictionary<string, string>(StringComparer.Ordinal);
         public readonly List<string> Warnings = new List<string>();
     }
 
@@ -133,11 +172,8 @@ namespace JipperKeyViewer.KeyViewer
             if (string.IsNullOrWhiteSpace(css)) return theme;
             try
             {
-                var rules = new List<DmNoteCssRule>();
-                foreach (string block in SplitBlocks(StripComments(css), theme)) ParseBlock(block, rules, theme);
-                rules.Sort((a, b) => a.Order.CompareTo(b.Order));
-                foreach (DmNoteCssRule rule in rules) Apply(rule, theme);
-                ResolveAll(theme);
+                int order = 0;
+                foreach (string block in SplitBlocks(StripComments(css), theme)) ParseBlock(block, theme, ref order);
                 // Class scopes count too: `DmNoteCssMapping.Apply` returns early when this is false,
                 // so a sheet built ONLY from class rules (`.clear { --logo-color: … }`) used to be
                 // accepted by the parser and then silently apply NOTHING. A rule can legitimately
@@ -148,7 +184,9 @@ namespace JipperKeyViewer.KeyViewer
                 // 完全可以仅凭类名归属，而映射层之后会按节点叠加类作用域——故「有类规则」也必须开门。
                 theme.HasAny = theme.Idle.Decls.Count > 0 || theme.Active.Decls.Count > 0
                     || theme.CounterIdle.Decls.Count > 0 || theme.CounterActive.Decls.Count > 0
-                    || theme.ClassIdle.Count > 0 || theme.ClassActive.Count > 0;
+                    || theme.CounterEmphasisIdle.Decls.Count > 0 || theme.CounterEmphasisActive.Decls.Count > 0
+                    || theme.ClassIdle.Count > 0 || theme.ClassActive.Count > 0 || theme.IconSvg.Count > 0
+                    || theme.ClassCounters.Count > 0;
             }
             catch (Exception e)
             {
@@ -235,25 +273,36 @@ namespace JipperKeyViewer.KeyViewer
             return results;
         }
 
-        private static void ParseBlock(string block, List<DmNoteCssRule> rules, DmNoteCssTheme theme)
+        private static void ParseBlock(string block, DmNoteCssTheme theme, ref int order)
         {
             int brace = block.IndexOf('{');
             if (brace < 0) return;
             string selectorList = block.Substring(0, brace).Trim();
             string body = block.Substring(brace + 1, block.Length - brace - 2);
-            var decls = ParseDeclarations(body);
+            var decls = ParseDeclarations(body, ref order);
             if (decls.Count == 0) return;
-            foreach (string sel in ExpandSelectorList(selectorList, theme))
+            foreach (string property in decls.Keys)
             {
-                var rule = new DmNoteCssRule { Decls = decls, Order = rules.Count };
-                if (!DescribeSelector(sel, rule, theme)) continue;
-                rules.Add(rule);
+                string key = property.ToLowerInvariant();
+                if (key == "backdrop-filter" || key == "-webkit-backdrop-filter" || key == "letter-spacing"
+                    || key == "animation" || key.StartsWith("animation-", StringComparison.Ordinal)
+                    || key == "transition" || key.StartsWith("transition-", StringComparison.Ordinal))
+                    theme.Warnings.Add(string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_unsupported"), key));
+            }
+            foreach (string selector in SplitTopLevel(selectorList, ','))
+            {
+                var specificity = SelectorSpecificity(selector);
+                foreach (string sel in ExpandSelectorList(selector))
+                {
+                    var rule = new DmNoteCssRule { Decls = decls, Specificity = specificity };
+                    if (DescribeSelector(sel, rule, theme)) Apply(rule, theme);
+                }
             }
         }
 
-        private static Dictionary<string, string> ParseDeclarations(string body)
+        private static Dictionary<string, DmNoteCssDeclaration> ParseDeclarations(string body, ref int order)
         {
-            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var result = new DmNoteCssScope();
             foreach (string piece in SplitTopLevel(body, ';'))
             {
                 int colon = piece.IndexOf(':');
@@ -261,17 +310,69 @@ namespace JipperKeyViewer.KeyViewer
                 string name = piece.Substring(0, colon).Trim();
                 string value = piece.Substring(colon + 1).Trim();
                 if (name.Length == 0 || value.Length == 0) continue;
-                // `!important` has no meaning here: there is no cascade, later rules already win.
-                // `!important` 在此无意义：不存在层叠，后出现的规则本就胜出。
-                int bang = value.LastIndexOf("!important", StringComparison.OrdinalIgnoreCase);
-                if (bang >= 0) value = value.Substring(0, bang).Trim();
+                if (!name.StartsWith("--", StringComparison.Ordinal)) name = name.ToLowerInvariant();
+                int bang = value.LastIndexOf('!');
+                bool important = bang >= 0 && value.Substring(bang + 1).Trim()
+                    .Equals("important", StringComparison.OrdinalIgnoreCase);
+                if (important) value = value.Substring(0, bang).TrimEnd();
                 if (value.Length == 0) continue;
-                result[name] = value;
+                result.Set(name, new DmNoteCssDeclaration(value, important, order++));
             }
-            return result;
+            return result.Decls;
         }
 
-        private static IEnumerable<string> SplitTopLevel(string s, char sep)
+        // Compute before expanding functional selectors: :where contributes zero, and every
+        // alternative in :is has the specificity of its most specific argument.
+        private static (int Ids, int Classes, int Types) SelectorSpecificity(string selector, int depth = 0)
+        {
+            int ids = 0, classes = 0, types = 0;
+            for (int i = 0; i < selector.Length; i++)
+            {
+                char c = selector[i];
+                if (c == '[')
+                {
+                    classes++;
+                    int close = selector.IndexOf(']', i + 1);
+                    if (close < 0) break;
+                    i = close;
+                    continue;
+                }
+                bool pseudo = c == ':';
+                bool element = pseudo && i + 1 < selector.Length && selector[i + 1] == ':';
+                if (element) i++;
+                if (!pseudo && c != '.' && c != '#' && !char.IsLetter(c)) continue;
+                int start = char.IsLetter(c) ? i : i + 1;
+                int end = start;
+                while (end < selector.Length && (char.IsLetterOrDigit(selector[end])
+                    || selector[end] == '-' || selector[end] == '_')) end++;
+                if (pseudo && end < selector.Length && selector[end] == '(')
+                {
+                    int close = MatchParen(selector, end);
+                    if (close < 0) break;
+                    if (depth < 6 && !string.Equals(selector.Substring(start, end - start), "where", StringComparison.OrdinalIgnoreCase))
+                    {
+                        (int Ids, int Classes, int Types) max = default;
+                        foreach (string part in SplitTopLevel(selector.Substring(end + 1, close - end - 1), ','))
+                        {
+                            var specificity = SelectorSpecificity(part, depth + 1);
+                            if (specificity.CompareTo(max) > 0) max = specificity;
+                        }
+                        ids += max.Ids;
+                        classes += max.Classes;
+                        types += max.Types;
+                    }
+                    i = close;
+                    continue;
+                }
+                if (c == '#') ids++;
+                else if (element || char.IsLetter(c) || (pseudo && selector.Substring(start, end - start) == "before")) types++;
+                else classes++;
+                i = end - 1;
+            }
+            return (ids, classes, types);
+        }
+
+        internal static IEnumerable<string> SplitTopLevel(string s, char sep)
         {
             int depth = 0;
             var sb = new StringBuilder();
@@ -279,7 +380,12 @@ namespace JipperKeyViewer.KeyViewer
             {
                 if (c == '(' || c == '[') depth++;
                 else if (c == ')' || c == ']') depth--;
-                if (c == sep && depth == 0) { yield return sb.ToString(); sb.Clear(); continue; }
+                if (depth == 0 && (c == sep || (sep == ' ' && char.IsWhiteSpace(c))))
+                {
+                    if (sb.Length != 0) yield return sb.ToString();
+                    sb.Clear();
+                    continue;
+                }
                 sb.Append(c);
             }
             if (sb.Length > 0) yield return sb.ToString();
@@ -287,22 +393,20 @@ namespace JipperKeyViewer.KeyViewer
 
         /// <summary>Flatten a selector list, expanding :where()/:is() into their alternatives.
         /// 展开选择器列表，把 :where()/:is() 拆成各自的分支。</summary>
-        private static List<string> ExpandSelectorList(string list, DmNoteCssTheme theme)
+        private static List<string> ExpandSelectorList(string list)
         {
             var current = new List<string>();
             foreach (string part in SplitTopLevel(list, ',')) current.Add(part.Trim());
 
-            // Expand any functional pseudo-class by breadth-first substitution: one match becomes
-            // N matches, each with that pseudo replaced by its arguments (or dropped for :not, which
-            // cannot be expressed as a positive match here).
-            // 广度优先展开函数式伪类：一个匹配变 N 个，各用其参数替换（或对 :not 直接丢弃，
-            // 因为它无法在这里表达为正向匹配）。
+            // Expand positive alternatives only. Leave :not() attached to its branch so the
+            // matcher cannot mistake an exclusion for an unconditional rule.
             for (int pass = 0; pass < 6 && current.Count > 0; pass++)
             {
                 var next = new List<string>();
                 bool changed = false;
                 foreach (string sel in current)
                 {
+                    bool expanded = false;
                     int open = sel.IndexOf(':');
                     while (open >= 0 && open + 1 < sel.Length)
                     {
@@ -313,16 +417,16 @@ namespace JipperKeyViewer.KeyViewer
                         int close = MatchParen(sel, paren);
                         if (close < 0) break;
                         string args = sel.Substring(paren + 1, close - paren - 1);
-                        if (fn == "not") { changed = true; next.Add(sel.Remove(open, close - open + 1)); break; }
+                        if (fn != "is" && fn != "where") { open = sel.IndexOf(':', close); continue; }
                         var alts = new List<string>();
                         foreach (string a in SplitTopLevel(args, ',')) alts.Add(a.Trim());
-                        if (alts.Count <= 1) { open = sel.IndexOf(':', close); continue; }
-                        changed = true;
+                        expanded = true;
                         foreach (string a in alts)
                             next.Add(sel.Substring(0, open) + a + sel.Substring(close + 1));
                         break;
                     }
-                    if (!changed) next.Add(sel);
+                    if (!expanded) next.Add(sel);
+                    changed |= expanded;
                 }
                 current = next;
                 if (!changed) break;
@@ -348,9 +452,14 @@ namespace JipperKeyViewer.KeyViewer
         {
             sel = sel.Trim();
             if (sel.Length == 0) return false;
+            if (sel.IndexOf(":not(", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                theme.Warnings.Add(string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_negation"), sel));
+                return false;
+            }
             if (sel.IndexOf(">", StringComparison.Ordinal) >= 0) return false;
 
-            foreach (string token in sel.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            foreach (string token in SplitSelectorTokens(sel))
             {
                 string t = token;
                 if (t.EndsWith("::before", StringComparison.OrdinalIgnoreCase))
@@ -381,10 +490,36 @@ namespace JipperKeyViewer.KeyViewer
                     // "data-state" 比较永远不相等，于是每条 [data-state] 规则都被静默丢弃，
                     // 常态与按下被渲染成完全相同的样子。
                     int eq = attr.IndexOf('=');
-                    string attrName = eq < 0 ? attr : attr.Substring(0, eq);
+                    string attrName = (eq < 0 ? attr : attr.Substring(0, eq)).Trim();
                     string attrValue = eq < 0 ? null : Unquote(attr.Substring(eq + 1));
                     if (attrName.Equals("data-state", StringComparison.OrdinalIgnoreCase))
-                        rule.State = attrValue;
+                    {
+                        if (attrValue != null)
+                        {
+                            if (rule.State != null && !string.Equals(rule.State, attrValue, StringComparison.Ordinal))
+                                return false;
+                            rule.State = attrValue;
+                        }
+                        rule.KeyElement = true;
+                    }
+                    else if (attrName.Equals("data-key-element", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (attrValue != null && !string.Equals(attrValue, "true", StringComparison.Ordinal))
+                        {
+                            theme.Warnings.Add(string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_selector_unsupported"), sel));
+                            return false;
+                        }
+                        rule.KeyElement = true;
+                    }
+                    else if (attrName.Equals("data-key-label", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (attrValue != null && attrValue.Length != 0)
+                        {
+                            theme.Warnings.Add(string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_selector_unsupported"), sel));
+                            return false;
+                        }
+                        rule.Label = true;
+                    }
                     // DmNote's counter state axis. Recorded into its OWN field, never straight into
                     // `State`: `rule.Counter` is only set below, from the class list, so at this
                     // point we cannot yet know whether this attribute describes a counter or a
@@ -394,9 +529,22 @@ namespace JipperKeyViewer.KeyViewer
                     // 只在下方由类名表设定，此处尚无法判断该属性描述的是计数还是按键。就地写进
                     // `State` 会让任何同时带两个属性的选择器把计数状态泄漏到按键轴上（反之亦然）。
                     else if (attrName.Equals("data-counter-state", StringComparison.OrdinalIgnoreCase))
-                        rule.CounterState = attrValue;
+                    {
+                        if (attrValue != null)
+                        {
+                            if (rule.CounterState != null
+                                && !string.Equals(rule.CounterState, attrValue, StringComparison.Ordinal))
+                                return false;
+                            rule.CounterState = attrValue;
+                        }
+                    }
                     else if (attrName.Equals("data-counter-emphasis", StringComparison.OrdinalIgnoreCase))
                         rule.Emphasis = attrValue;
+                    else
+                    {
+                        theme.Warnings.Add(string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_selector_unsupported"), sel));
+                        return false;
+                    }
                 }
                 // A compound class in ONE token (`.blue.special`) means AND: the element must carry
                 // both classes. This importer keys every class effect by a single class name, so it
@@ -431,11 +579,11 @@ namespace JipperKeyViewer.KeyViewer
             // 既无类、无状态、也非 counter/emphasis 的规则无法归属到任何节点；全局套用会给无关
             // 布局上色。`CounterState` 本身即构成归属：官方「基于状态的样式」表就记有无 `.counter`
             // 类的裸 `[data-counter-state="…"]` 写法。
-            if (rule.State == null && rule.CounterState == null
+            if (!rule.KeyElement && !rule.Label && rule.State == null && rule.CounterState == null
                 && rule.Classes.Count == 0 && !rule.Counter && rule.Emphasis == null)
                 return false;
             foreach (string cls in rule.Classes)
-                if (cls.Equals("counter", StringComparison.OrdinalIgnoreCase)) rule.Counter = true;
+                if (cls.Equals("counter", StringComparison.Ordinal)) rule.Counter = true;
             // Now that the owner is known, fold the counter axis into the one state slot the merge
             // reads. Doing it HERE and not at the attribute site is the whole point: a selector may
             // carry both `[data-state]` and `[data-counter-state]` (e.g. `[data-state="active"]
@@ -445,6 +593,11 @@ namespace JipperKeyViewer.KeyViewer
             // `[data-state="active"] .counter[...]`），计数作用域必须由计数轴决定。
             if (rule.CounterState != null)
             {
+                // In DmNote's rendered markup the key and its counter use the same active signal.
+                // Keep both constraints when they agree, and reject an impossible combination
+                // instead of letting the counter state overwrite the parent key state.
+                if (rule.State != null && !string.Equals(rule.State, rule.CounterState, StringComparison.Ordinal))
+                    return false;
                 rule.Counter = true;
                 rule.State = rule.CounterState;
             }
@@ -474,6 +627,46 @@ namespace JipperKeyViewer.KeyViewer
                 yield return token.Substring(i + 1, close - i - 1).Trim();
                 i = close + 1;
             }
+        }
+
+        private static IEnumerable<string> SplitSelectorTokens(string selector)
+        {
+            int start = 0;
+            int attributeDepth = 0;
+            char quote = '\0';
+            bool escaped = false;
+            for (int i = 0; i < selector.Length; i++)
+            {
+                char c = selector[i];
+                if (escaped)
+                {
+                    escaped = false;
+                    continue;
+                }
+                if (c == '\\')
+                {
+                    escaped = true;
+                    continue;
+                }
+                if (quote != '\0')
+                {
+                    if (c == quote) quote = '\0';
+                    continue;
+                }
+                if (attributeDepth > 0 && (c == '\'' || c == '"'))
+                {
+                    quote = c;
+                    continue;
+                }
+                if (c == '[') attributeDepth++;
+                else if (c == ']' && attributeDepth > 0) attributeDepth--;
+                else if (char.IsWhiteSpace(c) && attributeDepth == 0)
+                {
+                    if (i > start) yield return selector.Substring(start, i - start);
+                    start = i + 1;
+                }
+            }
+            if (start < selector.Length) yield return selector.Substring(start);
         }
 
         private static IEnumerable<string> ExtractClasses(string token)
@@ -506,8 +699,12 @@ namespace JipperKeyViewer.KeyViewer
             {
                 foreach (string cls in rule.Classes)
                 {
-                    if (rule.Decls.TryGetValue("mask-image", out string uri)) theme.IconSvg[cls] = uri;
-                    if (rule.Decls.TryGetValue("--logo-color", out string logo)) theme.LogoColor[cls] = logo;
+                    if (rule.Decls.TryGetValue("mask-image", out var uri))
+                    {
+                        theme.IconMasks.Set(cls, new DmNoteCssDeclaration(uri.Value, uri.Important, uri.Order, rule.Specificity));
+                        theme.IconSvg[cls] = theme.IconMasks.Decls[cls].Value;
+                    }
+                    if (rule.Decls.TryGetValue("--logo-color", out var logo)) theme.LogoColor[cls] = logo.Value;
                 }
                 return;
             }
@@ -527,8 +724,16 @@ namespace JipperKeyViewer.KeyViewer
                     || emphasisRaw.Equals("no", StringComparison.OrdinalIgnoreCase)
                     || emphasisRaw.Equals("off", StringComparison.OrdinalIgnoreCase);
                 bool emphasis = emphasisRaw.Length > 0 && !emphasizedFalse;
-                Merge(emphasis ? theme.CounterEmphasisIdle : theme.CounterIdle, rule, "inactive");
-                Merge(emphasis ? theme.CounterEmphasisActive : theme.CounterActive, rule, "active");
+                bool classScoped = false;
+                foreach (string cls in rule.Classes)
+                {
+                    if (cls.Equals("counter", StringComparison.Ordinal)) continue;
+                    classScoped = true;
+                    if (!theme.ClassCounters.TryGetValue(cls, out var owner))
+                        theme.ClassCounters[cls] = owner = new DmNoteCounterCss();
+                    MergeCounter(owner, rule, emphasis);
+                }
+                if (!classScoped) MergeCounter(theme, rule, emphasis);
                 return;
             }
             if (rule.Classes.Count > 0)
@@ -539,7 +744,7 @@ namespace JipperKeyViewer.KeyViewer
                 // 中的哪一个。
                 foreach (string cls in rule.Classes)
                 {
-                    if (cls.Equals("counter", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (cls.Equals("counter", StringComparison.Ordinal)) continue;
                     Merge(ClassScope(theme.ClassIdle, cls), rule, "inactive");
                     Merge(ClassScope(theme.ClassActive, cls), rule, "active");
                 }
@@ -555,6 +760,12 @@ namespace JipperKeyViewer.KeyViewer
             return scope;
         }
 
+        private static void MergeCounter(DmNoteCounterCss theme, DmNoteCssRule rule, bool emphasis)
+        {
+            Merge(emphasis ? theme.CounterEmphasisIdle : theme.CounterIdle, rule, "inactive");
+            Merge(emphasis ? theme.CounterEmphasisActive : theme.CounterActive, rule, "active");
+        }
+
         /// <summary>Apply a rule to one state scope. A rule carrying a state reaches ONLY that
         /// state; a state-less rule (a shared block) reaches both. Later rules win, which is also
         /// what CSS does for equal specificity — so source order alone decides the conflict.
@@ -564,43 +775,18 @@ namespace JipperKeyViewer.KeyViewer
         private static void Merge(DmNoteCssScope scope, DmNoteCssRule rule, string targetState)
         {
             if (rule.State != null
-                && !string.Equals(rule.State, targetState, StringComparison.OrdinalIgnoreCase)) return;
-            foreach (KeyValuePair<string, string> kv in rule.Decls)
+                && !string.Equals(rule.State, targetState, StringComparison.Ordinal)) return;
+            foreach (var kv in rule.Decls)
             {
-                scope.Decls[kv.Key] = kv.Value;
-                scope.DeclarationOrder[kv.Key] = rule.Order;
+                var decl = kv.Value;
+                string property = rule.Label ? "label:" + kv.Key : kv.Key;
+                scope.Set(property, new DmNoteCssDeclaration(decl.Value, decl.Important, decl.Order, rule.Specificity));
             }
         }
 
         // ---------- var() resolution / var() 解析 ----------
 
-        private static void ResolveAll(DmNoteCssTheme theme)
-        {
-            ResolveScope(theme.Idle);
-            ResolveScope(theme.Active);
-            ResolveScope(theme.CounterIdle);
-            ResolveScope(theme.CounterActive);
-            ResolveScope(theme.CounterEmphasisIdle);
-            ResolveScope(theme.CounterEmphasisActive);
-            foreach (KeyValuePair<string, DmNoteCssScope> kv in theme.ClassIdle) ResolveScope(kv.Value);
-            foreach (KeyValuePair<string, DmNoteCssScope> kv in theme.ClassActive) ResolveScope(kv.Value);
-        }
-
-        private static void ResolveScope(DmNoteCssScope scope)
-        {
-            // var() is resolved AFTER the merge, because a shared block may define a custom
-            // property that a later state block consumes. Depth-capped: a cyclic
-            // --a: var(--b); --b: var(--a) would otherwise recurse until the stack dies.
-            // var() 在**合并之后**解析，因为共享块可能定义某个自定义属性供后续状态块使用。
-            // 深度受限：循环引用 (--a: var(--b); --b: var(--a)) 否则会一直递归到爆栈。
-            var resolved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (KeyValuePair<string, string> kv in scope.Decls)
-                resolved[kv.Key] = ResolveVars(kv.Value, scope.Decls, 0);
-            scope.Decls.Clear();
-            foreach (KeyValuePair<string, string> kv in resolved) scope.Decls[kv.Key] = kv.Value;
-        }
-
-        private static string ResolveVars(string value, Dictionary<string, string> vars, int depth)
+        internal static string ResolveVars(string value, Dictionary<string, DmNoteCssDeclaration> vars, int depth, bool label)
         {
             if (depth > 8 || value.IndexOf("var(", StringComparison.OrdinalIgnoreCase) < 0) return value;
             var sb = new StringBuilder();
@@ -615,10 +801,11 @@ namespace JipperKeyViewer.KeyViewer
                 var parts = new List<string>(SplitTopLevel(value.Substring(open + 4, close - open - 4), ','));
                 string name = parts.Count > 0 ? parts[0].Trim() : "";
                 string fallback = parts.Count > 1 ? parts[1].Trim() : null;
-                if (vars.TryGetValue(name, out string sub))
-                    sb.Append(ResolveVars(sub, vars, depth + 1));
+                bool local = label && vars.ContainsKey("label:" + name);
+                if (vars.TryGetValue(local ? "label:" + name : name, out var sub))
+                    sb.Append(ResolveVars(sub.Value, vars, depth + 1, local));
                 else if (!string.IsNullOrEmpty(fallback))
-                    sb.Append(ResolveVars(fallback, vars, depth + 1));
+                    sb.Append(ResolveVars(fallback, vars, depth + 1, label));
                 // An unresolvable var() with no fallback resolves to nothing, which is what CSS
                 // says too; the caller then sees an empty value and leaves its default alone.
                 // 无后备且无法解析的 var() 解析为空，CSS 亦然；调用方随后看到空值，保持默认不变。
@@ -677,18 +864,26 @@ namespace JipperKeyViewer.KeyViewer
             }
             if (v.StartsWith("rgb", StringComparison.Ordinal) && v.Contains("("))
             {
-                int close = v.IndexOf(')');
+                int open = v.IndexOf('('), close = v.IndexOf(')', open + 1);
                 if (close < 0) return null;
-                var parts = new List<string>(SplitTopLevel(v.Substring(v.IndexOf('(') + 1, close - v.IndexOf('(') - 1), ','));
-                if (parts.Count < 3) return null;
+                string channels = v.Substring(open + 1, close - open - 1);
+                var parts = new List<string>(SplitTopLevel(channels, ','));
+                if (parts.Count == 1)
+                {
+                    parts = new List<string>(SplitTopLevel(channels.Replace("/", " / "), ' '));
+                    if (parts.Count == 5 && parts[3] == "/") parts.RemoveAt(3);
+                    else if (parts.Count != 3) return null;
+                }
+                if (parts.Count != 3 && parts.Count != 4) return null;
                 var c = new float[4];
                 for (int i = 0; i < 3; i++)
                 {
                     string p = parts[i].Trim();
                     bool pct = p.EndsWith("%", StringComparison.Ordinal);
                     if (pct) p = p.Substring(0, p.Length - 1);
-                    if (!float.TryParse(p, NumberStyles.Float, CultureInfo.InvariantCulture, out float f)) return null;
-                    c[i] = pct ? f / 100f : f / 255f;
+                    if (!float.TryParse(p, NumberStyles.Float, CultureInfo.InvariantCulture, out float f)
+                        || float.IsNaN(f) || float.IsInfinity(f)) return null;
+                    c[i] = Math.Max(0f, Math.Min(1f, pct ? f / 100f : f / 255f));
                 }
                 c[3] = 1f;
                 if (parts.Count >= 4)
@@ -696,14 +891,32 @@ namespace JipperKeyViewer.KeyViewer
                     string a = parts[3].Trim();
                     bool pct = a.EndsWith("%", StringComparison.Ordinal);
                     if (pct) a = a.Substring(0, a.Length - 1);
-                    if (!float.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out float af)) return null;
-                    c[3] = pct ? af / 100f : af;
+                    if (!float.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out float af)
+                        || float.IsNaN(af) || float.IsInfinity(af)) return null;
+                    c[3] = Math.Max(0f, Math.Min(1f, pct ? af / 100f : af));
                 }
                 return c;
             }
-            if (v == "white") return new float[] { 1f, 1f, 1f, 1f };
-            if (v == "black") return new float[] { 0f, 0f, 0f, 1f };
-            return null;
+            switch (v)
+            {
+                case "black": return ParseColor("#000");
+                case "silver": return ParseColor("#c0c0c0");
+                case "gray": case "grey": return ParseColor("#808080");
+                case "white": return ParseColor("#fff");
+                case "maroon": return ParseColor("#800000");
+                case "red": return ParseColor("#f00");
+                case "purple": return ParseColor("#800080");
+                case "fuchsia": case "magenta": return ParseColor("#f0f");
+                case "green": return ParseColor("#008000");
+                case "lime": return ParseColor("#0f0");
+                case "olive": return ParseColor("#808000");
+                case "yellow": return ParseColor("#ff0");
+                case "navy": return ParseColor("#000080");
+                case "blue": return ParseColor("#00f");
+                case "teal": return ParseColor("#008080");
+                case "aqua": case "cyan": return ParseColor("#0ff");
+                default: return null;
+            }
         }
 
         private static bool Hex(char c, out int v)
@@ -809,9 +1022,8 @@ namespace JipperKeyViewer.KeyViewer
             return false;
         }
 
-        /// <summary>Write a CSS `url(data:…)` / `url("data:…")` payload to disk.
-        /// 把 CSS 的 url(data:…) 载荷写到磁盘。</summary>
-        public static string ExtractDataUri(string url, out string extension)
+        /// <summary>Decode a supported image data URI into the file bytes to stage.</summary>
+        public static byte[] ExtractDataUri(string url, out string extension)
         {
             extension = "svg";
             if (string.IsNullOrWhiteSpace(url)) return null;
@@ -825,14 +1037,21 @@ namespace JipperKeyViewer.KeyViewer
             if (!s.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return null;
             int comma = s.IndexOf(',');
             if (comma < 0) return null;
-            string meta = s.Substring(5, comma - 5).ToLowerInvariant();
-            string payload = s.Substring(comma + 1);
-            if (meta.Contains("svg")) extension = "svg";
-            else if (meta.Contains("png")) extension = "png";
-            else if (meta.Contains("jpeg") || meta.Contains("jpg")) extension = "jpg";
-            return meta.IndexOf(";base64", StringComparison.Ordinal) >= 0
-                ? payload
-                : Uri.UnescapeDataString(payload);
+            string[] meta = s.Substring(5, comma - 5).Trim().ToLowerInvariant().Split(';');
+            switch (meta[0])
+            {
+                case "image/svg+xml": extension = "svg"; break;
+                case "image/png": extension = "png"; break;
+                case "image/jpeg": extension = "jpg"; break;
+                default: return null;
+            }
+            string payload = Uri.UnescapeDataString(s.Substring(comma + 1));
+            if (Array.IndexOf(meta, "base64") >= 0)
+            {
+                try { return Convert.FromBase64String(payload); }
+                catch (FormatException) { return null; }
+            }
+            return extension == "svg" ? Encoding.UTF8.GetBytes(payload) : null;
         }
 
         /// <summary>Resolve the stylesheet for a preset, in the order DM Note itself uses.
@@ -863,8 +1082,9 @@ namespace JipperKeyViewer.KeyViewer
                 string sameName = Path.Combine(dir, Path.GetFileNameWithoutExtension(presetPath) + ".css");
                 if (File.Exists(sameName))
                 {
-                    source = "sibling";
-                    return File.ReadAllText(sameName);
+                    string css = File.ReadAllText(sameName);
+                    source = "sibling: " + Path.GetFileName(sameName);
+                    return css;
                 }
                 // Not a strict "only one" rule: skip the preset's own base name, and if exactly one
                 // other .css is left take it. With several themes the choice is genuinely ambiguous,
@@ -879,12 +1099,13 @@ namespace JipperKeyViewer.KeyViewer
                 }
                 if (others.Count == 1)
                 {
-                    source = "folder";
-                    return File.ReadAllText(others[0]);
+                    string css = File.ReadAllText(others[0]);
+                    source = "folder: " + Path.GetFileName(others[0]);
+                    return css;
                 }
                 if (others.Count > 1) source = "ambiguous";
             }
-            catch (Exception) { /* a missing/unreadable stylesheet must not fail the import / 缺失或不可读的样式表不得使导入失败 */ }
+            catch (Exception) { source = "unreadable"; }
             return embedded;
         }
     }

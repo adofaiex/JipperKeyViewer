@@ -159,14 +159,19 @@ internal static partial class Program
 
     private static void Rendering()
     {
+        ReviewMixedRain();
+        ReviewCrowdedFaces();
         AuditRuntimeRendering();
+        ClaudeAuditRenderingFixes();
         FullAuditRainFixes();
+        MasterReviewRain();
         FontSelectionRegressions();
         RenderingRegressions();
             RainEntryFadeRegressions();
             RainEntryBudgetRegressions();
             GhostEntryBudgetRegressions();
         StatTextPositionRegressions();
+        DmNoteIconDepthRegressions();
         var bucket = Method(typeof(KeyViewer), "GetBlurFontSizeBucket").CreateDelegate<Func<float, int>>();
         var factor = Method(typeof(KeyViewer), "GetForegroundBlurFactor").CreateDelegate<Func<float, int, float>>();
         Check(bucket(8f) == bucket(11f) && Math.Abs(factor(4f, bucket(11f)) - 1.32f) < 1e-5f,
@@ -206,7 +211,10 @@ internal static partial class Program
 
     private static void Editor()
     {
+        ReviewSaturatedTotal();
         FullAuditEditorFixes();
+        ClaudeAuditEditorFixes();
+        MasterReviewEditorFixes();
         EditorReviewRegressions();
         Type type = typeof(KeyViewer).Assembly.GetType("JipperKeyViewer.KeyViewer.Editor.EditorHistory", throwOnError: true)!;
         object history = Activator.CreateInstance(type, nonPublic: true)!;
@@ -590,7 +598,15 @@ internal static partial class Program
     private static void Storage()
     {
         AuditHostShutdown();
+        RejectedMelonCannotShutDownOwner();
         FullAuditStorageFixes();
+        MasterReviewStorage();
+        ReviewDmNoteSemantics();
+        ClaudeAuditStorageFixes();
+        ReviewProfileRecovery();
+        DmContractLayout();
+        DmContractBindings();
+        DmContractStyles();
         var serializer = (JsonSerializerSettings)typeof(ProfileData).GetField("ProfileSerializer", Hidden)!.GetValue(null)!;
         var data = new ProfileData { TotalCount = int.MaxValue };
         data.CustomNodes.Add(new FmNode { Id = 1, NodeType = 0, Count = int.MaxValue });

@@ -50,7 +50,7 @@ function Update-File([string]$relPath, [scriptblock]$edit) {
     $hadBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
     $text = [IO.File]::ReadAllText($path).TrimEnd("`r", "`n")
     $new = & $edit $text
-    if ($new -ne $text) {
+    if ($new -cne $text) {
         $enc = New-Object System.Text.UTF8Encoding($hadBom)
         [IO.File]::WriteAllText($path, $new + "`r`n", $enc)
         Write-Host "updated $relPath"

@@ -87,6 +87,7 @@ namespace JipperKeyViewer.KeyViewer
                 public string FinalDirectory;
                 public string FinalRoot;
                 public bool IsFont;
+                public bool IsDmNoteIcon;
             }
 
             private readonly string stagingRoot;
@@ -120,7 +121,8 @@ namespace JipperKeyViewer.KeyViewer
                 if (string.IsNullOrEmpty(modPath)) throw new InvalidOperationException("Mod path is unavailable");
                 totalExpandedBytes = textBytes;
                 stagingRoot = Path.Combine(modPath, ".jkv-staging", Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(stagingRoot);
+                // StageResource creates the directory with its first file. A settings-only
+                // import needs write access to profiles, not to an unrelated staging folder.
             }
 
             public void Stage(ZipArchiveEntry entry, string category, string finalRoot, string prefix)
@@ -130,9 +132,39 @@ namespace JipperKeyViewer.KeyViewer
             {
                 cancellation.ThrowIfCancellationRequested();
                 string relative = GetSafePackageRelativePath(entry.FullName, prefix);
+                using (Stream source = entry.Open())
+                    StageResource(source, category, finalRoot, relative, cancellation);
+            }
+
+            // Older versions left the Base64 text in the .svg. Never overwrite that file or
+            // somebody's hand-edited artwork: publish a usable sibling for each distinct payload.
+            public string StageDmNoteIcon(string imagesRoot, string stem, string extension, byte[] contents)
+            {
+                // Class names parsed by the importer contain no dots. The .raster suffix
+                // keeps embedded images distinct from converted SVGs even in a flat .jkv.
+                if (extension != "svg") stem += ".raster";
+                string name = GetSafePackageRelativePath(PackageAssetsPrefix + stem + "." + extension, PackageAssetsPrefix);
+                using (var source = new MemoryStream(contents, writable: false))
+                {
+                    for (int version = 1; version <= 1000; version++)
+                    {
+                        string candidate = version == 1 ? name
+                            : stem + " (" + version.ToString(CultureInfo.InvariantCulture) + ")." + extension;
+                        string relative = "dmnote-icons/" + candidate;
+                        string path = GetSafePackageTargetPath(imagesRoot, relative);
+                        if (File.Exists(path) && !FileMatchesContent(path, source)) continue;
+                        StageResource(source, "assets", imagesRoot, relative, CancellationToken.None).IsDmNoteIcon = true;
+                        return relative;
+                    }
+                }
+                throw new IOException("Too many existing variants of DM Note icon " + name);
+            }
+
+            private StagedFile StageResource(Stream source, string category, string finalRoot, string relative,
+                CancellationToken cancellation)
+            {
                 string finalPath = GetSafePackageTargetPath(finalRoot, relative);
-                string targetKey = finalPath;
-                if (!stagedTargets.Add(targetKey)) throw new InvalidDataException($"Duplicate package entry target: {entry.FullName}");
+                if (!stagedTargets.Add(finalPath)) throw new InvalidDataException($"Duplicate resource target: {relative}");
 
                 string stagedPath = Path.Combine(stagingRoot, category, relative);
                 string stagedDirectory = Path.GetDirectoryName(stagedPath);
@@ -151,19 +183,20 @@ namespace JipperKeyViewer.KeyViewer
                 // KvImageLoader 的 16 MB / 4096x4096 只在**加载**时生效，救不了这次落盘。
                 // Staging is sequential; reuse one buffer for the entire transaction.
                 byte[] buffer = copyBuffer ?? (copyBuffer = new byte[64 * 1024]);
-                using (Stream source = entry.Open())
                 using (FileStream target = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     CopyPackageBytes(source, target, buffer, MaxPackageEntryBytes,
                         MaxPackageExpandedBytes, ref totalExpandedBytes, cancellation);
 
-                stagedFiles.Add(new StagedFile
+                var file = new StagedFile
                 {
                     StagedPath = stagedPath,
                     FinalPath = finalPath,
                     FinalDirectory = Path.GetDirectoryName(finalPath),
                     FinalRoot = finalRoot,
                     IsFont = string.Equals(category, "fonts", StringComparison.OrdinalIgnoreCase)
-                });
+                };
+                stagedFiles.Add(file);
+                return file;
             }
 
             public void CommitProfile(string path, string contents)
@@ -197,12 +230,18 @@ namespace JipperKeyViewer.KeyViewer
                     StagedFile file = stagedFiles[i];
                     // Recheck after staging as well: the destination directory may have been
                     // replaced by a link while the archive was being extracted.
-                    GetSafePackageTargetPath(file.FinalRoot, Path.GetFileName(file.FinalPath));
+                    GetSafePackageTargetPath(file.FinalRoot, file.FinalPath);
                     // Local files win. Stage every entry anyway, so a local file that disappears
                     // before commit still has a valid staged fallback. / 本地同名文件优先；仍然先
                     // 暂存每个条目，若本地文件在提交前消失仍有有效备份。
                     if (File.Exists(file.FinalPath))
                     {
+                        if (file.IsDmNoteIcon)
+                        {
+                            using (var source = File.OpenRead(file.StagedPath))
+                                if (!FileMatchesContent(file.FinalPath, source))
+                                    throw new IOException("DM Note icon changed during import: " + file.FinalPath);
+                        }
                         SkippedLocalFiles.Add(file.FinalPath);
                         continue;
                     }
@@ -343,7 +382,8 @@ namespace JipperKeyViewer.KeyViewer
             catch (Exception e)
             {
                 Loader.Error($"KeyViewer: could not prepare package export: {e.Message}");
-                plan = null;
+                packageMessage = I18n.Tr("pkg_err_export") + " " + e.Message;
+                return;
             }
             if (plan == null) { packageMessage = I18n.Tr("pkg_err_export"); return; }
             StartPackageJob(token => WritePackageArchive(plan, token), archive =>
@@ -420,6 +460,7 @@ namespace JipperKeyViewer.KeyViewer
             // the running overlay at nothing the moment the user exports. / 把资源引用改写为纯文件名
             // 并收集待打包文件。改动只作用于「反序列化出的副本」，绝不作用于 Settings.Data——改
             // 实时设置会让用户一按导出，正在运行的覆盖层就指向空。
+            ValidatePackageLayout(data);
             string modPath = Loader.ResolveModPath();
             string imagesRoot = Path.GetFullPath(Path.Combine(modPath, "CustomImages"));
             string fontsRoot = Path.GetFullPath(Path.Combine(modPath, "CustomFont"));
@@ -570,6 +611,8 @@ namespace JipperKeyViewer.KeyViewer
                 if (node == null) continue;
                 node.ImagePath = CollectAsset(node.ImagePath, imagesRoot, assets);
                 node.ImagePathPressed = CollectAsset(node.ImagePathPressed, imagesRoot, assets);
+                if (!string.IsNullOrEmpty(node.DmNoteIconPath))
+                    node.DmNoteIconPath = CollectAsset(node.DmNoteIconPath, imagesRoot, assets);
                 node.VideoPath = CollectAsset(node.VideoPath, imagesRoot, assets);
                 node.OutlineImagePath = CollectAsset(node.OutlineImagePath, imagesRoot, assets);
                 CollectRainSprites(node.RainSprites);
@@ -820,16 +863,13 @@ namespace JipperKeyViewer.KeyViewer
                     // 声明数百个不同 GroupId 的包可以完全绕过：组查找是全表扫描，构成
                     // O(节点 × 组)——十亿级比较足以卡死进程；而未绑定装饰节点循环根本没有上限，
                     // 可以创建数万个 GameObject 与贴图。
-                    if (imported.CustomNodes != null && imported.CustomNodes.Count > MaxPackageNodes)
-                        throw new InvalidDataException($"Package has {imported.CustomNodes.Count} nodes (limit {MaxPackageNodes})");
-                    if (imported.LayerGroups != null && imported.LayerGroups.Count > MaxPackageGroups)
-                        throw new InvalidDataException($"Package has {imported.LayerGroups.Count} layer groups (limit {MaxPackageGroups})");
+                    ValidatePackageLayout(imported);
 
                     KvPackageInfo info = ReadPackageInfo(archive, cancellation, out long infoBytes);
                     // A 1.7.2 header identifies the exporter; it cannot settle either migration.
                     // 1.7.2 的包头仅说明导出版本，两项迁移仍需分别确认。
-                    bool needsLegacyChoice = ProfileMigrationNeedsChoice(imported, positions)
-                        && string.Equals(info?.ModVersion, "1.7.2.0", StringComparison.Ordinal);
+                    bool exportedBy172 = info?.ModVersion == "1.7.2.0";
+                    bool needsLegacyChoice = exportedBy172 && ProfileMigrationNeedsChoice(imported, positions);
                     if (needsLegacyChoice)
                     {
                         if (!choice.HasValue)
@@ -843,7 +883,12 @@ namespace JipperKeyViewer.KeyViewer
                         ApplyProfileValueMigrations(imported, positions);
                     }
                     transaction = new PackageImportTransaction(modPath, settingsBytes + infoBytes);
-                    StagePackageResources(archive, transaction, modPath, cancellation);
+                    string bundledFont = StagePackageResources(archive, transaction, modPath, cancellation);
+                    // The 1.7.2 writer bundled just the selected custom font, even for an index-only
+                    // profile. Its numeric index refers to the sender's font list.
+                    if (exportedBy172 && string.IsNullOrWhiteSpace(imported.FontName)
+                        && bundledFont != null)
+                        imported.FontName = "Custom: " + bundledFont;
                     cancellation.ThrowIfCancellationRequested();
                     return new PreparedPackageImport { Data = imported, Info = info, Transaction = transaction, Warnings = warnings };
                 }
@@ -945,6 +990,14 @@ namespace JipperKeyViewer.KeyViewer
                 // 包被拒绝——导入只是失去分辨率适配。
                 return null;
             }
+        }
+
+        private static void ValidatePackageLayout(ProfileData profile)
+        {
+            if (profile.CustomNodes.Count > MaxPackageNodes)
+                throw new InvalidDataException($"Package has {profile.CustomNodes.Count} nodes (limit {MaxPackageNodes})");
+            if (profile.LayerGroups.Count > MaxPackageGroups)
+                throw new InvalidDataException($"Package has {profile.LayerGroups.Count} layer groups (limit {MaxPackageGroups})");
         }
 
         private static void ValidatePackageArchive(ZipArchive archive)
@@ -1130,11 +1183,13 @@ namespace JipperKeyViewer.KeyViewer
         }
 
 
-        private static void StagePackageResources(ZipArchive archive, PackageImportTransaction transaction,
+        private static string StagePackageResources(ZipArchive archive, PackageImportTransaction transaction,
             string modPath, CancellationToken cancellation)
         {
             string assetsDir = Path.Combine(modPath, "CustomImages");
             string fontsDir = Path.Combine(modPath, "CustomFont");
+            string bundledFont = null;
+            int fontCount = 0;
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
                 cancellation.ThrowIfCancellationRequested();
@@ -1143,8 +1198,18 @@ namespace JipperKeyViewer.KeyViewer
                 if (name.StartsWith(PackageAssetsPrefix, StringComparison.OrdinalIgnoreCase))
                     transaction.StageEntry(entry, "assets", assetsDir, PackageAssetsPrefix, cancellation);
                 else if (name.StartsWith(PackageFontsPrefix, StringComparison.OrdinalIgnoreCase))
+                {
                     transaction.StageEntry(entry, "fonts", fontsDir, PackageFontsPrefix, cancellation);
+                    string extension = Path.GetExtension(entry.Name);
+                    if (extension.Equals(".ttf", StringComparison.OrdinalIgnoreCase)
+                        || extension.Equals(".otf", StringComparison.OrdinalIgnoreCase))
+                    {
+                        fontCount++;
+                        bundledFont = Path.GetFileNameWithoutExtension(name.Substring(PackageFontsPrefix.Length));
+                    }
+                }
             }
+            return fontCount == 1 ? bundledFont : null;
         }
 
         /// <summary>Rescale the imported layout from the export-time aspect ratio to the current one.

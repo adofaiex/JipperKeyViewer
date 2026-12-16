@@ -16,7 +16,7 @@ namespace JipperKeyViewer.Loader
         {
             var handler = new UmmHandler(entry);
             Main.Init(handler);
-            return true;
+            return Main.IsActiveLoader(handler);
         }
     }
 

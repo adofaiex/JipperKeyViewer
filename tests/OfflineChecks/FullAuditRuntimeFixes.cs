@@ -28,19 +28,19 @@ internal static partial class Program
             "pressed text changes leave the per-key KPS value untouched");
 
         const string css = "[data-state='inactive'] { --key-bg:#0000ff; --key-border:3px solid #00ffff;"
-            + " --key-radius:10px; --key-text-color:#0000ff; font-size:25px; font-weight:700; transform:scale(0.8); }"
-            + " [data-state='active'] { --key-bg:#00ff00; --key-text-color:#00ff00; }"
+            + " --key-radius:10px; color:#0000ff; font-size:25px; font-weight:700; transform:scale(0.8); }"
+            + " [data-state='active'] { background-color:#00ff00 !important; color:#00ff00 !important; }"
             + " .counter[data-counter-state='inactive'] { --counter-color:#ffff00; font-size:26px; font-weight:700; }"
-            + " .counter[data-counter-state='active'] { --counter-color:#00ffff; }";
+            + " .counter[data-counter-state='active'] { color:#00ffff !important; }";
         var nodes = JArray.Parse("""
             [
-                {"x":0,"y":0,"backgroundColor":"#ff0000","activeBackgroundColor":null,
+                {"x":0,"y":0,"useInlineStyles":true,"backgroundColor":"#ff0000","activeBackgroundColor":null,
                  "fontColor":"rgba(255,0,0,0.5)","fontSize":null,"fontWeight":400,
                  "borderRadius":0,"borderWidth":0,"quartzPressScale":1,
                  "position":{"fontSize":0},
                  "counter":{"fontSize":0,"fontWeight":400,"fill":{"idle":"#ff00ff","active":null}}},
                 {"x":60,"y":0,"backgroundColor":null,"fontColor":"unreadable"},
-                {"x":120,"y":0,"backgroundGradient":{"top":"#ff0000","bottom":"#ffffff"},
+                {"x":120,"y":0,"useInlineStyles":true,"backgroundGradient":{"top":"#ff0000","bottom":"#ffffff"},
                  "noteColor":{"type":"gradient","top":"#ff0000","bottom":"#0000ff"}},
                 {"x":180,"y":0},
                 {"x":240,"y":0},
@@ -64,7 +64,7 @@ internal static partial class Program
         Check(explicitNode.Bg[0] == 1f && explicitNode.BgPressed[1] == 1f
             && explicitNode.TextColor[0] == 1f && explicitNode.TextColor[3] == 0.5f
             && explicitNode.TextColorPressed[1] == 1f && explicitNode.TextOpacity == 1f,
-            "DmNote JSON wins per color and state, while CSS supplies the absent pressed values. "
+            "Inline JSON wins against normal CSS; important rendered colours win in the pressed state. "
             + $"Background={Channels(explicitNode.Bg)}/{Channels(explicitNode.BgPressed)}, "
             + $"text={Channels(explicitNode.TextColor)}/{Channels(explicitNode.TextColorPressed)}, opacity={explicitNode.TextOpacity}");
         Check(explicitNode.BorderThickness == 0f && explicitNode.Outline[3] == 0f && explicitNode.OutlinePressed[3] == 0f
@@ -72,9 +72,9 @@ internal static partial class Program
             && explicitNode.UseCustomPressAnim && explicitNode.PressAnimScale == 1f && explicitNode.FontStyleFlags == 0,
             "explicit zero sizes, normal weight and neutral scale override the theme");
         Check(explicitNode.CountFontSize == 0f && explicitNode.CountFontStyleFlags == 0
-            && explicitNode.CountTextColor[0] == 1f && explicitNode.CountTextColor[2] == 1f
+            && explicitNode.CountTextColor[0] == 1f && explicitNode.CountTextColor[1] == 1f && explicitNode.CountTextColor[2] == 0f
             && explicitNode.CountTextColorPressed[1] == 1f && explicitNode.CountTextColorPressed[2] == 1f,
-            "DmNote counter JSON overrides only supplied counter properties and states");
+            "Inline counter typography and CSS-controlled normal/pressed counter ink remain independent");
         Check(imported[1].Bg[2] == 1f && imported[1].TextColor[2] == 1f && imported[1].FontSize == 25f,
             "null or unreadable JSON properties fall back to the CSS theme");
         Check(imported[2].UseBackgroundGradient && imported[2].BackgroundGradientTop[0] == 1f

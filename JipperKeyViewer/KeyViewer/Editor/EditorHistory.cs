@@ -38,8 +38,9 @@ namespace JipperKeyViewer.KeyViewer.Editor
         internal sealed class CountEdit
         {
             private readonly Dictionary<int, int> before;
-            private readonly int after;
-            private bool deletedNodes;
+            private int after;
+            private enum Operation { ChangeCount, Delete, Create, Invalidated }
+            private Operation operation;
 
             internal CountEdit(Dictionary<int, int> before, int after)
             {
@@ -48,25 +49,46 @@ namespace JipperKeyViewer.KeyViewer.Editor
             }
 
             internal static CountEdit ForDeletedNodes(Dictionary<int, int> counts)
-                => new CountEdit(counts, 0) { deletedNodes = true };
+                => new CountEdit(counts, 0) { operation = Operation.Delete };
+
+            internal static CountEdit ForCreatedNodes(IEnumerable<FmNode> nodes)
+            {
+                var counts = new Dictionary<int, int>();
+                foreach (FmNode node in nodes) counts[node.Id] = node.Count;
+                return new CountEdit(counts, 0) { operation = Operation.Create };
+            }
 
             internal long Bytes => 64L + 32L * before.Count;
 
-            // Redo removes these nodes again. Keep their latest counts, including presses since
-            // the last undo, without adding ids or retaining nodes outside this history entry.
-            internal void CaptureBeforeRedo(List<FmNode> nodes)
+            internal void ResetCounts()
             {
-                if (!deletedNodes || nodes == null) return;
+                if (operation == Operation.ChangeCount)
+                {
+                    // Manual count edits are no longer undoable after a global reset. Their
+                    // zeroed pre-reset values would otherwise erase presses recorded afterward.
+                    operation = Operation.Invalidated;
+                    return;
+                }
+                var ids = new List<int>(before.Keys);
+                foreach (int id in ids) before[id] = 0;
+                after = 0;
+            }
+
+            // Capture live counts immediately before this traversal removes the nodes.
+            internal void CaptureRemoving(List<FmNode> nodes, bool undo)
+            {
+                if (operation != (undo ? Operation.Create : Operation.Delete) || nodes == null) return;
                 foreach (FmNode node in nodes)
                     if (node != null && before.ContainsKey(node.Id)) before[node.Id] = node.Count;
             }
 
             internal void Apply(List<FmNode> nodes, bool undo)
             {
-                if (deletedNodes && !undo) return;
+                if (operation == Operation.Invalidated) return;
+                if (operation == (undo ? Operation.Create : Operation.Delete)) return;
                 foreach (FmNode node in nodes)
                     if (node != null && before.TryGetValue(node.Id, out int prior))
-                        node.Count = undo ? prior : after;
+                        node.Count = undo || operation == Operation.Create ? prior : after;
             }
         }
 
@@ -96,6 +118,12 @@ namespace JipperKeyViewer.KeyViewer.Editor
         internal void Push(string snapshot) => PushEntry(snapshot, null);
 
         internal void PushCountEdit(string snapshot, CountEdit counts) => PushEntry(snapshot, counts);
+
+        internal void ResetCountEdits()
+        {
+            foreach (Entry entry in snapshots) entry.Counts?.ResetCounts();
+            EndNudge();
+        }
 
         private void PushEntry(string snapshot, CountEdit counts)
         {
@@ -200,7 +228,7 @@ namespace JipperKeyViewer.KeyViewer.Editor
         /// <summary>Step forward one entry; mirrors Undo. / 前进一格，与 Undo 对称。</summary>
         internal string RedoWithCounts(string current, List<FmNode> liveNodes)
         {
-            CountsToRedo?.CaptureBeforeRedo(liveNodes);
+            CountsToRedo?.CaptureRemoving(liveNodes, undo: false);
             return Redo(current);
         }
 

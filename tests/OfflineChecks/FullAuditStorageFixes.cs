@@ -310,6 +310,9 @@ internal static partial class Program
         Check(KeyViewer.Settings.Version == 4 && interrupted["DataVersion"]!.Value<int>() == 6
             && NearStorageAuditValue(interrupted["FullKpsPosition"]!["y"]!.Value<float>(), defaults.FullKpsPosition.y),
             "failed v4-to-v5 metadata write leaves the newly materialized panel defaults stamped current");
+        // The failed startup instance remains write-protected until the next launch.
+        viewer = NewStorageAuditViewer();
+        load = Method(type, "LoadProfileFromMeta").CreateDelegate<Action>(viewer);
         load();
         Check(KeyViewer.Settings.Data.Count[0] == 41 && KeyViewer.Settings.Data.FullKpsPosition.y == defaults.FullKpsPosition.y
             && KeyViewer.Settings.Data.FullTotalPosition.y == defaults.FullTotalPosition.y,

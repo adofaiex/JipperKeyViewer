@@ -613,10 +613,13 @@ namespace JipperKeyViewer.KeyViewer
         {
             lastTotal = -1;
             Settings.Data.TotalCount = 0;
+            Settings.Data.FixedUnslottedCountAtLimit = null;
+            Settings.Data.FixedLayoutTotalBeforeCustom = IsCustomLayout ? 0 : (int?)null;
             for (int i = 0; i < Settings.Data.Count.Length; i++)
                 Settings.Data.Count[i] = 0;
             foreach (FmNode node in Settings.Data.CustomNodes)
                 if (node != null) node.Count = 0;
+            ResetEditorHistoryCounts();
             if (IsCustomLayout) RecalculateCustomTotalCount();
             ClearKpsTimers();
             if (Keys != null)
@@ -1212,15 +1215,7 @@ namespace JipperKeyViewer.KeyViewer
                     bool newPerKeyKps = GUILayout.Toggle(Settings.Data.EnablePerKeyKps, I18n.Tr("per_key_kps"));
                     if (newPerKeyKps != Settings.Data.EnablePerKeyKps)
                     {
-                        Settings.Data.EnablePerKeyKps = newPerKeyKps;
-                        RefreshAllCountDisplay();
-                        // Clear the change-detection cache: with stale lastPerKeyKps values, a quick
-                        // off→on toggle within 1s kept showing the old count (equal kps skipped the
-                        // SetText) until the queues drained. / 清变化检测缓存:lastPerKeyKps 残留
-                        // 时,1 秒内快速关→开会一直显示旧计数(相等的 kps 跳过 SetText)直到队列排空。
-                        if (lastPerKeyKps != null)
-                            for (int i = 0; i < lastPerKeyKps.Length; i++)
-                                lastPerKeyKps[i] = 0;
+                        SetPerKeyKpsMode(newPerKeyKps, Stopwatch?.ElapsedMilliseconds ?? 0L);
                         SaveSettingsFromGui();
                     }
                 }
