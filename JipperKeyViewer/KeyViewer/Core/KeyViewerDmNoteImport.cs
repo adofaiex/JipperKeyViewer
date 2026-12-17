@@ -355,7 +355,12 @@ namespace JipperKeyViewer.KeyViewer
             {
                 string embedded = ReadString(root["customCSS"] as JObject, null, "content", "");
                 content = DmNoteCss.LoadCompanionCss(presetPath, embedded, out result.CssSource);
-                if (result.CssSource == "ambiguous" || result.CssSource == "unreadable")
+                if (result.CssSource.StartsWith("oversized companion", StringComparison.Ordinal))
+                {
+                    result.Warnings.Add("DmNote companion CSS exceeded the 1 Mi-character limit and was ignored");
+                    result.CssSource = "embedded";
+                }
+                else if (result.CssSource == "ambiguous" || result.CssSource == "unreadable")
                 {
                     if (result.CssSource == "ambiguous") result.Warnings.Add(I18n.Tr("dmnote_css_ambiguous"));
                     else result.Warnings.Add(I18n.Tr("dmnote_css_unreadable"));

@@ -399,6 +399,7 @@ namespace JipperKeyViewer.KeyViewer
         /// <summary>Reused across EnsureCustomNodes calls so the id-uniqueness pass allocates
         /// nothing. / 跨 EnsureCustomNodes 调用复用，使 id 唯一性检查零分配。</summary>
         private static readonly HashSet<int> seenNodeIds = new HashSet<int>();
+        private static readonly HashSet<int> reservedNodeIds = new HashSet<int>();
 
         private static void EnsureCustomNodes()
         {
@@ -408,6 +409,12 @@ namespace JipperKeyViewer.KeyViewer
                 Settings.Data.CustomNodes = nodes = new List<FmNode>();
             }
             seenNodeIds.Clear();
+            reservedNodeIds.Clear();
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                FmNode existing = nodes[i];
+                if (existing != null && existing.Id > 0) reservedNodeIds.Add(existing.Id);
+            }
             for (int i = nodes.Count - 1; i >= 0; i--)
             {
                 FmNode node = nodes[i];
@@ -416,7 +423,6 @@ namespace JipperKeyViewer.KeyViewer
                     nodes.RemoveAt(i);
                     continue;
                 }
-                if (node.Id <= 0) node.Id = Settings.Data.CustomNodeNextId++;
                 // A hand-edited profile — or a merge of two documents — can carry the same Id twice.
                 // Ids are the identity used by the editor's selection remapping, by undo's live-count
                 // re-application, and by the capture state, so a duplicate silently made one of the
@@ -425,8 +431,13 @@ namespace JipperKeyViewer.KeyViewer
                 // 手改的配置——或两份文档合并——可能带重复 Id。而 Id 是编辑器选区重映射、撤销时
                 // 实时计数回填与捕获状态共同使用的身份键，重复会让其中一个无法按 id 选中、并拿到
                 // 另一个的按压计数。保留首个，后到的重新打戳。
-                if (!seenNodeIds.Add(node.Id)) node.Id = Settings.Data.CustomNodeNextId++;
-                if (node.Id >= Settings.Data.CustomNodeNextId) Settings.Data.CustomNodeNextId = node.Id + 1;
+                if (node.Id <= 0 || !seenNodeIds.Add(node.Id))
+                {
+                    node.Id = AllocateUniqueCustomNodeId();
+                    seenNodeIds.Add(node.Id);
+                }
+                if (node.Id >= Settings.Data.CustomNodeNextId)
+                    Settings.Data.CustomNodeNextId = node.Id == int.MaxValue ? int.MaxValue : node.Id + 1;
                 // A legacy profile can reach here without SyncArraysFromLists (e.g. a package
                 // export/import path); restore non-zero field defaults before clamping would
                 // otherwise turn LabelScale=0 into 0.5 and leave TextOpacity=0 invisible.
@@ -777,6 +788,17 @@ namespace JipperKeyViewer.KeyViewer
                 if (!group.KeepWhenEmpty && !keyLikeByGroup.ContainsKey(group.Id) && !imagesByGroup.ContainsKey(group.Id))
                     groups.RemoveAt(i);
             }
+        }
+
+        private static int AllocateUniqueCustomNodeId()
+        {
+            int candidate = Math.Max(1, Settings.Data.CustomNodeNextId);
+            while (reservedNodeIds.Contains(candidate) || seenNodeIds.Contains(candidate))
+                candidate = candidate == int.MaxValue ? 1 : candidate + 1;
+
+            reservedNodeIds.Add(candidate);
+            Settings.Data.CustomNodeNextId = candidate == int.MaxValue ? int.MaxValue : candidate + 1;
+            return candidate;
         }
 
         /// <summary>Key-like node count within ONE group ("" = ungrouped bucket). /

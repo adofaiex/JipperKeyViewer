@@ -1,5 +1,6 @@
 ## Unreleased
 
+- FreeMake now reserves existing node IDs before assigning replacements. DmNote stylesheet input, selector expansion and warning volume are bounded, and descendant selectors with multiple ordinary classes are skipped when their relationship cannot be represented.
 - Profile switches save an active document if its file disappears while the list is open, and save it before reloading after the file returns. Profile-save and metadata-save failures keep separate warning state. Count-history entries from before a global reset no longer undo later presses. DmNote transparency disables separately drawn key glow while retaining and positioning outside counters by their alignment and gap. CSS marker values and state comparisons now follow the rendered attributes, and .Counter stays distinct from the reserved .counter class.
 - DmNote CSS now rejects contradictory repeated data-counter-state constraints and skips selectors whose parent-key state conflicts with their counter state, instead of applying them to the wrong counter state.
 - Batch migrations refresh each rewritten inactive profile's sidecar fingerprint after writing the migrated document.

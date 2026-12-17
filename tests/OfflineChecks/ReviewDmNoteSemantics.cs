@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using JipperKeyViewer.KeyViewer;
 using JipperKeyViewer.KeyViewer.Settings;
@@ -11,6 +12,7 @@ internal static partial class Program
         using var sandbox = new StorageAuditWorkspace();
         ReviewDmCounterInk(sandbox);
         ReviewDmSelectorExclusions(sandbox);
+        ReviewDmCompanionCssLimit(sandbox);
         ReviewDmBackQuote(sandbox);
         ReviewDmFallbackPages(sandbox);
         ClaudeAuditDmNoteImportFixes(sandbox);
@@ -110,6 +112,73 @@ internal static partial class Program
             && result.Nodes[2].BgPressed.SequenceEqual(new[] { 0f, 1f, 0f, 1f }),
             "an exclusion inside :is fails closed on that branch without losing the supported alternative or :where");
         Check(result.Message.Contains(":not(.plain)"), "the import summary identifies the skipped exclusion");
+
+        var descendant = ReviewDmImport(sandbox, "DescendantClasses", JObject.Parse("""
+            {"keys":{"play":["A","B"]},"keyPositions":{"play":[
+                {"x":0,"y":0,"className":"blue"},{"x":60,"y":0,"className":"special"}]}}
+            """), """
+            .blue .special[data-state="inactive"] { --key-bg:#f00; }
+            [data-key-element] { --key-bg:#00f; }
+            """);
+        Check(descendant.Ok && descendant.Nodes.All(n => n.Bg.SequenceEqual(new[] { 0f, 0f, 1f, 1f }))
+            && descendant.Message.Contains("descendant class selector ignored"),
+            "a descendant selector with separate class tokens is dropped instead of styling either class by itself");
+
+        string expandingSelector = "[data-key-element]"
+            + string.Concat(Enumerable.Repeat(":is(.a,.b,.c,.d,.e,.f)", 6));
+        var boundedExpansion = ReviewDmImport(sandbox, "CssExpansionBudget", JObject.Parse("""
+            {"keys":{"play":["A"]},"keyPositions":{"play":[{"x":0,"y":0}]}}
+            """), expandingSelector + " { --key-bg:#f00; }");
+        Check(boundedExpansion.Ok && !boundedExpansion.Nodes[0].Bg.SequenceEqual(new[] { 1f, 0f, 0f, 1f })
+            && boundedExpansion.Message.Contains("selector expansion limit exceeded")
+            && boundedExpansion.Message.Length < 4096,
+            "the normal importer skips exponential selector expansion with a bounded warning");
+    }
+
+    private static void ReviewDmCompanionCssLimit(StorageAuditWorkspace sandbox)
+    {
+        Type cssType = typeof(KeyViewer).Assembly.GetType("JipperKeyViewer.KeyViewer.DmNoteCss", true)!;
+        int maximumCharacters = (int)cssType.GetField("MaxStylesheetCharacters", Hidden)!.GetRawConstantValue()!;
+        string presetPath = Path.Combine(sandbox.CreateCase("OversizedCss"), "Preset.json");
+        File.WriteAllText(presetPath, "{}");
+        using (var companion = new FileStream(Path.ChangeExtension(presetPath, ".css"), FileMode.CreateNew,
+                   FileAccess.Write, FileShare.None))
+            companion.SetLength(maximumCharacters + 1L);
+
+        const string embedded = "[data-key-element] { --key-bg:#00f; }";
+        object?[] args = { presetPath, embedded, null };
+        string selected = (string)cssType.GetMethod("LoadCompanionCss", BindingFlags.Public | BindingFlags.Static)!
+            .Invoke(null, args)!;
+        Check(selected == embedded && ((string)args[2]!).StartsWith("oversized companion", StringComparison.Ordinal),
+            "an oversized companion stylesheet is bounded during reading and falls back to embedded CSS");
+
+        object oversizedTheme = cssType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!
+            .Invoke(null, new object[] { new string(' ', maximumCharacters + 1) })!;
+        var oversizedWarnings = (System.Collections.ICollection)oversizedTheme.GetType()
+            .GetField("Warnings")!.GetValue(oversizedTheme)!;
+        Check(oversizedWarnings.Count == 1 && ((System.Collections.IEnumerable)oversizedWarnings)
+            .Cast<string>().Single().Contains("1 Mi-character limit"),
+            "inline stylesheets above the input limit are rejected before parsing");
+
+        var rules = new System.Text.StringBuilder();
+        for (int i = 0; i < 4097; i++) rules.Append("[data-key-element] { --key-bg:#f00; }");
+        object selectorTheme = cssType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!
+            .Invoke(null, new object[] { rules.ToString() })!;
+        var selectorWarnings = (System.Collections.ICollection)selectorTheme.GetType()
+            .GetField("Warnings")!.GetValue(selectorTheme)!;
+        Check(selectorWarnings.Count == 1 && ((System.Collections.IEnumerable)selectorWarnings)
+            .Cast<string>().Single().Contains("stylesheet selector budget exceeded"),
+            "stylesheet-wide selector work stops at its total budget");
+
+        var warningRules = new System.Text.StringBuilder();
+        for (int i = 0; i < 200; i++) warningRules.Append("@unsupported { }");
+        object warningTheme = cssType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!
+            .Invoke(null, new object[] { warningRules.ToString() })!;
+        var cappedWarnings = (System.Collections.ICollection)warningTheme.GetType()
+            .GetField("Warnings")!.GetValue(warningTheme)!;
+        Check(cappedWarnings.Count == 129 && ((System.Collections.IEnumerable)cappedWarnings)
+            .Cast<string>().Last().Contains("additional stylesheet warnings suppressed"),
+            "stylesheet diagnostics stop growing after the warning cap");
     }
 
     private static void ReviewDmBackQuote(StorageAuditWorkspace sandbox)

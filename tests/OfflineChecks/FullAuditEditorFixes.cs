@@ -12,6 +12,7 @@ internal static partial class Program
         {
             FullAuditGroupDeletion();
             FullAuditCanvasWipe();
+            FullAuditNodeIdentity();
             FullAuditArrayCounts();
             FullAuditGlobalCountReset();
         }
@@ -153,6 +154,33 @@ internal static partial class Program
         Check(!(bool)canUndo.GetValue(history)! && profile.TotalCount == 41
             && (long)historyBytes.GetValue(history)! <= limit,
             "the wipe count record evicts the oldest entry at the byte limit and retains undo of the wipe");
+    }
+
+    private static void FullAuditNodeIdentity()
+    {
+        Type type = typeof(KeyViewer);
+        var profile = new ProfileData
+        {
+            CustomNodeNextId = 1,
+            CustomNodes = new List<FmNode>
+            {
+                new() { Id = 2, Count = 10 },
+                new() { Id = 1, Count = 20 },
+                new() { Id = 1, Count = 30 },
+            },
+        };
+        KeyViewer viewer = NewFullAuditEditorViewer(profile);
+        Method(type, "EnsureCustomNodes").Invoke(null, null);
+        Check(profile.CustomNodes.Select(node => node.Id).Distinct().Count() == profile.CustomNodes.Count,
+            "normalization reserves existing ids before assigning replacements");
+
+        Method(type, "SeedEditorHistoryBaseline").Invoke(viewer, null);
+        profile.CustomNodes[0].X += 10f;
+        Method(type, "PushEditorHistory").Invoke(viewer, new object[] { false });
+        Method(type, "EditorUndo").Invoke(viewer, null);
+        Check(profile.CustomNodes.Select(node => node.Id).Distinct().Count() == profile.CustomNodes.Count
+            && profile.CustomNodes.Select(node => node.Count).SequenceEqual(new[] { 10, 20, 30 }),
+            "undo preserves each live counter when the source document has duplicate ids and a stale next-id cursor");
     }
 
     private static void FullAuditArrayCounts()
