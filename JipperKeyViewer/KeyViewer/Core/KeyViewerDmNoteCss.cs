@@ -164,16 +164,29 @@ namespace JipperKeyViewer.KeyViewer
 
     internal static class DmNoteCss
     {
+        internal const int MaxStylesheetCharacters = 1024 * 1024;
+        private const int MaxExpandedSelectorsPerRule = 256;
+        private const int MaxExpandedSelectorsPerStylesheet = 4096;
+        private const int MaxWarnings = 128;
+
         /// <summary>Parse a stylesheet. Never throws — a broken theme must degrade the import,
         /// not fail it. 解析样式表。绝不抛出：坏主题应降级导入而非使其失败。</summary>
         public static DmNoteCssTheme Parse(string css)
         {
             var theme = new DmNoteCssTheme();
+            if (string.IsNullOrEmpty(css)) return theme;
+            if (css.Length > MaxStylesheetCharacters)
+            {
+                AddWarning(theme, "css: stylesheet exceeds the 1 Mi-character limit and was ignored");
+                return theme;
+            }
             if (string.IsNullOrWhiteSpace(css)) return theme;
             try
             {
                 int order = 0;
-                foreach (string block in SplitBlocks(StripComments(css), theme)) ParseBlock(block, theme, ref order);
+                int remainingSelectorBudget = MaxExpandedSelectorsPerStylesheet;
+                foreach (string block in SplitBlocks(StripComments(css), theme))
+                    if (ParseBlock(block, theme, ref order, ref remainingSelectorBudget)) break;
                 // Class scopes count too: `DmNoteCssMapping.Apply` returns early when this is false,
                 // so a sheet built ONLY from class rules (`.clear { --logo-color: … }`) used to be
                 // accepted by the parser and then silently apply NOTHING. A rule can legitimately
@@ -190,9 +203,20 @@ namespace JipperKeyViewer.KeyViewer
             }
             catch (Exception e)
             {
-                theme.Warnings.Add("css parse failed: " + e.Message);
+                AddWarning(theme, "css parse failed: " + e.Message);
             }
             return theme;
+        }
+
+        private static void AddWarning(DmNoteCssTheme theme, string warning)
+        {
+            if (theme.Warnings.Count < MaxWarnings)
+            {
+                theme.Warnings.Add(warning);
+                return;
+            }
+            if (theme.Warnings.Count == MaxWarnings)
+                theme.Warnings.Add("css: additional stylesheet warnings suppressed");
         }
 
         // ---------- lexing / 词法 ----------
@@ -249,17 +273,17 @@ namespace JipperKeyViewer.KeyViewer
                         else if (css[j] == '}') depth--;
                         if (depth > 0) j++;
                     }
-                    if (depth != 0) { theme.Warnings.Add("css: unbalanced braces"); break; }
+                    if (depth != 0) { AddWarning(theme, "css: unbalanced braces"); break; }
                     string sel = selector.ToString().Trim();
                     string body = css.Substring(i + 1, j - i - 1);
                     if (sel.StartsWith("@"))
                     {
                         if (sel.StartsWith("@keyframes", StringComparison.OrdinalIgnoreCase))
-                            theme.Warnings.Add("css: @keyframes not animated");
+                            AddWarning(theme, "css: @keyframes not animated");
                         else if (sel.StartsWith("@media", StringComparison.OrdinalIgnoreCase)
                               || sel.StartsWith("@supports", StringComparison.OrdinalIgnoreCase))
-                            theme.Warnings.Add("css: conditional rule dropped (media/supports not evaluated)");
-                        else theme.Warnings.Add("css: at-rule ignored (" + sel.Split(' ')[0] + ")");
+                            AddWarning(theme, "css: conditional rule dropped (media/supports not evaluated)");
+                        else AddWarning(theme, "css: at-rule ignored (" + sel.Split(' ')[0] + ")");
                     }
                     else results.Add(sel + "{" + body + "}");
                     selector.Clear();
@@ -273,31 +297,46 @@ namespace JipperKeyViewer.KeyViewer
             return results;
         }
 
-        private static void ParseBlock(string block, DmNoteCssTheme theme, ref int order)
+        private static bool ParseBlock(string block, DmNoteCssTheme theme, ref int order,
+            ref int remainingSelectorBudget)
         {
             int brace = block.IndexOf('{');
-            if (brace < 0) return;
+            if (brace < 0) return false;
             string selectorList = block.Substring(0, brace).Trim();
             string body = block.Substring(brace + 1, block.Length - brace - 2);
             var decls = ParseDeclarations(body, ref order);
-            if (decls.Count == 0) return;
+            if (decls.Count == 0) return false;
             foreach (string property in decls.Keys)
             {
                 string key = property.ToLowerInvariant();
                 if (key == "backdrop-filter" || key == "-webkit-backdrop-filter" || key == "letter-spacing"
                     || key == "animation" || key.StartsWith("animation-", StringComparison.Ordinal)
                     || key == "transition" || key.StartsWith("transition-", StringComparison.Ordinal))
-                    theme.Warnings.Add(string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_unsupported"), key));
+                    AddWarning(theme, string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_unsupported"), key));
             }
+            var expandedSelectors = new List<(string Selector, (int Ids, int Classes, int Types) Specificity)>();
             foreach (string selector in SplitTopLevel(selectorList, ','))
             {
                 var specificity = SelectorSpecificity(selector);
-                foreach (string sel in ExpandSelectorList(selector))
+                if (!TryExpandSelectorList(selector, out List<string> selectors))
                 {
-                    var rule = new DmNoteCssRule { Decls = decls, Specificity = specificity };
-                    if (DescribeSelector(sel, rule, theme)) Apply(rule, theme);
+                    AddWarning(theme, "css: selector expansion limit exceeded; selector ignored");
+                    continue;
                 }
+                if (selectors.Count > remainingSelectorBudget - expandedSelectors.Count)
+                {
+                    AddWarning(theme, "css: stylesheet selector budget exceeded; remaining rules ignored");
+                    return true;
+                }
+                foreach (string sel in selectors) expandedSelectors.Add((sel, specificity));
             }
+            foreach (var selector in expandedSelectors)
+            {
+                var rule = new DmNoteCssRule { Decls = decls, Specificity = selector.Specificity };
+                if (DescribeSelector(selector.Selector, rule, theme)) Apply(rule, theme);
+            }
+            remainingSelectorBudget -= expandedSelectors.Count;
+            return false;
         }
 
         private static Dictionary<string, DmNoteCssDeclaration> ParseDeclarations(string body, ref int order)
@@ -393,10 +432,23 @@ namespace JipperKeyViewer.KeyViewer
 
         /// <summary>Flatten a selector list, expanding :where()/:is() into their alternatives.
         /// 展开选择器列表，把 :where()/:is() 拆成各自的分支。</summary>
-        private static List<string> ExpandSelectorList(string list)
+        private static bool TryExpandSelectorList(string list, out List<string> expandedSelectors)
         {
+            if (HasTooManySelectorSeparators(list))
+            {
+                expandedSelectors = null;
+                return false;
+            }
             var current = new List<string>();
-            foreach (string part in SplitTopLevel(list, ',')) current.Add(part.Trim());
+            foreach (string part in SplitTopLevel(list, ','))
+            {
+                if (current.Count == MaxExpandedSelectorsPerRule)
+                {
+                    expandedSelectors = null;
+                    return false;
+                }
+                current.Add(part.Trim());
+            }
 
             // Expand positive alternatives only. Leave :not() attached to its branch so the
             // matcher cannot mistake an exclusion for an unconditional rule.
@@ -420,18 +472,41 @@ namespace JipperKeyViewer.KeyViewer
                         if (fn != "is" && fn != "where") { open = sel.IndexOf(':', close); continue; }
                         var alts = new List<string>();
                         foreach (string a in SplitTopLevel(args, ',')) alts.Add(a.Trim());
+                        if (alts.Count > MaxExpandedSelectorsPerRule - next.Count)
+                        {
+                            expandedSelectors = null;
+                            return false;
+                        }
                         expanded = true;
                         foreach (string a in alts)
                             next.Add(sel.Substring(0, open) + a + sel.Substring(close + 1));
                         break;
                     }
-                    if (!expanded) next.Add(sel);
+                    if (!expanded)
+                    {
+                        if (next.Count == MaxExpandedSelectorsPerRule)
+                        {
+                            expandedSelectors = null;
+                            return false;
+                        }
+                        next.Add(sel);
+                    }
                     changed |= expanded;
                 }
                 current = next;
                 if (!changed) break;
             }
-            return current;
+            expandedSelectors = current;
+            return true;
+        }
+
+        private static bool HasTooManySelectorSeparators(string selector)
+        {
+            int separators = 0;
+            for (int i = 0; i < selector.Length; i++)
+                if (selector[i] == ',' && ++separators >= MaxExpandedSelectorsPerRule)
+                    return true;
+            return false;
         }
 
         private static int MatchParen(string s, int open)
@@ -454,11 +529,12 @@ namespace JipperKeyViewer.KeyViewer
             if (sel.Length == 0) return false;
             if (sel.IndexOf(":not(", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                theme.Warnings.Add(string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_negation"), sel));
+                AddWarning(theme, string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_negation"), sel));
                 return false;
             }
             if (sel.IndexOf(">", StringComparison.Ordinal) >= 0) return false;
 
+            int nonCounterClassTokens = 0;
             foreach (string token in SplitSelectorTokens(sel))
             {
                 string t = token;
@@ -506,7 +582,7 @@ namespace JipperKeyViewer.KeyViewer
                     {
                         if (attrValue != null && !string.Equals(attrValue, "true", StringComparison.Ordinal))
                         {
-                            theme.Warnings.Add(string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_selector_unsupported"), sel));
+                            AddWarning(theme, string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_selector_unsupported"), sel));
                             return false;
                         }
                         rule.KeyElement = true;
@@ -515,7 +591,7 @@ namespace JipperKeyViewer.KeyViewer
                     {
                         if (attrValue != null && attrValue.Length != 0)
                         {
-                            theme.Warnings.Add(string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_selector_unsupported"), sel));
+                            AddWarning(theme, string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_selector_unsupported"), sel));
                             return false;
                         }
                         rule.Label = true;
@@ -542,7 +618,7 @@ namespace JipperKeyViewer.KeyViewer
                         rule.Emphasis = attrValue;
                     else
                     {
-                        theme.Warnings.Add(string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_selector_unsupported"), sel));
+                        AddWarning(theme, string.Format(JipperKeyViewer.KeyViewer.Util.I18n.Tr("dmnote_css_selector_unsupported"), sel));
                         return false;
                     }
                 }
@@ -567,7 +643,13 @@ namespace JipperKeyViewer.KeyViewer
                 foreach (string cls in ExtractClasses(t)) tokenClasses.Add(cls);
                 if (tokenClasses.Count > 1)
                 {
-                    theme.Warnings.Add("css: compound class selector ignored (" + t.Trim() + ")");
+                    AddWarning(theme, "css: compound class selector ignored (" + t.Trim() + ")");
+                    return false;
+                }
+                if (tokenClasses.Exists(cls => !cls.Equals("counter", StringComparison.Ordinal))
+                    && ++nonCounterClassTokens > 1)
+                {
+                    AddWarning(theme, "css: descendant class selector ignored (" + sel + ")");
                     return false;
                 }
                 foreach (string cls in tokenClasses) rule.Classes.Add(cls);
@@ -1082,7 +1164,7 @@ namespace JipperKeyViewer.KeyViewer
                 string sameName = Path.Combine(dir, Path.GetFileNameWithoutExtension(presetPath) + ".css");
                 if (File.Exists(sameName))
                 {
-                    string css = File.ReadAllText(sameName);
+                    string css = ReadCompanionCssFile(sameName);
                     source = "sibling: " + Path.GetFileName(sameName);
                     return css;
                 }
@@ -1099,14 +1181,36 @@ namespace JipperKeyViewer.KeyViewer
                 }
                 if (others.Count == 1)
                 {
-                    string css = File.ReadAllText(others[0]);
+                    string css = ReadCompanionCssFile(others[0]);
                     source = "folder: " + Path.GetFileName(others[0]);
                     return css;
                 }
                 if (others.Count > 1) source = "ambiguous";
             }
+            catch (InvalidDataException)
+            {
+                source = "oversized companion ignored; embedded fallback";
+            }
             catch (Exception) { source = "unreadable"; }
             return embedded;
+        }
+
+        private static string ReadCompanionCssFile(string path)
+        {
+            using (var reader = new StreamReader(path, Encoding.UTF8, true))
+            {
+                var contents = new StringBuilder();
+                var buffer = new char[8192];
+                while (true)
+                {
+                    int remaining = MaxStylesheetCharacters + 1 - contents.Length;
+                    int read = reader.Read(buffer, 0, Math.Min(buffer.Length, remaining));
+                    if (read == 0) return contents.ToString();
+                    contents.Append(buffer, 0, read);
+                    if (contents.Length > MaxStylesheetCharacters)
+                        throw new InvalidDataException("DmNote companion CSS exceeds the 1 Mi-character limit");
+                }
+            }
         }
     }
 }
