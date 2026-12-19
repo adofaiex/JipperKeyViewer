@@ -83,17 +83,17 @@ internal static partial class Program
         var system = new RainSystem(new KeyViewerSettings { Data = data });
         Method(typeof(RainSystem), "SyncCachedSpeeds").Invoke(system, null);
         var place = Method(typeof(RainSystem), "UpdateRectAndTrail")
-            .CreateDelegate<Action<RawRain, Key, int, Vector2, float, float>>(system);
+            .CreateDelegate<Action<RawRain, Key, Vector2, float, float>>(system);
         Key key = (Key)RuntimeHelpers.GetUninitializedObject(typeof(Key));
         key.keySize = new Vector2(50, 50);
         RawRain ghost = new(0) { isGhost = true, growing = true, startY = 80, NodeWidth = 1000, NodeHeight = 100 };
         ghost.UpdateLocation(true, 1, 100, 100);
-        place(ghost, key, 0, Vector2.zero, 100, 1);
+        place(ghost, key, Vector2.zero, 100, 1);
         Rect full = ghost.rect;
         Check(full.yMin == 107 && full.yMax == 127 && ghost.dNear == 0 && ghost.dFar == 20,
             "a ghost starting 80px into a 100px track measures its displayed endpoints from its own entrance");
         ghost.UpdateLocation(true, 1, 100, 10000);
-        place(ghost, key, 0, Vector2.zero, 100, 1);
+        place(ghost, key, Vector2.zero, 100, 1);
         Check(ghost.rect == full && ghost.dNear == 0 && ghost.dFar == 20,
             "saturated ghost motion keeps the same fade distances on the same pixels");
 
@@ -107,10 +107,10 @@ internal static partial class Program
         var live = (List<RawRain>)typeof(RainSystem).GetField("ghostBudgetDrops", Hidden)!.GetValue(system)!;
         ghost = new RawRain(0) { isGhost = true, growing = true, NodeWidth = 1000, NodeHeight = 100 };
         ghost.UpdateLocation(true, 1, 100, 100);
-        place(ghost, key, 0, Vector2.zero, 100, 1);
+        place(ghost, key, Vector2.zero, 100, 1);
         int originalCost = cost(ghost, null);
         ghost.UpdateLocation(true, 1, 100, 10000);
-        place(ghost, key, 0, Vector2.zero, 100, 1);
+        place(ghost, key, Vector2.zero, 100, 1);
         for (int i = 0; i < 6; i++) live.Add(ghost);
         Check(ghost.rect.height == 100 && cost(ghost, null) == originalCost && admit(ghost, null, null),
             "six saturated tiled ghosts keep bounded visible costs and admit the seventh after another ten seconds");
@@ -132,21 +132,21 @@ internal static partial class Program
             var rain = new RawRain(0) { direction = direction, growing = true, NodeWidth = 20,
                 HasTrackBase = true, TrackBaseY = -223, StartOffsetY = 0 };
             rain.UpdateLocation(true, 1, 500, 50);
-            place(rain, key, 0, Vector2.zero, 500, .8f);
+            place(rain, key, Vector2.zero, 500, .8f);
             float NearEdge(Rect r) => direction switch { 0 => r.yMin, 1 => r.yMax, 2 => r.xMax, _ => r.xMin };
             float anchored = NearEdge(rain.rect);
             float face = direction switch { 0 => 21.6f, 1 => -21.6f, 2 => 5f, _ => 45f };
             Check(Math.Abs(anchored - face) < .001f,
                 $"growth starts on the press-scaled key face, direction={direction}");
             rain.UpdateLocation(true, 1, 500, 50);
-            place(rain, key, 0, Vector2.zero, 500, .8f);
+            place(rain, key, Vector2.zero, 500, .8f);
             Check(Math.Abs(anchored - NearEdge(rain.rect)) < .001f,
                 $"scaled growing drop stays attached to the same face throughout, direction={direction}");
             if (direction >= 2)
             {
                 float centre = rain.rect.center.y;
                 rain.StartOffsetY = 60;
-                place(rain, key, 0, Vector2.zero, 500, .8f);
+                place(rain, key, Vector2.zero, 500, .8f);
                 Check(Math.Abs(rain.rect.center.y - centre - 48) < .001f,
                     $"horizontal rain honors Y offset under the same press scale, direction={direction}");
             }

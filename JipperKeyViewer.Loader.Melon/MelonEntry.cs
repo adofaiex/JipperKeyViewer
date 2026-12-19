@@ -14,8 +14,6 @@ namespace JipperKeyViewer.LoaderMelon
         private MelonHandler _handler;
         private bool _initialized;
         private bool _settingsWindowVisible;
-        private Rect _settingsRect;
-        private Vector2 _settingsScroll;
 
         private MelonPreferences_Entry<string> _hotkeyEntry;
         private bool _capturingHotkey;
@@ -213,24 +211,7 @@ namespace JipperKeyViewer.LoaderMelon
         public override void OnGUI()
         {
             if (!_settingsWindowVisible || !Main.IsActiveLoader(_handler)) return;
-
-            // Clamp window to current screen resolution / 根据当前分辨率更新窗口
-            _settingsRect.width = Mathf.Min(_settingsRect.width, Screen.width);
-            _settingsRect.height = Mathf.Min(_settingsRect.height, Screen.height);
-            _settingsRect.x = Mathf.Clamp(_settingsRect.x, 0, Screen.width - _settingsRect.width);
-            _settingsRect.y = Mathf.Clamp(_settingsRect.y, 0, Screen.height - _settingsRect.height);
-
-            _settingsRect = GUILayout.Window(999, _settingsRect, DrawSettingsWindow,
-                "Jipper Key Viewer - Settings");
-        }
-
-        private void DrawSettingsWindow(int id)
-        {
-            _settingsScroll = GUILayout.BeginScrollView(_settingsScroll);
-            var kv = KeyViewer.KeyViewer.instance;
-            if (kv != null) kv.DrawSettingsWindow();
-            GUILayout.EndScrollView();
-            GUI.DragWindow(new Rect(0, 0, 10000, 20));
+            KeyViewer.KeyViewer.instance?.DrawSettingsWindow();
         }
 
         public override void OnApplicationQuit()
@@ -243,11 +224,7 @@ namespace JipperKeyViewer.LoaderMelon
         private void ToggleSettings()
         {
             _settingsWindowVisible = !_settingsWindowVisible;
-            if (_settingsWindowVisible)
-                _settingsRect = new Rect(
-                    Screen.width * 0.05f, Screen.height * 0.05f,
-                    Screen.width * 0.9f,  Screen.height * 0.85f);
-            else
+            if (!_settingsWindowVisible)
             {
                 // UMM saves on window close via OnSaveGUI/OnHideGUI; Melon's equivalents are no-op
                 // events, so persist directly on hide — several sliders rely on close-time saving.

@@ -216,6 +216,8 @@ internal static partial class Program
         ClaudeAuditEditorFixes();
         MasterReviewEditorFixes();
         EditorReviewRegressions();
+        EditorMouseGestureRegressions();
+        SettingsShellRegressions();
         Type type = typeof(KeyViewer).Assembly.GetType("JipperKeyViewer.KeyViewer.Editor.EditorHistory", throwOnError: true)!;
         object history = Activator.CreateInstance(type, nonPublic: true)!;
         var push = Method(type, "Push").CreateDelegate<Action<string>>(history);
@@ -622,8 +624,9 @@ internal static partial class Program
         using (var output = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
         using (var writer = new StreamWriter(output.CreateEntry("profile.json").Open())) writer.Write(json);
         using var archive = new ZipArchive(buffer, ZipArchiveMode.Read);
-        var read = Method(typeof(KeyViewer), "ReadPackageEntryText").CreateDelegate<Func<ZipArchiveEntry, long, string>>();
-        Check(read(archive.GetEntry("profile.json")!, 1024 * 1024) == json, "bounded ZIP profile reader round-trips a synthetic profile");
+        var read = Method(typeof(KeyViewer), "ReadPackageEntryTextCore");
+        Check((string)read.Invoke(null, new object[] { archive.GetEntry("profile.json")!, 1024L * 1024, CancellationToken.None, 0L })! == json,
+            "bounded ZIP profile reader round-trips a synthetic profile");
         var write = Method(typeof(KeyViewer), "WriteAllTextSafe").CreateDelegate<Action<string, string>>();
         var resolve = Method(typeof(KeyViewer), "GetSafePackageTargetPath").CreateDelegate<Func<string, string, string>>();
         var dir = Directory.CreateTempSubdirectory("jkv-offline-");

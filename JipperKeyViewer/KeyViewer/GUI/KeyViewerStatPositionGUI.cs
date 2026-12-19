@@ -8,7 +8,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawStatTextPositionSection()
         {
             GUILayout.BeginVertical("box");
-            bool enabled = GUILayout.Toggle(Settings.Data.IndependentStatTextPositions,
+            bool enabled = KeyViewerUiTheme.Switch(Settings.Data.IndependentStatTextPositions,
                 I18n.Tr("stat_independent_positions"));
             if (enabled != Settings.Data.IndependentStatTextPositions)
             {

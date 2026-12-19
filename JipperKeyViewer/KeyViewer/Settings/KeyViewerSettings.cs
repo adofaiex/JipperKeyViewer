@@ -1368,7 +1368,6 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public void InitPerKeyColors()
         {
             int n = KeyViewer.PerKeySlotCount;
-            int footBase = KeyViewer.FootKeyBase;
 
             var oldBg = PerKeyBackground;
             var oldBgClicked = PerKeyBackgroundClicked;

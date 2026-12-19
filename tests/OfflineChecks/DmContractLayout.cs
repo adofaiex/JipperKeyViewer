@@ -140,11 +140,11 @@ internal static partial class Program
         key.CustomNode = new FmNode { UseDmNoteLayout = true, ReverseRainTravel = true, RotationZ = -90 };
         var system = new RainSystem(new KeyViewerSettings { Data = new ProfileData { EnableRainGradient = false } });
         var place = Method(typeof(RainSystem), "UpdateRectAndTrail")
-            .CreateDelegate<Action<RawRain, Key, int, Vector2, float, float>>(system);
+            .CreateDelegate<Action<RawRain, Key, Vector2, float, float>>(system);
         var rain = new RawRain(0) { NodeWidth = 8, growing = true, HasTrackBase = true, TrackBaseY = -267, StartOffsetY = 0,
             mainColor = Color.white, ColorTop = new Color(1, 1, 1, 0) };
         rain.UpdateLocation(true, 1f, 100f, 25f);
-        place(rain, key, 0, Vector2.zero, 100f, 1f);
+        place(rain, key, Vector2.zero, 100f, 1f);
         Check(rain.dNear == 75 && rain.dFar == 100, "reverse mirrors the held interval to the far end of the original track");
         using var mesh = new VertexHelper();
         var layer = (RainLayer)RuntimeHelpers.GetUninitializedObject(typeof(RainLayer));
@@ -155,7 +155,7 @@ internal static partial class Program
             && vertices.Any(v => v.color.a == 0) && vertices.Any(v => v.color.a == 64),
             "the emitted reverse body rotates about the key and retains the actual far-quarter opacity range");
         rain.UpdateLocation(false, 1f, 100f, 10f);
-        place(rain, key, 0, Vector2.zero, 100f, 1f);
+        place(rain, key, Vector2.zero, 100f, 1f);
         Check(rain.dNear == 65 && rain.dFar == 90, "released reverse body moves toward the same origin without changing length");
     }
 

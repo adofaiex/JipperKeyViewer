@@ -304,7 +304,7 @@ namespace JipperKeyViewer.KeyViewer
         internal static int FloatFieldWidthPixels(int textLength)
         {
             if (textLength < 0) textLength = 0;
-            return Mathf.Max(30, textLength * 9);
+            return Mathf.Max(64, 12 + textLength * 9);
         }
 
         private const int FloatFieldWidthTableSize = 64;

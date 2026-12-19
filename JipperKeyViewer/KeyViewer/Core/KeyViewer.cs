@@ -340,10 +340,8 @@ namespace JipperKeyViewer.KeyViewer
         bool GhostRainChangeExpanded;
         /// <summary>Whether the text change section in settings is expanded / 设置中文本更改区域是否展开</summary>
         bool TextChangeExpanded;
-        /// <summary>Whether the rain effect section in settings is expanded / 设置中雨线效果区域是否展开</summary>
-        bool RainExpanded;
         /// <summary>Per-color-section expanded state in settings / 设置中每个颜色区域的展开状态</summary>
-        bool[] ColorExpanded;
+        bool[] ColorExpanded = new bool[12];
         /// <summary>Whether the custom position section in settings is expanded / 设置中自定义位置区域是否展开</summary>
         bool CustomPositionExpanded;
         /// <summary>Currently selected key index for rebinding (-1 = none) / 当前为重新绑定选中的按键索引（-1 = 无）</summary>
@@ -446,8 +444,6 @@ namespace JipperKeyViewer.KeyViewer
         private KeyCode[] cachedGhostKeys;
         /// <summary>Ghost key press state tracking / 鬼键按下状态跟踪</summary>
         private bool[] ghostKeyStates;
-        /// <summary>MapleStory font loaded from AssetBundle / 从 AssetBundle 加载的 MapleStory 字体</summary>
-        private TMP_FontAsset mapleFont;
         /// <summary>Cache of text-style materials keyed by the RESOLVED outline/shadow style, so
         /// every combination (on/off, colors, widths, offsets) gets its own material instead of
         /// one hard-coded underlay. / 以「解析后的描边/阴影样式」为键的文字样式材质缓存，使每种
@@ -546,6 +542,7 @@ namespace JipperKeyViewer.KeyViewer
         /// </summary>
         void OnDisable()
         {
+            ClearEditorInteractionState();
             CancelPackageJob();
             SaveSettings();
             DisableKeyViewer();
@@ -648,6 +645,7 @@ namespace JipperKeyViewer.KeyViewer
         /// </summary>
         void Update()
         {
+            AdvanceSettingsNavigationAnimation(Time.unscaledDeltaTime);
             PumpPackageJob();
             // Flush debounced GUI saves regardless of the focus/enable gates below — a pending
             // save must not be lost just because the window lost focus or the overlay is off.

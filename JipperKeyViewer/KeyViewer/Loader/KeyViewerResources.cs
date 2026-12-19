@@ -255,7 +255,7 @@ namespace JipperKeyViewer.KeyViewer
             keyOutlineSprite = LoadSpriteFromFile(Path.Combine(assetsDir, "KeyOutline.png"));
             ghostRainSprite = LoadSpriteFromFile(Path.Combine(assetsDir, "GhostRain.png"));
 
-            LoadFontFromFile(assetsDir, "MAPLESTORY_OTF_BOLD.OTF", "MapleStory", ref mapleFont, fontList);
+            LoadFontFromFile(assetsDir, "MAPLESTORY_OTF_BOLD.OTF", "MapleStory", fontList);
             LoadCJKFontFromFile(assetsDir, "cjkFonts-regular-normalized.otf", "CJK (Default)", fontList);
 
             if (keyBackgroundSprite == null)
@@ -333,7 +333,7 @@ namespace JipperKeyViewer.KeyViewer
         /// <summary>
         /// Load an OTF/TTF font file and add it to the font list / 加载 OTF/TTF 字体文件并添加到字体列表
         /// </summary>
-        private void LoadFontFromFile(string assetsDir, string fileName, string entryName, ref TMP_FontAsset target, List<FontEntry> fontList)
+        private void LoadFontFromFile(string assetsDir, string fileName, string entryName, List<FontEntry> fontList)
         {
             string path = Path.Combine(assetsDir, fileName);
             // Without logging here the entry simply never appears in the font list with no hint
@@ -357,7 +357,7 @@ namespace JipperKeyViewer.KeyViewer
                 // 在 finally 里销毁它等于在第一帧末拿走光栅化器，于是内置字体永远画不出它本该画的
                 // 字。它想避免的泄漏本就该由「持有 Font 到资源生命周期结束、在 ReleaseSourceFonts
                 // 里释放一次」来正确处理。
-                target = TMP_FontAsset.CreateFontAsset(font);
+                TMP_FontAsset target = TMP_FontAsset.CreateFontAsset(font);
                 RetainSourceFont(font);
                 // CreateFontAsset can return null (unreadable font) — a null entry would render
                 // as an empty row in the font list; skip it like ScanCustomFonts does.

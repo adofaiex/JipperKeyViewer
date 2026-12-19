@@ -416,7 +416,8 @@ namespace JipperKeyViewer.KeyViewer
             {
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(label, ChannelLabelWidth);
-                channel = GUILayout.HorizontalSlider(channel, 0f, 1f, ChannelSliderWidth);
+                GUILayout.FlexibleSpace();
+                channel = KeyViewerUiTheme.HorizontalSlider(channel, 0f, 1f, ChannelSliderWidth);
                 // Text input keeps Unity's 0-1 scale; use the Hex field below for precise values.
                 // 文本框保持 0-1;要精确取色时用下面的 Hex 输入。
                 string txt = TextInputField(ctrl, FormatChannel(ctrl, channel), ChannelEditWidth);
@@ -433,6 +434,7 @@ namespace JipperKeyViewer.KeyViewer
             // Direct #RRGGBB / #RRGGBBAA hex entry. / 直接输入 #RRGGBB 或 #RRGGBBAA
             GUILayout.BeginHorizontal();
             GUILayout.Label("Hex:", ChannelLabelWidth);
+            GUILayout.FlexibleSpace();
             string hex = TextInputField(ctrlHex, ColorToHexCached(currentColor), HexEditWidth);
             if (TryParseHex(hex, out Color parsed))
                 currentColor = parsed;
@@ -445,6 +447,7 @@ namespace JipperKeyViewer.KeyViewer
                 previewLabel = I18n.Tr("preview") + ":";
             }
             GUILayout.Label(previewLabel, PreviewLabelWidth);
+            GUILayout.FlexibleSpace();
             Rect previewRect = GUILayoutUtility.GetRect(100, 20);
             GUIUtils.DrawRect(previewRect, currentColor);
             GUILayout.EndHorizontal();
@@ -739,11 +742,11 @@ namespace JipperKeyViewer.KeyViewer
         private const string EditorColorPickerPrefix = "fme_cpi_";
         private static readonly string[] SettingsColorPickerNames = BuildColorPickerNames("cpi_");
         private static readonly string[] EditorColorPickerNames = BuildColorPickerNames(EditorColorPickerPrefix);
-        private readonly GUILayoutOption ChannelLabelWidth = GUILayout.Width(20f);
-        private readonly GUILayoutOption ChannelSliderWidth = GUILayout.Width(150f);
-        private readonly GUILayoutOption ChannelEditWidth = GUILayout.Width(40f);
-        private readonly GUILayoutOption HexEditWidth = GUILayout.Width(120f);
-        private readonly GUILayoutOption PreviewLabelWidth = GUILayout.Width(40f);
+        private readonly GUILayoutOption ChannelLabelWidth = GUILayout.Width(40f);
+        private readonly GUILayoutOption ChannelSliderWidth = GUILayout.Width(128f);
+        private readonly GUILayoutOption ChannelEditWidth = GUILayout.Width(72f);
+        private readonly GUILayoutOption HexEditWidth = GUILayout.Width(160f);
+        private readonly GUILayoutOption PreviewLabelWidth = GUILayout.Width(80f);
         // The preview caption is the same string for every picker; build it once per language
         // instead of concatenating I18n.Tr("preview") + ":" on every picker, every event.
         // 预览标题对每个取色器都是同一个字符串；按语言建一次，而不是每取色器每事件都拼一次。
@@ -924,10 +927,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private void DrawColorSection()
         {
-            bool colorsExpanded = DrawFoldoutButton(I18n.Tr("colors"), ColorExpanded != null);
-            if (colorsExpanded && ColorExpanded == null) ColorExpanded = new bool[12];
-            if (!colorsExpanded) ColorExpanded = null;
-            if (ColorExpanded == null) return;
+            ColorExpanded ??= new bool[12];
 
             if (KeyViewer.IsFullKeyboard)
             {
@@ -943,7 +943,7 @@ namespace JipperKeyViewer.KeyViewer
                 DrawColorSettings();
                 return;
             }
-            bool pk = GUILayout.Toggle(Settings.Data.EnablePerKeyColors, I18n.Tr("per_key_colors"));
+            bool pk = KeyViewerUiTheme.Switch(Settings.Data.EnablePerKeyColors, I18n.Tr("per_key_colors"));
             if (pk != Settings.Data.EnablePerKeyColors)
             {
                 Settings.Data.EnablePerKeyColors = pk;
@@ -962,7 +962,7 @@ namespace JipperKeyViewer.KeyViewer
         {
             GUILayout.BeginVertical("box");
 
-            bool unified = GUILayout.Toggle(Settings.Data.EnableFullKeyboardUnifiedColor, I18n.Tr("fk_unified_color"));
+            bool unified = KeyViewerUiTheme.Switch(Settings.Data.EnableFullKeyboardUnifiedColor, I18n.Tr("fk_unified_color"));
             if (unified != Settings.Data.EnableFullKeyboardUnifiedColor)
             {
                 Settings.Data.EnableFullKeyboardUnifiedColor = unified;

@@ -1156,9 +1156,6 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         private static void AddQuad(IKvMeshSink sink, float x0, float x1, float y0, float y1, float u0, float u1, float v0, float v1,
             Color top, Color bottom, bool gradient, float gradientYMin, float gradientYMax)
         {
-            int i = sink.VertexCount;
-            Color cBottom = VerticalGradientColor(top, bottom, gradient, y0, gradientYMin, gradientYMax);
-            Color cTop = VerticalGradientColor(top, bottom, gradient, y1, gradientYMin, gradientYMax);
             AddQuad(sink, x0, x1, y0, y1, u0, u1, v0, v1, top, bottom, gradient, gradientYMin, gradientYMax, Vector2.zero, Vector3.zero);
         }
 

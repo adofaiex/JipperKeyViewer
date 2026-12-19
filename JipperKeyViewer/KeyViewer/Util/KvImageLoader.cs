@@ -224,7 +224,7 @@ namespace JipperKeyViewer.KeyViewer.Util
             // 循环负担不起的逐帧成本。
             if (textureRefusals.TryGetValue(path, out CachedRefusal refused))
             {
-                bool fileUnchanged = false;
+                bool fileUnchanged;
                 try
                 {
                     FileInfo fi = new FileInfo(path);

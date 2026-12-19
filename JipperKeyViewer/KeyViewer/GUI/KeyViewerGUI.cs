@@ -1,8 +1,10 @@
 // Settings GUI window drawn inside UnityModManager / MelonLoader / 在 UnityModManager / MelonLoader 内绘制的设置 GUI 窗口
-// Main window shell: header bar, category tabs, and per-tab dispatch into section drawers / 主窗口外壳:常驻顶部栏、分类标签栏、各标签内容分派
+// Main window shell: hierarchical navigation, page chrome, and section dispatch / 主窗口外壳:层级导航、页面外壳与区块分派
 // Section rendering lives in KeyViewerSettingsGUI / BindingGUI / RainGUI / ColorGUI partial files.
 // 各区块绘制逻辑位于 KeyViewerSettingsGUI / BindingGUI / RainGUI / ColorGUI 分部文件中。
 
+using System;
+using System.Reflection;
 using UnityEngine;
 
 using JipperKeyViewer.KeyViewer.Settings;
@@ -16,7 +18,7 @@ namespace JipperKeyViewer.KeyViewer
     /// <summary>
     /// Settings window rendered via loader OnGUI / 通过加载器 OnGUI 渲染的设置窗口
     /// Uses IMGUI (GUILayout) for immediate-mode UI / 使用 IMGUI (GUILayout) 即时模式 UI
-    /// Scrolling is owned by the loader (UMM panel / Melon window), so no inner scrollview here / 滚动由加载器持有(UMM 面板 / Melon 窗口),这里不包内层滚动
+    /// Uses the loader's existing IMGUI callback with an internal scrollable page body / 沿用加载器 IMGUI 回调,页面正文在内容卡内滚动
     /// </summary>
     public partial class KeyViewer : MonoBehaviour
     {
@@ -24,55 +26,40 @@ namespace JipperKeyViewer.KeyViewer
         const int TabCount = 6;
         /// <summary>Currently selected settings tab index / 当前选中的设置标签索引</summary>
         int settingsGuiTab;
-
+        private int settingsGuiSubTab;
+        private string[] cachedSettingsNavLabels;
+        private string[] cachedSettingsSubNavLabels;
+        private string[][] cachedSettingsAllSubNavLabels;
+        private string cachedSettingsNavigationLanguage;
+        private int cachedSettingsNavigationTab = -1;
+        private Vector2 settingsNavScroll;
+        private Vector2 settingsContentScroll;
+        private readonly bool[] settingsNavigationExpanded = new bool[TabCount];
+        private readonly float[] settingsNavigationProgress = new float[TabCount];
+        private bool settingsNavigationInitialized;
+        private static PropertyInfo settingsVisibleRectProperty;
+        private static bool settingsVisibleRectProbed;
+        private static readonly string[][] SettingsSubPageKeys =
+        {
+            new[] { "profile", "language", "count_options" },
+            new[] { "key_layout", "stat_positions" },
+            new[] { "font_style", "display_settings", "text_style", "visual_effects", "animations" },
+            new[] { "rain_options" },
+            new[] { "key_bindings" },
+            new[] { "color_settings" }
+        };
         /// <summary>
         /// Draw the settings window shell: header bar, tab bar, then the active tab's sections / 绘制设置窗口外壳:常驻栏、标签栏,然后分发到当前标签页的区块
         /// </summary>
         public void DrawSettingsWindow()
         {
-            // Mark the window alive for the rebind capture gate (ProcessKeySelection).
-            // 为改键捕获的存活门控标记窗口存活(见 ProcessKeySelection)。
             lastSettingsGuiFrame = Time.frameCount;
-            colorPickerFieldSeq = 0;
-            sliderFieldSeq = 0;
-            BeginTextInputPass();
-            GUILayout.BeginVertical();
-            DrawHeaderBar();
-            DrawSaveFailureBanner();
-            DrawProfileMigrationRecovery();
-            DrawTabBar();
-            switch (settingsGuiTab)
-            {
-                case 1:
-                    if (!IsCustomLayout) DrawCustomPositionSection(); // nodes are their own position / 节点即位置
-                    DrawLayoutSection();
-                    if (KeyViewer.IsFullKeyboard)
-                        DrawFullKeyboardKpsTotalSection();
-                    if (!IsCustomLayout) DrawStatTextPositionSection();
-                    break;
-                case 2:
-                    DrawFontSection();
-                    DrawDisplaySection();
-                    break;
-                case 3:
-                    DrawRainSection();
-                    break;
-                case 4:
-                    DrawBindingSection();
-                    break;
-                case 5:
-                    DrawColorSection();
-                    break;
-                default:
-                    DrawProfileSection();
-                    DrawLanguageSection();
-                    DrawCountResetSection();
-                    DrawFolderButtons();
-                    Loader.DrawExtraSettingsUI();
-                    break;
-            }
-            GUILayout.EndVertical();
-            EndTextInputPass();
+            // FreeMake is a root-level workspace. Suppress the settings shell while it is open so
+            // its independent editor window does not compete with the navigation behind it.
+            if (Settings == null || editorOpen) return;
+            KeyViewerUiTheme.Scope theme = KeyViewerUiTheme.Apply();
+            try { DrawSettingsWindowContents(); }
+            finally { theme.Dispose(); }
         }
 
         /// <summary>Persistent red banner while the last settings write failed. Without it a full
@@ -94,84 +81,351 @@ namespace JipperKeyViewer.KeyViewer
             GUILayout.Label(I18n.Tr(label) + " " + error, saveErrorStyle);
         }
 
-        /// <summary>
-        /// Always-visible top bar: master key-display toggle, reset-counts button, current profile / 常驻顶部栏:密钥显示总开关、重置计数按钮、当前配置名
-        /// </summary>
-        // Cached red-text button style — IMGUI redraws every event, so a per-call new GUIStyle was a
-        // per-frame allocation. / 缓存的红字按钮样式——IMGUI 每事件重绘,逐调用 new GUIStyle 是每帧分配。
-        private static GUIStyle redButtonStyle;
-
-        private void DrawHeaderBar()
-        {
-            GUILayout.BeginVertical("box");
-            GUILayout.BeginHorizontal();
-            bool newEnabled = GUILayout.Toggle(Settings.Data.Enabled,
-                (Settings.Data.Enabled ? "✓ " : "✗ ") + I18n.Tr("key_display_on"));
-            if (newEnabled != Settings.Data.Enabled)
-            {
-                Settings.Data.Enabled = newEnabled;
-                SaveSettingsFromGui();
-            }
-            GUILayout.FlexibleSpace();
-            GUILayout.Label(I18n.Tr("profile") + ": " + Settings.CurrentProfile);
-            GUILayout.EndHorizontal();
-
-            GUILayout.BeginHorizontal();
-            if (redButtonStyle == null)
-                redButtonStyle = new GUIStyle(GUI.skin.button) { normal = { textColor = Color.red } };
-            if (GUILayout.Button(I18n.Tr("reset_counts"), redButtonStyle, GUILayout.MinWidth(120)))
-                ExecuteCountReset();
-            GUILayout.EndHorizontal();
-            GUILayout.EndVertical();
-            GUILayout.Space(5);
-        }
-
-        /// <summary>
-        /// Category tab bar (3-column grid so it wraps cleanly on narrow UMM panels) / 分类标签栏(3 列网格,窄面板下自动换行)
-        /// Active tab persists across sessions via Settings.UiTab / 当前标签跨会话记忆(通过 Settings.UiTab)
-        /// </summary>
-        /// <summary>Stable i18n keys per tab, in tab order / 每个标签页的固定 i18n 键（按标签顺序）
-        /// </summary>
         private static readonly string[] TabKeys = { "general", "layout", "display", "rain", "keys", "colors" };
 
-        /// <summary>Translated tab labels, rebuilt only when the UI language changes. The old code
-        /// allocated a string[6] plus six "tab_" + key concatenations on EVERY IMGUI event, i.e.
-        /// seven objects per event, every event, for the whole session — on the window that is
-        /// always open. / 已翻译的标签文本，仅在界面语言变化时重建。旧代码在**每个** IMGUI 事件
-        /// 都分配一个 string[6] 加六次「"tab_" + 键」拼接，即每事件 7 个对象，整个会话持续不断
-        /// ——而这个窗口一直是开着的。</summary>
-        private string[] cachedTabLabels;
-        private string cachedTabLang;
-
-        private void DrawTabBar()
+        private void EnsureSettingsNavigationLabels()
         {
-            if (cachedTabLabels == null || cachedTabLang != I18n.Lang)
+            if (cachedSettingsNavLabels != null && cachedSettingsSubNavLabels != null
+                && cachedSettingsAllSubNavLabels != null
+                && cachedSettingsNavigationLanguage == I18n.Lang
+                && cachedSettingsNavigationTab == settingsGuiTab)
+                return;
+
+            cachedSettingsNavigationLanguage = I18n.Lang;
+            cachedSettingsNavigationTab = settingsGuiTab;
+            cachedSettingsNavLabels = new string[TabCount];
+            cachedSettingsAllSubNavLabels = new string[TabCount][];
+            for (int i = 0; i < TabCount; i++)
             {
-                cachedTabLang = I18n.Lang;
-                cachedTabLabels = new string[TabCount];
-                for (int i = 0; i < TabCount; i++)
-                    cachedTabLabels[i] = I18n.Tr("tab_" + TabKeys[i]);
+                cachedSettingsNavLabels[i] = I18n.Tr("tab_" + TabKeys[i]);
+                string[] categoryKeys = SettingsSubPageKeys[i];
+                cachedSettingsAllSubNavLabels[i] = new string[categoryKeys.Length];
+                for (int sub = 0; sub < categoryKeys.Length; sub++)
+                    cachedSettingsAllSubNavLabels[i][sub] = I18n.Tr(categoryKeys[sub]);
             }
 
-            int newTab = GUILayout.SelectionGrid(settingsGuiTab, cachedTabLabels, 3);
-            if (newTab != settingsGuiTab)
+            string[] keys = SettingsSubPageKeys[settingsGuiTab];
+            if (cachedSettingsSubNavLabels == null || cachedSettingsSubNavLabels.Length != keys.Length)
+                cachedSettingsSubNavLabels = new string[keys.Length];
+            for (int i = 0; i < keys.Length; i++)
+                cachedSettingsSubNavLabels[i] = I18n.Tr(keys[i]);
+        }
+
+        private void DrawSettingsNavigationRail(float availableWidth)
+        {
+            EnsureSettingsNavigationLabels();
+            if (!settingsNavigationInitialized)
             {
-                // Cancel an armed rebind when leaving the Keys tab — the capture gate alone
-                // wouldn't stop typing in other tabs' text fields from being eaten as bindings.
-                // 离开关键页时取消武装中的改键——仅靠存活门控挡不住在其它标签页文本框打字被吞成绑定。
-                SelectedKey = -1;
-                changeState = 0;
-                settingsGuiTab = newTab;
-                Settings.UiTab = newTab;
-                // Guarded: this is the single widest trigger for a storage failure (every tab
-                // click), and an IOException escaping a GUILayout callback breaks this window's
-                // layout permanently. Full SaveSettings also re-persists the profile, so the
-                // per-tab click did more work than it needed to.
-                // 加保护：这是写盘失败触发面最广的一处（每次点标签），而从 GUILayout 回调抛出的
-                // IOException 会**永久**破坏本窗口布局。
-                GuardedSave("the tab selection", () => SaveMetaOnly());
+                settingsNavigationExpanded[settingsGuiTab] = true;
+                settingsNavigationProgress[settingsGuiTab] = 1f;
+                settingsNavigationInitialized = true;
             }
-            GUILayout.Space(5);
+            float scale = Mathf.Min(Mathf.Clamp(Screen.height / 900f, 0.75f, 1.8f),
+                availableWidth / 620f, Screen.height / 520f);
+            float logicalWidth = availableWidth / Mathf.Max(0.01f, scale);
+            float margin = Mathf.Clamp(logicalWidth * 0.06f - 20f, 16f, 96f);
+            float left = Mathf.Clamp(logicalWidth * 0.32f - 60f, 128f, 440f);
+            float railWidth = Mathf.Clamp((left - margin - 2f * 8f) * scale,
+                180f, Mathf.Max(180f, availableWidth * 0.42f));
+            GUILayout.BeginVertical(KeyViewerUiTheme.NavRailStyle, GUILayout.Width(railWidth),
+                GUILayout.ExpandHeight(true));
+            Color previousContent = GUI.contentColor;
+            int clickedTab = -1;
+            int clickedSubTab = -1;
+            Rect activeRootRow = default;
+            Rect activeSubRow = default;
+            float activeSubReveal = 0f;
+            try
+            {
+                GUILayout.Space(8f);
+                GUILayout.Label(I18n.Tr("settings_title"), KeyViewerUiTheme.SettingsTitleStyle);
+                GUILayout.Label("Jipper Key Viewer", KeyViewerUiTheme.ProfileStyle);
+                GUILayout.Space(18f);
+
+                settingsNavScroll = GUILayout.BeginScrollView(settingsNavScroll, false, false,
+                    GUILayout.ExpandWidth(true), GUILayout.ExpandHeight(true));
+                for (int i = 0; i < TabCount; i++)
+                {
+                    bool selected = settingsGuiTab == i;
+                    Rect rootRow = GUILayoutUtility.GetRect(1f, 42f,
+                        GUILayout.ExpandWidth(true), GUILayout.Height(42f));
+                    bool hovered = GUI.enabled && rootRow.Contains(Event.current.mousePosition);
+                    GUIStyle rowStyle = selected
+                        ? KeyViewerUiTheme.NavSelectedStyle : KeyViewerUiTheme.NavStyle;
+                    rowStyle.Draw(rootRow, GUIContent.none, hovered, false, selected, false);
+                    if (selected) activeRootRow = rootRow;
+                    Rect icon = new Rect(rootRow.x + 18f, rootRow.center.y - 9f, 18f, 18f);
+                    DrawSettingsNavIcon(icon, i, selected || hovered
+                        ? KeyViewerUiTheme.Text : KeyViewerUiTheme.Muted);
+
+                    float textX = icon.xMax + 10f;
+                    Rect label = new Rect(textX, rootRow.y,
+                        Mathf.Max(0f, rootRow.xMax - textX - 26f), rootRow.height);
+                    GUI.Label(label, cachedSettingsNavLabels[i],
+                        selected ? KeyViewerUiTheme.NavSelectedTextStyle : KeyViewerUiTheme.NavTextStyle);
+                    Rect disclosure = new Rect(rootRow.xMax - 25f, rootRow.y, 16f, rootRow.height);
+                    GUI.Label(disclosure, settingsNavigationExpanded[i]
+                        || settingsNavigationProgress[i] > 0f ? "v" : "›",
+                        KeyViewerUiTheme.NavDisclosureStyle);
+                    if (GUI.Button(rootRow, GUIContent.none, GUIStyle.none))
+                        clickedTab = i;
+                    float reveal = settingsNavigationProgress[i];
+                    if (reveal <= 0f) continue;
+                    GUILayout.Space(3f);
+                    string[] childLabels = cachedSettingsAllSubNavLabels[i];
+                    for (int sub = 0; sub < childLabels.Length; sub++)
+                    {
+                        int gaps = cachedSettingsSubNavLabels.Length - 1;
+                        float delayStep = Mathf.Min(0.075f, 0.36f / Mathf.Max(1, gaps));
+                        float duration = 1f - gaps * delayStep;
+                        float localReveal = (reveal - sub * delayStep) / duration;
+                        if (localReveal <= 0f) continue;
+                        float childReveal = Mathf.SmoothStep(0f, 1f, Mathf.Min(localReveal, 1f));
+                        float rowHeight = 36f * childReveal;
+                        bool active = selected && settingsGuiSubTab == sub;
+                        GUILayout.BeginHorizontal();
+                        GUILayout.Space(25f);
+                        Rect subRow = GUILayoutUtility.GetRect(1f, rowHeight, GUILayout.ExpandWidth(true));
+                        Color previousGuiColor = GUI.color;
+                        GUI.color = new Color(previousGuiColor.r, previousGuiColor.g, previousGuiColor.b,
+                            previousGuiColor.a * childReveal);
+                        bool previousEnabled = GUI.enabled;
+                        GUI.enabled = previousEnabled && selected && childReveal > 0.82f;
+                        bool clicked = GUI.Button(subRow, childLabels[sub],
+                            active ? KeyViewerUiTheme.SubNavSelectedStyle : KeyViewerUiTheme.SubNavStyle);
+                        GUI.enabled = previousEnabled;
+                        GUI.color = previousGuiColor;
+                        if (active)
+                        {
+                            activeSubRow = subRow;
+                            activeSubReveal = childReveal;
+                        }
+                        if (clicked)
+                            clickedSubTab = sub;
+                        GUILayout.EndHorizontal();
+                    }
+                    GUILayout.Space(7f * reveal);
+                }
+                if (activeRootRow.height > 0f && Event.current.type == EventType.Repaint)
+                {
+                    float railX = activeRootRow.x + 7f;
+                    float top = activeRootRow.center.y - 8f;
+                    float bottom = activeSubRow.height > 0f
+                        ? activeSubRow.center.y + 8f : activeRootRow.center.y + 8f;
+                    float alpha = activeSubRow.height > 0f ? activeSubReveal : 1f;
+                    Color railColor = KeyViewerUiTheme.Accent;
+                    railColor.a *= alpha;
+                    GUIUtils.DrawRect(new Rect(railX, top, 2f, Mathf.Max(16f, bottom - top)), railColor);
+                }
+                GUILayout.EndScrollView();
+                GUILayout.Space(8f);
+            }
+            finally
+            {
+                GUI.contentColor = previousContent;
+                GUILayout.EndVertical();
+            }
+
+            if (clickedTab >= 0)
+                SelectSettingsCategoryFromNavigation(clickedTab);
+            else if (clickedSubTab >= 0)
+            {
+                if (settingsGuiSubTab != clickedSubTab) settingsContentScroll = Vector2.zero;
+                settingsGuiSubTab = clickedSubTab;
+            }
+        }
+
+        private static float GetSettingsViewportWidth()
+        {
+            if (!settingsVisibleRectProbed)
+            {
+                settingsVisibleRectProbed = true;
+                try
+                {
+                    Type guiClip = Type.GetType("UnityEngine.GUIClip, UnityEngine.IMGUIModule")
+                        ?? Type.GetType("UnityEngine.GUIClip, UnityEngine");
+                    settingsVisibleRectProperty = guiClip?.GetProperty("visibleRect",
+                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                }
+                catch (Exception)
+                {
+                    settingsVisibleRectProperty = null;
+                }
+            }
+
+            try
+            {
+                if (settingsVisibleRectProperty?.GetValue(null, null) is Rect visible
+                    && visible.width > 0f && visible.width <= Screen.width)
+                    return visible.width;
+            }
+            catch (Exception)
+            {
+                settingsVisibleRectProperty = null;
+            }
+            return Screen.width;
+        }
+
+        private void SelectSettingsCategoryFromNavigation(int tab)
+        {
+            if (tab == settingsGuiTab)
+            {
+                settingsNavigationExpanded[tab] = !settingsNavigationExpanded[tab];
+                return;
+            }
+
+            SelectSettingsTab(tab);
+            for (int i = 0; i < TabCount; i++) settingsNavigationExpanded[i] = false;
+            settingsNavigationExpanded[tab] = true;
+        }
+
+        private void AdvanceSettingsNavigationAnimation(float deltaTime)
+        {
+            if (!settingsNavigationInitialized) return;
+            float step = Mathf.Max(0f, deltaTime) / 0.22f;
+            for (int i = 0; i < TabCount; i++)
+                settingsNavigationProgress[i] = Mathf.MoveTowards(settingsNavigationProgress[i],
+                    settingsNavigationExpanded[i] ? 1f : 0f, step);
+        }
+
+        private static void DrawSettingsNavIcon(Rect rect, int category, Color color)
+        {
+            if (Event.current.type != EventType.Repaint) return;
+            float x = rect.x, y = rect.y, w = rect.width, h = rect.height;
+            if (category == 0)
+            {
+                GUIUtils.DrawRect(new Rect(x + w * 0.36f, y + h * 0.36f, w * 0.28f, h * 0.28f), color);
+                GUIUtils.DrawRect(new Rect(x + w * 0.44f, y + h * 0.05f, w * 0.12f, h * 0.22f), color);
+                GUIUtils.DrawRect(new Rect(x + w * 0.44f, y + h * 0.73f, w * 0.12f, h * 0.22f), color);
+                GUIUtils.DrawRect(new Rect(x + w * 0.05f, y + h * 0.44f, w * 0.22f, h * 0.12f), color);
+                GUIUtils.DrawRect(new Rect(x + w * 0.73f, y + h * 0.44f, w * 0.22f, h * 0.12f), color);
+                return;
+            }
+            if (category == 1)
+            {
+                DrawIconOutline(rect, color, 1.4f);
+                GUIUtils.DrawRect(new Rect(x + w * 0.48f, y + 2f, 1f, h - 4f), color);
+                GUIUtils.DrawRect(new Rect(x + 2f, y + h * 0.48f, w - 4f, 1f), color);
+                return;
+            }
+            if (category == 2)
+            {
+                DrawIconOutline(new Rect(x + 1f, y + 2f, w - 2f, h - 6f), color, 1.4f);
+                GUIUtils.DrawRect(new Rect(x + w * 0.42f, y + h - 3f, w * 0.16f, 1.4f), color);
+                GUIUtils.DrawRect(new Rect(x + w * 0.30f, y + h - 1.5f, w * 0.40f, 1.2f), color);
+                return;
+            }
+            if (category == 3)
+            {
+                GUIUtils.DrawRect(new Rect(x + w * 0.22f, y + 1f, 1.4f, h * 0.38f), color);
+                GUIUtils.DrawRect(new Rect(x + w * 0.49f, y + h * 0.18f, 1.4f, h * 0.42f), color);
+                GUIUtils.DrawRect(new Rect(x + w * 0.76f, y + 1f, 1.4f, h * 0.38f), color);
+                GUIUtils.DrawRect(new Rect(x + w * 0.22f, y + h * 0.64f, 1.4f, h * 0.28f), color);
+                GUIUtils.DrawRect(new Rect(x + w * 0.49f, y + h * 0.70f, 1.4f, h * 0.24f), color);
+                GUIUtils.DrawRect(new Rect(x + w * 0.76f, y + h * 0.64f, 1.4f, h * 0.28f), color);
+                return;
+            }
+            if (category == 4)
+            {
+                DrawIconOutline(rect, color, 1.4f);
+                for (int row = 0; row < 2; row++)
+                for (int column = 0; column < 3; column++)
+                    GUIUtils.DrawRect(new Rect(x + 3f + column * 4f, y + 4f + row * 5f, 2f, 2f), color);
+                return;
+            }
+
+            GUIUtils.DrawRect(new Rect(x + 2f, y + 2f, 5f, 5f), color);
+            GUIUtils.DrawRect(new Rect(x + 10f, y + 2f, 5f, 5f), color);
+            GUIUtils.DrawRect(new Rect(x + 2f, y + 10f, 5f, 5f), color);
+            GUIUtils.DrawRect(new Rect(x + 10f, y + 10f, 5f, 5f), color);
+        }
+
+        private static void DrawIconOutline(Rect rect, Color color, float thickness)
+        {
+            GUIUtils.DrawRect(new Rect(rect.x, rect.y, rect.width, thickness), color);
+            GUIUtils.DrawRect(new Rect(rect.x, rect.yMax - thickness, rect.width, thickness), color);
+            GUIUtils.DrawRect(new Rect(rect.x, rect.y, thickness, rect.height), color);
+            GUIUtils.DrawRect(new Rect(rect.xMax - thickness, rect.y, thickness, rect.height), color);
+        }
+
+        private void DrawSettingsPageHeader()
+        {
+            EnsureSettingsNavigationLabels();
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(cachedSettingsNavLabels[settingsGuiTab], KeyViewerUiTheme.ProfileStyle);
+            GUILayout.EndHorizontal();
+            GUILayout.Label(cachedSettingsSubNavLabels[settingsGuiSubTab], KeyViewerUiTheme.PageTitleStyle);
+            GUILayout.Space(5f);
+            DrawThemeDivider();
+            GUILayout.Space(7f);
+        }
+
+        private void DrawSettingsPageContent()
+        {
+            switch (settingsGuiTab)
+            {
+                case 0:
+                    if (settingsGuiSubTab == 0)
+                    {
+                        DrawProfileSection();
+                        DrawFolderButtons();
+                        Loader.DrawExtraSettingsUI();
+                    }
+                    else if (settingsGuiSubTab == 1) DrawLanguageSection();
+                    else DrawCountResetSection();
+                    break;
+                case 1:
+                    if (settingsGuiSubTab == 0)
+                    {
+                        if (!IsCustomLayout) DrawCustomPositionSection();
+                        DrawLayoutSection();
+                    }
+                    else
+                    {
+                        if (KeyViewer.IsFullKeyboard) DrawFullKeyboardKpsTotalSection();
+                        if (!IsCustomLayout) DrawStatTextPositionSection();
+                    }
+                    break;
+                case 2:
+                    if (settingsGuiSubTab == 0) DrawFontSection();
+                    else DrawDisplaySection();
+                    break;
+                case 3: DrawRainSection(); break;
+                case 4: DrawBindingSection(); break;
+                default: DrawColorSection(); break;
+            }
+        }
+
+        private void SelectSettingsTab(int tab)
+        {
+            if (settingsGuiTab == tab)
+            {
+                if (settingsGuiSubTab != 0)
+                {
+                    settingsGuiSubTab = 0;
+                    settingsContentScroll = Vector2.zero;
+                }
+                return;
+            }
+            // Cancel an armed rebind when leaving the Keys page so keyboard input cannot be
+            // consumed while the user types in another page's fields.
+            SelectedKey = -1;
+            changeState = 0;
+            settingsGuiTab = tab;
+            settingsGuiSubTab = 0;
+            settingsNavScroll = Vector2.zero;
+            settingsContentScroll = Vector2.zero;
+            cachedSettingsSubNavLabels = null;
+            Settings.UiTab = tab;
+            GuardedSave("the settings navigation", () => SaveMetaOnly());
+        }
+
+        private static void DrawThemeDivider()
+        {
+            Rect rect = GUILayoutUtility.GetRect(1f, 1f, GUILayout.ExpandWidth(true));
+            if (Event.current.type == EventType.Repaint)
+                GUIUtils.DrawRect(rect, new Color(KeyViewerUiTheme.Muted.r, KeyViewerUiTheme.Muted.g,
+                    KeyViewerUiTheme.Muted.b, 0.28f));
         }
 
         /// <summary>Re-apply the current rain style to the drops that are already falling, after a

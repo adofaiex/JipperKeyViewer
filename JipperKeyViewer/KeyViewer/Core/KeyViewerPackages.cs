@@ -1149,9 +1149,6 @@ namespace JipperKeyViewer.KeyViewer
         ///
         /// 注：旧的事后比较还最多差 2 倍——拿**字符**数去比**字节**上限。
         /// </summary>
-        private static string ReadPackageEntryText(ZipArchiveEntry entry, long maxBytes)
-            => ReadPackageEntryTextCore(entry, maxBytes, CancellationToken.None, out _);
-
         private static string ReadPackageEntryTextCore(ZipArchiveEntry entry, long maxBytes,
             CancellationToken cancellation, out long bytesRead)
         {

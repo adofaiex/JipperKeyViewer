@@ -251,7 +251,7 @@ internal static partial class Program
         var system = new RainSystem(KeyViewer.Settings);
         var birth = Method(typeof(RainSystem), "CreateRainDropForKey").CreateDelegate<Action<int, Key, bool>>(system);
         var place = Method(typeof(RainSystem), "UpdateRectAndTrail")
-            .CreateDelegate<Action<RawRain, Key, int, Vector2, float, float>>(system);
+            .CreateDelegate<Action<RawRain, Key, Vector2, float, float>>(system);
         var center = Method(typeof(KeyViewer), "CustomNodeCenterY").CreateDelegate<Func<FmNode, float>>();
         float Origin(FmNode n)
         {
@@ -262,7 +262,7 @@ internal static partial class Program
             birth(n.Id, key, false);
             var rain = key.rainList.Single();
             rain.UpdateLocation(true, 1f, 100f, 8f);
-            place(rain, key, n.Id, new Vector2(n.X, center(n)), 100f, 1f);
+            place(rain, key, new Vector2(n.X, center(n)), 100f, 1f);
             return rain.rect.yMin;
         }
         Check(Origin(first) == 1060f && Origin(second) == Origin(first) && Origin(third) == 849f,
