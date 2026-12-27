@@ -1,4 +1,4 @@
-// Settings GUI: Colors tab content / 设置界面:颜色 标签页内容
+﻿// Settings GUI: Colors tab content / 设置界面:颜色 标签页内容
 // Normal color settings, per-key colors, full-keyboard unified colors, KPS/Total colors, and the shared color picker (RGBA + hex). / 普通配色、每键独立颜色、全键盘统一配色、KPS/Total 配色,以及通用颜色选择器(RGBA + Hex)
 
 using System.Collections.Generic;
@@ -82,7 +82,8 @@ namespace JipperKeyViewer.KeyViewer
                 if (i >= 9 && !Settings.Data.EnableGhostRain)
                     continue;
                 ColorExpanded[i] = DrawFoldoutButton(colorNames[i], ColorExpanded[i]);
-                if (ColorExpanded[i])
+                using var section = new KeyViewerUiTheme.FoldoutBody(nameof(ColorExpanded), ColorExpanded[i], i);
+                if (section.Visible)
                 {
                     GUILayout.BeginVertical("box");
                     GUILayout.BeginHorizontal();
@@ -157,7 +158,8 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawKpsTotalColors(int pi, string label, ref int expandedType)
         {
             expandedType = DrawFoldoutButton(label, expandedType);
-            if (expandedType < 0) return;
+            using var panel = new KeyViewerUiTheme.FoldoutBody(nameof(DrawKpsTotalColors), expandedType >= 0, pi);
+            if (!panel.Visible) return;
 
             kpsTotalTypeNames[0] = I18n.Tr("color_bg");
             kpsTotalTypeNames[1] = I18n.Tr("color_outline");
@@ -169,7 +171,8 @@ namespace JipperKeyViewer.KeyViewer
             for (int t = 0; t < 3; t++)
             {
                 DrawFoldoutItemButton(typeNames[t], ref expandedType, t);
-                if (expandedType != t) continue;
+                using var palette = new KeyViewerUiTheme.FoldoutBody(nameof(DrawKpsTotalColors), expandedType == t, pi * 3 + t);
+                if (!palette.Visible) continue;
 
                 GUILayout.BeginVertical("box");
                 GUILayout.BeginHorizontal();
@@ -417,7 +420,8 @@ namespace JipperKeyViewer.KeyViewer
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(label, ChannelLabelWidth);
                 GUILayout.FlexibleSpace();
-                channel = KeyViewerUiTheme.HorizontalSlider(channel, 0f, 1f, ChannelSliderWidth);
+                channel = KeyViewerUiTheme.HorizontalSlider(channel, 0f, 1f,
+                    names == EditorColorPickerNames ? editorChannelSliderWidth : ChannelSliderWidth);
                 // Text input keeps Unity's 0-1 scale; use the Hex field below for precise values.
                 // 文本框保持 0-1;要精确取色时用下面的 Hex 输入。
                 string txt = TextInputField(ctrl, FormatChannel(ctrl, channel), ChannelEditWidth);
@@ -449,9 +453,9 @@ namespace JipperKeyViewer.KeyViewer
             GUILayout.Label(previewLabel, PreviewLabelWidth);
             GUILayout.FlexibleSpace();
             Rect previewRect = GUILayoutUtility.GetRect(100, 20);
-            GUIUtils.DrawRect(previewRect, currentColor);
+            KeyViewerUiTheme.DrawPreview(previewRect, currentColor);
             GUILayout.EndHorizontal();
-            if (GUILayout.Button(I18n.Tr("reset_default")))
+            if (KeyViewerUiTheme.Button(I18n.Tr("reset_default")))
             {
                 currentColor = defaultColor;
             }
@@ -536,9 +540,9 @@ namespace JipperKeyViewer.KeyViewer
             if (perKeyColorSelected >= 0 && perKeyColorSelected < PerKeySlotCount)
                 DrawPerKeyColorEditor(perKeyColorSelected);
 
-            if (GUILayout.Button(I18n.Tr("per_key_color_reset")))
+            if (KeyViewerUiTheme.Button(I18n.Tr("per_key_color_reset")))
             { Settings.Data.InitPerKeyColors(); UpdateAllKeyColors(); SaveSettingsFromGui(); }
-            if (GUILayout.Button(I18n.Tr("auto_rainbow")))
+            if (KeyViewerUiTheme.Button(I18n.Tr("auto_rainbow")))
                 AutoAssignRainbowColors();
 
             GUILayout.EndVertical();
@@ -567,7 +571,7 @@ namespace JipperKeyViewer.KeyViewer
                 GUI.backgroundColor = Color.Lerp(c, Color.white, 0.4f);
             else
                 GUI.backgroundColor = c;
-            bool pressed = GUILayout.Button(label, perKeyBtnStyle);
+            bool pressed = KeyViewerUiTheme.Button(label, perKeyBtnStyle);
             GUI.backgroundColor = Color.white;
             if (pressed)
             {
@@ -646,7 +650,9 @@ namespace JipperKeyViewer.KeyViewer
             for (int ti = 0; ti < typeOrder.Length; ti++)
             {
                 int t = typeOrder[ti];
-                if (!DrawColorFoldout(t, typeNames[t])) continue;
+                bool expanded = DrawColorFoldout(t, typeNames[t]);
+                using var palette = new KeyViewerUiTheme.FoldoutBody(nameof(perKeyColorTypeIndex), expanded, t);
+                if (!palette.Visible) continue;
 
                 GUILayout.BeginHorizontal();
                 GUILayout.Space(15);
@@ -744,6 +750,7 @@ namespace JipperKeyViewer.KeyViewer
         private static readonly string[] EditorColorPickerNames = BuildColorPickerNames(EditorColorPickerPrefix);
         private readonly GUILayoutOption ChannelLabelWidth = GUILayout.Width(40f);
         private readonly GUILayoutOption ChannelSliderWidth = GUILayout.Width(128f);
+        private readonly GUILayoutOption editorChannelSliderWidth = GUILayout.Width(88f);
         private readonly GUILayoutOption ChannelEditWidth = GUILayout.Width(72f);
         private readonly GUILayoutOption HexEditWidth = GUILayout.Width(160f);
         private readonly GUILayoutOption PreviewLabelWidth = GUILayout.Width(80f);
@@ -897,7 +904,7 @@ namespace JipperKeyViewer.KeyViewer
                     Keys[s].value.text = newCount.ToString();
                 SaveSettingsFromGui();
             }
-            if (GUILayout.Button(perKeyResetLabelText[s], redBtnStyle))
+            if (KeyViewerUiTheme.Button(perKeyResetLabelText[s], redBtnStyle))
             {
                 // Give this key's presses back to the Total, mirroring the FreeMake reset —
                 // previously the per-key reset zeroed the count but left the Total counting

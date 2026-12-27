@@ -82,8 +82,34 @@ internal static partial class Program
             "explicit JSON gradients remain active alongside stylesheet colors");
     }
 
+    private static void ImageKeyTiming()
+    {
+        var assembly = typeof(KeyViewer).Assembly;
+        var clipType = assembly.GetType("JipperKeyViewer.KeyViewer.Util.KvImageClip", true)!;
+        var playback = assembly.GetType("JipperKeyViewer.KeyViewer.Rendering.KvImagePlayback", true)!;
+        object clip = Activator.CreateInstance(clipType, Hidden, null,
+            new object[] { new[] { 120, 360, 540 }, 64, 64, 49152L }, null)!;
+        var frame = Method(clipType, "FrameIndex").CreateDelegate<Func<long, int>>(clip);
+        Check(new long[] { 0, 119, 120, 359, 360, 539, 540, 1080 }.Select(frame).SequenceEqual(new[] { 0, 0, 1, 1, 2, 2, 0, 0 }),
+            "GIF timing observes individual delays and loops on the exact cycle boundary");
+        object player = Activator.CreateInstance(playback, Hidden, null, new[] { clip, clip, clip, clip }, null)!;
+        var sample = Method(playback, "Sample");
+        string Phase(bool down, long now)
+        {
+            sample.Invoke(player, new object?[] { down, now, null, null, null });
+            return playback.GetProperty("Phase", Hidden)!.GetValue(player)!.ToString()!;
+        }
+        Check(Phase(false, 0) == "Idle" && Phase(true, 1) == "Press" && Phase(true, 541) == "Hold"
+            && Phase(false, 550) == "Release" && Phase(false, 1090) == "Idle", "one-shot edges return to the correct loop");
+        Check(Phase(true, 1100) == "Press" && Phase(false, 1101) == "Release" && Phase(true, 1102) == "Press"
+            && Phase(true, 1641) == "Press" && Phase(true, 1642) == "Hold", "a rapid re-press interrupts release and restarts its own clock");
+        Method(playback, "Reset").Invoke(player, new object[] { true, 2000L });
+        Check(Phase(true, 2000) == "Hold", "rebuilding with an already held key skips the press transition");
+    }
+
     private static void AuditRuntimeRendering()
     {
+        ImageKeyTiming();
         Type viewerType = typeof(KeyViewer);
         var show = Method(viewerType, "ResolveStatTextVisibility")
             .CreateDelegate<Func<FmNode?, bool, bool, (bool, bool)>>();

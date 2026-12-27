@@ -5,7 +5,7 @@ namespace JipperKeyViewer.KeyViewer
 {
     /// <summary>Scoped skin and colours for the settings panel and FreeMake window.
     /// The clone preserves the loader's font metrics while applying a consistent graphite control palette.</summary>
-    internal static class KeyViewerUiTheme
+    internal static partial class KeyViewerUiTheme
     {
         internal static readonly Color Canvas = new Color(0.063f, 0.066f, 0.078f, 1f);
         internal static readonly Color Window = new Color(0.055f, 0.058f, 0.069f, 0.985f);
@@ -17,7 +17,10 @@ namespace JipperKeyViewer.KeyViewer
         internal static readonly Color Selection = new Color(0.200f, 0.212f, 0.251f, 1f);
         internal static readonly Color Danger = new Color(0.710f, 0.239f, 0.267f, 1f);
         private static readonly Color Highlight = Accent;
-        internal const float WindowRadius = 18f;
+        internal const int WindowRadius = 18;
+        private static readonly PanelShadow FloatingShadow = new PanelShadow(WindowRadius, 34, 9, 0.54f);
+        private static readonly PanelShadow BodyShadow = new PanelShadow(WindowRadius, 17, 5, 0.54f);
+        private static readonly PanelShadow SectionShadow = new PanelShadow(12, 5, 2, 0.48f);
 
         private static GUISkin cachedSkin;
         private static GUISkin sourceSkin;
@@ -27,35 +30,22 @@ namespace JipperKeyViewer.KeyViewer
         private static GUIStyle pageTitleStyle;
         private static GUIStyle settingsTitleStyle;
         private static GUIStyle navStyle;
-        private static GUIStyle navSelectedStyle;
         private static GUIStyle navTextStyle;
         private static GUIStyle navSelectedTextStyle;
-        private static GUIStyle navDisclosureStyle;
         private static GUIStyle subNavStyle;
         private static GUIStyle subNavSelectedStyle;
         private static GUIStyle foldoutStyle;
         private static GUIStyle editorPanelStyle;
         private static GUIStyle editorCanvasStyle;
-        private static GUIStyle editorToolbarStyle;
-        private static GUIStyle editorToolbarButtonStyle;
         private static GUIStyle editorToolButtonStyle;
-        private static GUIStyle editorSectionTitleStyle;
-        private static GUIStyle editorMutedStyle;
-        private static GUIStyle editorLayerStyle;
-        private static GUIStyle editorLayerSelectedStyle;
-        private static GUIStyle editorFooterStyle;
-        private static GUIStyle navRailStyle;
         private static GUIStyle contentCardStyle;
         private static GUIStyle sliderStyle;
         private static GUIStyle sliderThumbStyle;
         private static GUIStyle toggleLayoutStyle;
         private static GUIStyle toggleLabelStyle;
-        private static GUIStyle toggleHoverStyle;
         private static GUIStyle sliderLayoutStyle;
         private static GUIStyle segmentLabelStyle;
         private static GUIStyle segmentIdleStyle;
-        private static GUIStyle segmentHoverStyle;
-        private static GUIStyle segmentSelectedStyle;
         private static Texture2D segmentIdleTexture;
         private static Texture2D segmentHoverTexture;
         private static Texture2D segmentSelectedTexture;
@@ -79,24 +69,16 @@ namespace JipperKeyViewer.KeyViewer
         private static Texture2D fieldHoverTexture;
         private static Texture2D editorPanelTexture;
         private static Texture2D editorCanvasTexture;
-        private static Texture2D editorToolbarTexture;
-        private static Texture2D editorSelectedTexture;
-        private static Texture2D windowTexture;
         private static Texture2D windowShadowTexture;
         private static Texture2D contentCardTexture;
-        private static Texture2D navIdleTexture;
         private static Texture2D navHoverTexture;
-        private static Texture2D navSelectedTexture;
-        private static Texture2D navRailTexture;
         private static Texture2D scrollbarTrackTexture;
         private static Texture2D scrollbarThumbTexture;
         private static Texture2D scrollbarThumbHoverTexture;
         private static Texture2D scrollbarThumbActiveTexture;
         private static GUIStyle windowShadowStyle;
-        private static readonly Dictionary<int, float> switchProgress = new Dictionary<int, float>();
         private static readonly Dictionary<int, Vector2> sliderDragStart = new Dictionary<int, Vector2>();
-        private static readonly Dictionary<int, float> sliderHoverProgress = new Dictionary<int, float>();
-        private static readonly Dictionary<int, Vector2> segmentSelectionProgress = new Dictionary<int, Vector2>();
+        private static readonly Dictionary<int, Rect> segmentSelectionProgress = new Dictionary<int, Rect>();
 
         internal static GUIStyle ProfileStyle
         {
@@ -117,19 +99,8 @@ namespace JipperKeyViewer.KeyViewer
             get { EnsureStyles(); return settingsTitleStyle; }
         }
 
-        internal static GUIStyle NavStyle
-        {
-            get { EnsureStyles(); return navStyle; }
-        }
-
-        internal static GUIStyle NavSelectedStyle
-        {
-            get { EnsureStyles(); return navSelectedStyle; }
-        }
-
         internal static GUIStyle NavTextStyle { get { EnsureStyles(); return navTextStyle; } }
         internal static GUIStyle NavSelectedTextStyle { get { EnsureStyles(); return navSelectedTextStyle; } }
-        internal static GUIStyle NavDisclosureStyle { get { EnsureStyles(); return navDisclosureStyle; } }
 
         internal static GUIStyle SubNavStyle
         {
@@ -152,32 +123,21 @@ namespace JipperKeyViewer.KeyViewer
 
         internal static GUIStyle EditorPanelStyle { get { EnsureStyles(); return editorPanelStyle; } }
         internal static GUIStyle EditorCanvasStyle { get { EnsureStyles(); return editorCanvasStyle; } }
-        internal static GUIStyle EditorToolbarStyle { get { EnsureStyles(); return editorToolbarStyle; } }
-        internal static GUIStyle EditorToolbarButtonStyle { get { EnsureStyles(); return editorToolbarButtonStyle; } }
         internal static GUIStyle EditorToolButtonStyle { get { EnsureStyles(); return editorToolButtonStyle; } }
-        internal static GUIStyle EditorSectionTitleStyle { get { EnsureStyles(); return editorSectionTitleStyle; } }
-        internal static GUIStyle EditorMutedStyle { get { EnsureStyles(); return editorMutedStyle; } }
-        internal static GUIStyle EditorLayerStyle { get { EnsureStyles(); return editorLayerStyle; } }
-        internal static GUIStyle EditorLayerSelectedStyle { get { EnsureStyles(); return editorLayerSelectedStyle; } }
-        internal static GUIStyle EditorFooterStyle { get { EnsureStyles(); return editorFooterStyle; } }
-        internal static GUIStyle NavRailStyle { get { EnsureStyles(); return navRailStyle; } }
         internal static GUIStyle ContentCardStyle { get { EnsureStyles(); return contentCardStyle; } }
+
         internal static void DrawWindowShadow(Rect rect)
         {
             if (Event.current.type != EventType.Repaint) return;
             if (windowShadowTexture == null)
             {
-                windowShadowTexture = CreateShadowTexture(96, 96);
-                windowShadowStyle = new GUIStyle
-                {
-                    border = new RectOffset(48, 48, 48, 48),
-                    overflow = new RectOffset(4, 4, 5, 8),
-                    margin = new RectOffset(0, 0, 0, 0)
-                };
+                windowShadowTexture = FloatingShadow.CreateTexture("JKV UI window shadow", null);
+                windowShadowStyle = new GUIStyle { border = FloatingShadow.SliceBorder() };
                 windowShadowStyle.normal.background = windowShadowTexture;
             }
-            windowShadowStyle.Draw(new Rect(rect.x - 26f, rect.y - 18f, rect.width + 52f, rect.height + 44f),
-                false, false, false, false);
+            int pad = FloatingShadow.Padding;
+            var shadow = new Rect(rect.x - pad, rect.y - pad, rect.width + pad * 2, rect.height + pad * 2);
+            windowShadowStyle.Draw(shadow, false, false, false, false);
         }
 
         internal static GUIStyle SliderStyle
@@ -211,22 +171,20 @@ namespace JipperKeyViewer.KeyViewer
             return new Scope(previousSkin, previousContent, previousBackground);
         }
 
-        internal static bool Switch(bool value, string label, params GUILayoutOption[] options)
+        internal static bool CompactSwitch(bool value, string label, params GUILayoutOption[] options)
         {
             EnsureStyles();
-            Rect row = GUILayoutUtility.GetRect(new GUIContent(label ?? string.Empty), toggleLayoutStyle, options);
+            var content = ButtonLabel(label ?? string.Empty);
+            Rect row = GUILayoutUtility.GetRect(content, toggleLayoutStyle, options);
             int controlId = GUIUtility.GetControlID(FocusType.Passive, row);
             bool nextValue = GUI.Toggle(row, value, GUIContent.none, toggleLayoutStyle);
             Event current = Event.current;
             if (current == null || current.type != EventType.Repaint) return nextValue;
 
-            float target = nextValue ? 1f : 0f;
-            if (!switchProgress.TryGetValue(controlId, out float progress)) progress = target;
-            progress = Mathf.MoveTowards(progress, target, Mathf.Clamp(Time.unscaledDeltaTime, 0f, 0.05f) / 0.12f);
-            switchProgress[controlId] = progress;
             bool hovered = GUI.enabled && row.Contains(current.mousePosition);
-            bool compact = row.width < 116f;
-            float eased = Mathf.SmoothStep(0f, 1f, progress);
+            Motion motion = Sample(controlId, hovered, selected: nextValue, item: SwitchItem);
+            toggleLabelStyle.fontSize = 13;
+            bool compact = row.width < 116f || toggleLabelStyle.CalcSize(content).x > row.width - 76f;
             const float trackWidth = 40f;
             const float trackHeight = 18f;
             Rect track = new Rect(row.xMax - trackWidth - 12f, row.center.y - trackHeight * 0.5f, trackWidth, trackHeight);
@@ -239,34 +197,24 @@ namespace JipperKeyViewer.KeyViewer
                 if (!GUI.enabled) GUI.color = previousColor * new Color(0.62f, 0.62f, 0.66f, 1f);
                 if (compact)
                 {
-                    Texture background = nextValue ? segmentSelectedTexture
-                        : hovered ? segmentHoverTexture : segmentIdleTexture;
-                    GUI.DrawTexture(row, background, ScaleMode.StretchToFill, true, 0f, Color.white, 0f, 8);
+                    DrawSegmentFace(row, GUIContent.none, motion);
                     toggleLabelStyle.fontSize = 10;
                     toggleLabelStyle.alignment = TextAnchor.MiddleCenter;
-                    toggleLabelStyle.normal.textColor = nextValue || hovered ? Text : Muted;
+                    toggleLabelStyle.normal.textColor = Color.Lerp(Muted, Text, Mathf.Max(motion.On, motion.Hot));
                     GUI.Label(text, label ?? string.Empty, toggleLabelStyle);
-                    float indicatorAlpha = Mathf.Max(nextValue ? eased : 0f, hovered ? 0.55f : 0f);
+                    float indicatorAlpha = Mathf.Max(motion.On, motion.Hot * 0.55f);
                     if (indicatorAlpha > 0.001f)
                         DrawTintedTexture(new Rect(row.x + 10f, row.yMax - 2f, Mathf.Max(0f, row.width - 20f), 2f),
                             Texture2D.whiteTexture, new Color(Accent.r, Accent.g, Accent.b, indicatorAlpha));
                 }
                 else
                 {
-                    if (hovered) toggleHoverStyle.Draw(row, false, true, false, false);
-                    toggleLabelStyle.fontSize = 13;
+                    DrawHighlight(row, motion.Hot);
                     toggleLabelStyle.alignment = TextAnchor.MiddleLeft;
                     toggleLabelStyle.normal.textColor = Text;
                     GUI.Label(text, label ?? string.Empty, toggleLabelStyle);
 
-                    Color trackColor = Color.Lerp(new Color(0.20f, 0.21f, 0.25f, 1f), Accent, eased);
-                    if (hovered) trackColor = Color.Lerp(trackColor, Color.white, 0.08f);
-                    DrawTintedTexture(track, switchTrackShape, trackColor);
-                    float thumbSize = trackHeight - 6f;
-                    float thumbX = Mathf.Lerp(track.x + 3f, track.xMax - thumbSize - 3f, eased);
-                    Rect thumb = new Rect(thumbX, track.center.y - thumbSize * 0.5f, thumbSize, thumbSize);
-                    Color thumbColor = Color.Lerp(new Color(0.66f, 0.68f, 0.72f, 1f), Window, eased);
-                    DrawTintedTexture(thumb, switchThumbShape, thumbColor);
+                    DrawSwitchTrack(track, motion);
                 }
             }
             finally
@@ -277,9 +225,13 @@ namespace JipperKeyViewer.KeyViewer
         }
 
         internal static float HorizontalSlider(float value, float min, float max, params GUILayoutOption[] options)
+            => HorizontalSlider(value, min, max, 0.01f, options);
+
+        internal static float HorizontalSlider(float value, float min, float max, float arrowFraction, params GUILayoutOption[] options)
         {
             EnsureStyles();
             Rect area = GUILayoutUtility.GetRect(GUIContent.none, sliderLayoutStyle, options);
+            int controlId = GUIUtility.GetControlID(FocusType.Keyboard, area);
             if (Event.current == null || max <= min || area.width <= 0f) return value;
 
             const float thumbSize = 14f;
@@ -287,7 +239,7 @@ namespace JipperKeyViewer.KeyViewer
             float right = area.xMax - thumbSize * 0.5f;
             float span = Mathf.Max(1f, right - left);
             float normalized = Mathf.Clamp01((value - min) / (max - min));
-            int controlId = GUIUtility.GetControlID(FocusType.Keyboard, area);
+            bool changed = false;
             Event current = Event.current;
             if (GUI.enabled)
             {
@@ -298,6 +250,7 @@ namespace JipperKeyViewer.KeyViewer
                         {
                             GUIUtility.hotControl = controlId;
                             GUIUtility.keyboardControl = controlId;
+                            changed = true;
                             normalized = Mathf.Clamp01((current.mousePosition.x - left) / span);
                             float scaleX = GUI.matrix.m00 > 0.001f ? GUI.matrix.m00 : 1f;
                             sliderDragStart[controlId] = new Vector2(Input.mousePosition.x / scaleX, normalized);
@@ -308,6 +261,7 @@ namespace JipperKeyViewer.KeyViewer
                         if (GUIUtility.hotControl == controlId && sliderDragStart.TryGetValue(controlId, out Vector2 start))
                         {
                             float scaleX = GUI.matrix.m00 > 0.001f ? GUI.matrix.m00 : 1f;
+                            changed = true;
                             normalized = Mathf.Clamp01(start.y + (Input.mousePosition.x / scaleX - start.x) / span);
                             current.Use();
                         }
@@ -322,13 +276,14 @@ namespace JipperKeyViewer.KeyViewer
                     case EventType.KeyDown:
                         if (GUIUtility.keyboardControl == controlId)
                         {
-                            if (current.keyCode == KeyCode.LeftArrow || current.keyCode == KeyCode.DownArrow) normalized -= 0.01f;
-                            else if (current.keyCode == KeyCode.RightArrow || current.keyCode == KeyCode.UpArrow) normalized += 0.01f;
+                            if (current.keyCode == KeyCode.LeftArrow || current.keyCode == KeyCode.DownArrow) normalized -= arrowFraction;
+                            else if (current.keyCode == KeyCode.RightArrow || current.keyCode == KeyCode.UpArrow) normalized += arrowFraction;
                             else if (current.keyCode == KeyCode.PageDown) normalized -= 0.1f;
                             else if (current.keyCode == KeyCode.PageUp) normalized += 0.1f;
                             else if (current.keyCode == KeyCode.Home) normalized = 0f;
                             else if (current.keyCode == KeyCode.End) normalized = 1f;
                             else break;
+                            changed = true;
                             normalized = Mathf.Clamp01(normalized);
                             current.Use();
                         }
@@ -340,37 +295,39 @@ namespace JipperKeyViewer.KeyViewer
             {
                 bool hovered = GUI.enabled && area.Contains(current.mousePosition);
                 bool dragging = GUIUtility.hotControl == controlId;
-                if (!sliderHoverProgress.TryGetValue(controlId, out float hover)) hover = hovered ? 1f : 0f;
-                hover = Mathf.MoveTowards(hover, hovered || dragging ? 1f : 0f,
-                    Mathf.Clamp(Time.unscaledDeltaTime, 0f, 0.05f) / 0.12f);
-                sliderHoverProgress[controlId] = hover;
+                Motion motion = Sample(controlId, hovered || dragging, dragging, item: SliderItem);
+                float hover = motion.Hot;
 
                 float center = left + span * normalized;
                 float centerY = area.center.y;
                 DrawSliderCapsule(new Rect(left, centerY - 2f, right - left, 4f),
                     new Color(1f, 1f, 1f, Mathf.Lerp(0.16f, 0.28f, hover)));
                 DrawSliderCapsule(new Rect(left, centerY - 2f, center - left, 4f), Accent);
+                if (hover > 0f)
+                {
+                    float radius = Mathf.Lerp(thumbSize * 0.5f, 11f, hover);
+                    DrawTintedTexture(new Rect(center - radius, centerY - radius, radius * 2f, radius * 2f),
+                        sliderCircleShape, new Color(Accent.r, Accent.g, Accent.b, 0.2f * hover));
+                }
                 float drawnThumb = Mathf.Lerp(thumbSize, 16f, hover);
                 Rect thumb = new Rect(center - drawnThumb * 0.5f, centerY - drawnThumb * 0.5f, drawnThumb, drawnThumb);
                 DrawTintedTexture(thumb, sliderCircleShape, Accent);
-                float dotSize = dragging ? 4f : 5f;
+                float dotSize = Mathf.Lerp(Mathf.Lerp(6f, 8f, hover), 4.5f, motion.Down);
                 Rect dot = new Rect(center - dotSize * 0.5f, centerY - dotSize * 0.5f, dotSize, dotSize);
                 DrawTintedTexture(dot, sliderCircleShape, new Color(0.16f, 0.17f, 0.20f, 1f));
             }
-            return min + normalized * (max - min);
+            return changed ? min + normalized * (max - min) : value;
         }
 
-        internal static int SelectionGrid(int selected, string[] labels, int columns, params GUILayoutOption[] options)
+        internal static int SelectionGrid(int selected, string[] labels, int columns)
         {
             EnsureStyles();
             if (labels == null || labels.Length == 0) return -1;
             columns = Mathf.Clamp(columns, 1, labels.Length);
             int rows = Mathf.CeilToInt(labels.Length / (float)columns);
-            const float rowHeight = 28f;
-            const float rowGap = 4f;
-            float totalHeight = rows * rowHeight + Mathf.Max(0, rows - 1) * rowGap;
+            float totalHeight = rows * SegmentHeight + (rows - 1) * SegmentGap;
             Rect area = GUILayoutUtility.GetRect(GUIContent.none, segmentLabelStyle,
-                GUILayout.ExpandWidth(true), GUILayout.MinHeight(totalHeight));
+                GUILayout.ExpandWidth(true), GUILayout.Height(totalHeight));
             int controlId = GUIUtility.GetControlID(FocusType.Keyboard, area);
             int next = selected >= 0 && selected < labels.Length ? selected : -1;
             Event current = Event.current;
@@ -378,11 +335,8 @@ namespace JipperKeyViewer.KeyViewer
             {
                 if (current.type == EventType.MouseDown && current.button == 0 && area.Contains(current.mousePosition))
                 {
-                    int column = Mathf.Clamp(Mathf.FloorToInt((current.mousePosition.x - area.x)
-                        / Mathf.Max(1f, area.width / columns)), 0, columns - 1);
-                    int row = Mathf.Clamp(Mathf.FloorToInt((current.mousePosition.y - area.y) / (rowHeight + rowGap)), 0, rows - 1);
-                    int hit = row * columns + column;
-                    if (hit < labels.Length)
+                    int hit = HitSegment(area, columns, labels.Length, current.mousePosition);
+                    if (hit >= 0)
                     {
                         next = hit;
                         GUIUtility.keyboardControl = controlId;
@@ -403,39 +357,59 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
 
-            float cellWidth = (area.width - (columns - 1) * rowGap) / columns;
-            float selectedX = 0f;
-            float selectedWidth = 0f;
+            if (current == null || current.type != EventType.Repaint) return next;
             for (int index = 0; index < labels.Length; index++)
             {
-                int row = index / columns;
-                int column = index % columns;
-                Rect cell = new Rect(area.x + column * (cellWidth + rowGap),
-                    area.y + row * (rowHeight + rowGap), cellWidth, rowHeight);
-                bool isSelected = index == next;
-                bool hovered = GUI.enabled && cell.Contains(current != null ? current.mousePosition : Vector2.zero);
-                GUIStyle style = isSelected ? segmentSelectedStyle : hovered ? segmentHoverStyle : segmentIdleStyle;
-                style.Draw(cell, new GUIContent(labels[index] ?? string.Empty), hovered, isSelected, isSelected,
-                    GUIUtility.keyboardControl == controlId);
-                if (isSelected)
-                {
-                    selectedX = cell.x + 10f;
-                    selectedWidth = Mathf.Max(0f, cell.width - 20f);
-                }
+                Rect cell = SegmentCell(area, columns, index);
+                bool active = index == next;
+                bool hover = GUI.enabled && cell.Contains(current.mousePosition);
+                Motion motion = Sample(controlId, hover, selected: active, item: index);
+                DrawSegmentFace(cell, ButtonLabel(labels[index] ?? string.Empty), motion);
             }
-
-            if (selectedWidth > 0f && current != null && current.type == EventType.Repaint)
+            if (next >= 0)
             {
-                if (!segmentSelectionProgress.TryGetValue(controlId, out Vector2 indicator))
-                    indicator = new Vector2(selectedX, selectedWidth);
-                float amount = 1f - Mathf.Exp(-18f * Mathf.Clamp(Time.unscaledDeltaTime, 0f, 0.05f));
-                indicator.x = Mathf.Lerp(indicator.x, selectedX, amount);
-                indicator.y = Mathf.Lerp(indicator.y, selectedWidth, amount);
-                segmentSelectionProgress[controlId] = indicator;
-                DrawTintedTexture(new Rect(indicator.x, area.yMax - 2f, indicator.y, 2f),
-                    Texture2D.whiteTexture, Accent);
+                Rect target = SegmentMarker(SegmentCell(area, columns, next));
+                target.position -= area.position;
+                segmentSelectionProgress.TryGetValue(controlId, out Rect previous);
+                Rect marker = AnimateMarker(previous, target);
+                segmentSelectionProgress[controlId] = marker;
+                marker.position += area.position;
+                DrawAccent(marker);
             }
             return next;
+        }
+
+        private static void DrawSegmentFace(Rect cell, GUIContent content, Motion motion)
+        {
+            if (motion.On < 1f) DrawButtonFace(cell, content, segmentIdleStyle, motion.Hot, false, 1f);
+            if (motion.On > 0f) DrawButtonFace(cell, content, segmentIdleStyle, 0f, true, motion.On);
+        }
+
+        private const float SegmentHeight = 28f, SegmentGap = 4f;
+
+        internal static Rect SegmentCell(Rect area, int columns, int index)
+        {
+            float width = Mathf.Max(0f, (area.width - (columns - 1) * SegmentGap) / columns);
+            return new Rect(area.x + (index % columns) * (width + SegmentGap),
+                area.y + (index / columns) * (SegmentHeight + SegmentGap), width, SegmentHeight);
+        }
+
+        internal static int HitSegment(Rect area, int columns, int count, Vector2 point)
+        {
+            for (int i = 0; i < count; i++)
+                if (SegmentCell(area, columns, i).Contains(point)) return i;
+            return -1;
+        }
+
+        internal static Rect SegmentMarker(Rect cell)
+            => new Rect(cell.x + 10f, cell.yMax - 2f, Mathf.Max(0f, cell.width - 20f), 2f);
+
+        internal static Rect AnimateMarker(Rect previous, Rect target)
+        {
+            if (previous.width <= 0f) return target;
+            float amount = 1f - Mathf.Exp(-18f * Mathf.Min(Time.unscaledDeltaTime, 0.05f));
+            return new Rect(Vector2.Lerp(previous.position, target.position, amount),
+                Vector2.Lerp(previous.size, target.size, amount));
         }
 
         private static void ReleaseSlider(int controlId, Event current)
@@ -448,7 +422,7 @@ namespace JipperKeyViewer.KeyViewer
         private static void DrawSliderCapsule(Rect rect, Color color)
         {
             if (rect.width <= 0f || rect.height <= 0f) return;
-            float cap = Mathf.Min(rect.height, rect.width * 0.5f);
+            float cap = Mathf.Min(rect.height, rect.width) * 0.5f;
             float diameter = cap * 2f;
             Rect center = new Rect(rect.x + cap, rect.y, Mathf.Max(0f, rect.width - diameter), rect.height);
             DrawTintedTexture(center, Texture2D.whiteTexture, color);
@@ -468,24 +442,16 @@ namespace JipperKeyViewer.KeyViewer
         {
             if (ReferenceEquals(sourceSkin, currentSkin) && themedSkin != null) return;
 
+            if (themedSkin != null) UnityEngine.Object.Destroy(themedSkin);
             sourceSkin = currentSkin;
             themedSkin = UnityEngine.Object.Instantiate(currentSkin);
             themedSkin.name = "JKV settings theme";
             themedSkin.hideFlags = HideFlags.HideAndDontSave;
-            if (contentCardTexture == null) contentCardTexture = CreatePanel3DTexture(64, 18f);
+            if (contentCardTexture == null)
+                contentCardTexture = SectionShadow.CreateTexture("JKV UI raised settings card", Panel, gradient: true);
             GUIStyle box = themedSkin.box;
-            box.normal.background = contentCardTexture;
-            box.hover.background = box.normal.background;
-            box.active.background = box.normal.background;
+            SectionShadow.ApplyTo(box, contentCardTexture);
             box.padding = new RectOffset(12, 12, 8, 8);
-            box.border = new RectOffset(16, 16, 16, 16);
-
-            GUIStyle window = themedSkin.window;
-            window.normal.background = windowTexture ?? (windowTexture = CreateRoundedTexture(64, 64, WindowRadius, Window));
-            window.focused.background = window.normal.background;
-            window.normal.textColor = window.focused.textColor = Text;
-            window.padding = new RectOffset(16, 16, 18, 16);
-            window.border = new RectOffset(18, 18, 18, 18);
 
             GUIStyle button = themedSkin.button;
             button.normal.background = buttonTexture ?? (buttonTexture = CreateRoundedTexture(32, 32, 9f, Control));
@@ -509,9 +475,9 @@ namespace JipperKeyViewer.KeyViewer
 
             GUIStyle field = themedSkin.textField;
             field.normal.background = fieldTexture ?? (fieldTexture = CreateRoundedTexture(32, 32, 6f,
-                new Color(0.075f, 0.086f, 0.108f, 1f)));
+                new Color32(34, 37, 45, 255)));
             field.hover.background = fieldHoverTexture ?? (fieldHoverTexture = CreateRoundedTexture(32, 32, 6f,
-                new Color(0.095f, 0.112f, 0.140f, 1f)));
+                new Color32(48, 51, 63, 255)));
             field.focused.background = field.hover.background;
             field.normal.textColor = field.hover.textColor = field.focused.textColor = Text;
             field.padding = new RectOffset(9, 9, 5, 5);
@@ -520,6 +486,7 @@ namespace JipperKeyViewer.KeyViewer
 
             themedSkin.label.normal.textColor = Text;
             themedSkin.label.richText = true;
+            themedSkin.label.wordWrap = true;
             GUIStyle toggle = themedSkin.toggle;
             toggle.fontSize = 12;
             toggle.alignment = TextAnchor.MiddleLeft;
@@ -619,33 +586,23 @@ namespace JipperKeyViewer.KeyViewer
         {
             if (ReferenceEquals(cachedSkin, GUI.skin) && cachedFont == GUI.skin.font
                 && profileStyle != null
-                && editorPanelStyle != null && editorLayerSelectedStyle != null
-                && navSelectedStyle != null && navTextStyle != null
-                && navSelectedTextStyle != null && navDisclosureStyle != null
+                && editorPanelStyle != null && editorToolButtonStyle != null
+                && navTextStyle != null
+                && navSelectedTextStyle != null
                 && subNavSelectedStyle != null
                 && contentCardStyle != null && toggleLayoutStyle != null
                 && toggleLabelStyle != null && sliderLayoutStyle != null
-                && segmentLabelStyle != null && segmentIdleStyle != null
-                && segmentHoverStyle != null && segmentSelectedStyle != null)
+                && segmentLabelStyle != null && segmentIdleStyle != null)
                 return;
 
             cachedSkin = GUI.skin;
             cachedFont = GUI.skin.font;
 
             if (editorPanelTexture == null)
-                editorPanelTexture = CreateRoundedTexture(64, 64, 12f, Panel);
+                editorPanelTexture = SectionShadow.CreateTexture("JKV UI section", Panel);
             if (editorCanvasTexture == null)
-                editorCanvasTexture = CreateRoundedTexture(64, 64, 12f, Canvas);
-            if (editorToolbarTexture == null)
-                editorToolbarTexture = CreateRoundedTexture(64, 64, 12f, Window);
-            if (editorSelectedTexture == null)
-                editorSelectedTexture = CreateSelectionTexture(Selection, Highlight);
-            if (navIdleTexture == null) navIdleTexture = CreateRoundedTexture(64, 64, 12f, new Color(1f, 1f, 1f, 0f));
+                editorCanvasTexture = SectionShadow.CreateTexture("JKV UI layer group", Canvas);
             if (navHoverTexture == null) navHoverTexture = CreateRoundedTexture(64, 64, 12f, new Color(1f, 1f, 1f, 0.07f));
-            if (navSelectedTexture == null)
-                navSelectedTexture = CreateRoundedTexture(64, 64, 12f, new Color(1f, 1f, 1f, 0.08f));
-            if (navRailTexture == null)
-                navRailTexture = CreateRoundedTexture(64, 64, 16f, new Color(0.065f, 0.072f, 0.086f, 0.98f));
             if (segmentIdleTexture == null)
                 segmentIdleTexture = CreateRoundedTexture(64, 32, 8f, new Color(0.13f, 0.14f, 0.16f, 0.92f));
             if (segmentHoverTexture == null)
@@ -677,28 +634,13 @@ namespace JipperKeyViewer.KeyViewer
 
             settingsTitleStyle = new GUIStyle(pageTitleStyle)
             {
-                fontSize = 30,
+                fontSize = 38,
                 alignment = TextAnchor.MiddleLeft,
                 clipping = TextClipping.Clip
             };
             settingsTitleStyle.normal.textColor = Text;
 
-            navRailStyle = new GUIStyle
-            {
-                padding = new RectOffset(0, 0, 0, 0),
-                margin = new RectOffset(0, 0, 0, 0),
-                border = new RectOffset(16, 16, 16, 16)
-            };
-            navRailStyle.normal.background = navRailTexture;
-
-            contentCardStyle = new GUIStyle
-            {
-                border = new RectOffset(18, 18, 18, 18),
-                padding = new RectOffset(18, 18, 12, 14),
-                overflow = new RectOffset(4, 4, 4, 5),
-                margin = new RectOffset(0, 0, 0, 0)
-            };
-            contentCardStyle.normal.background = contentCardTexture;
+            ConfigureModernStyles();
 
             toggleLayoutStyle = new GUIStyle(GUI.skin.toggle)
             {
@@ -728,7 +670,7 @@ namespace JipperKeyViewer.KeyViewer
             toggleLabelStyle.normal.textColor = Text;
             segmentLabelStyle = new GUIStyle(GUI.skin.label)
             {
-                fontSize = 12,
+                fontSize = 14,
                 alignment = TextAnchor.MiddleCenter,
                 clipping = TextClipping.Clip,
                 wordWrap = false,
@@ -746,22 +688,8 @@ namespace JipperKeyViewer.KeyViewer
             segmentIdleStyle.normal.background = segmentIdleTexture;
             segmentIdleStyle.hover.background = segmentHoverTexture;
             segmentIdleStyle.active.background = segmentHoverTexture;
-            segmentHoverStyle = new GUIStyle(segmentIdleStyle);
-            segmentHoverStyle.normal.background = segmentHoverTexture;
-            segmentSelectedStyle = new GUIStyle(segmentIdleStyle);
-            segmentSelectedStyle.normal.background = segmentSelectedTexture;
-            segmentSelectedStyle.hover.background = segmentSelectedTexture;
-            segmentSelectedStyle.active.background = segmentSelectedTexture;
-            segmentSelectedStyle.onNormal.background = segmentSelectedTexture;
-            segmentSelectedStyle.onHover.background = segmentSelectedTexture;
-            segmentSelectedStyle.normal.textColor = segmentSelectedStyle.hover.textColor = Text;
-            segmentSelectedStyle.focused.textColor = Text;
-            toggleHoverStyle = new GUIStyle
-            {
-                border = new RectOffset(12, 12, 12, 12),
-                margin = new RectOffset(0, 0, 0, 0)
-            };
-            toggleHoverStyle.normal.background = navHoverTexture;
+            segmentIdleStyle.onNormal.background = segmentSelectedTexture;
+            segmentIdleStyle.onNormal.textColor = Text;
             sliderLayoutStyle = new GUIStyle(GUI.skin.horizontalSlider)
             {
                 fixedHeight = 24f,
@@ -770,89 +698,15 @@ namespace JipperKeyViewer.KeyViewer
                 stretchWidth = true
             };
 
-            navStyle = new GUIStyle(GUI.skin.button)
-            {
-                fontSize = 15,
-                alignment = TextAnchor.MiddleLeft,
-                clipping = TextClipping.Clip,
-                wordWrap = false,
-                padding = new RectOffset(12, 8, 5, 5)
-            };
-            navStyle.normal.textColor = Muted;
-            navStyle.normal.background = navIdleTexture;
-            navStyle.hover.background = navHoverTexture;
-            navStyle.active.background = navHoverTexture;
-            navStyle.focused.background = navHoverTexture;
-            navStyle.hover.textColor = Text;
-            navStyle.active.textColor = Text;
-            navStyle.focused.textColor = Text;
-            navSelectedStyle = new GUIStyle(navStyle);
-            navSelectedStyle.normal.background = navSelectedTexture;
-            navSelectedStyle.hover.background = navSelectedTexture;
-            navSelectedStyle.active.background = navSelectedTexture;
-            navSelectedStyle.focused.background = navSelectedTexture;
-            navSelectedStyle.normal.textColor = Text;
-            navSelectedStyle.hover.textColor = Text;
-            navSelectedStyle.active.textColor = Text;
-            navSelectedStyle.focused.textColor = Text;
-
-            navTextStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 15,
-                alignment = TextAnchor.MiddleLeft,
-                clipping = TextClipping.Clip,
-                wordWrap = false,
-                padding = new RectOffset(0, 0, 0, 0),
-                margin = new RectOffset(0, 0, 0, 0)
-            };
-            navTextStyle.normal.textColor = Muted;
-            navTextStyle.hover.textColor = Text;
-            navSelectedTextStyle = new GUIStyle(navTextStyle);
-            navSelectedTextStyle.normal.textColor = Text;
-            navSelectedTextStyle.hover.textColor = Text;
-            navDisclosureStyle = new GUIStyle(navTextStyle)
-            {
-                alignment = TextAnchor.MiddleCenter,
-                fontSize = 13
-            };
-            navDisclosureStyle.normal.textColor = Muted;
-            navDisclosureStyle.hover.textColor = Text;
-
-            subNavStyle = new GUIStyle(GUI.skin.button)
-            {
-                fontSize = 12,
-                alignment = TextAnchor.MiddleLeft,
-                clipping = TextClipping.Clip,
-                wordWrap = false,
-                padding = new RectOffset(8, 6, 3, 3),
-                margin = new RectOffset(1, 2, 1, 1)
-            };
-            subNavStyle.normal.background = navIdleTexture;
-            subNavStyle.hover.background = navHoverTexture;
-            subNavStyle.active.background = navHoverTexture;
-            subNavStyle.focused.background = navHoverTexture;
-            subNavStyle.normal.textColor = Muted;
-            subNavStyle.hover.textColor = Text;
-            subNavStyle.active.textColor = Text;
-            subNavStyle.focused.textColor = Text;
-            subNavSelectedStyle = new GUIStyle(subNavStyle);
-            subNavSelectedStyle.normal.background = navHoverTexture;
-            subNavSelectedStyle.hover.background = navHoverTexture;
-            subNavSelectedStyle.active.background = navHoverTexture;
-            subNavSelectedStyle.focused.background = navHoverTexture;
-            subNavSelectedStyle.normal.textColor = Text;
-            subNavSelectedStyle.hover.textColor = Text;
-            subNavSelectedStyle.active.textColor = Accent;
-            subNavSelectedStyle.focused.textColor = Text;
-
             foldoutStyle = new GUIStyle(GUI.skin.button)
             {
-                fontSize = 13,
+                fontSize = 15,
+                fixedHeight = 36f,
                 fontStyle = FontStyle.Bold,
                 alignment = TextAnchor.MiddleLeft,
                 clipping = TextClipping.Clip,
                 wordWrap = false,
-                padding = new RectOffset(8, 8, 5, 5)
+                padding = new RectOffset(30, 8, 5, 5)
             };
             foldoutStyle.normal.textColor = Text;
             foldoutStyle.hover.textColor = Accent;
@@ -877,78 +731,14 @@ namespace JipperKeyViewer.KeyViewer
             editorCanvasStyle.hover.background = editorCanvasTexture;
             editorCanvasStyle.active.background = editorCanvasTexture;
 
-            editorToolbarStyle = new GUIStyle(editorPanelStyle)
+            editorToolButtonStyle = new GUIStyle(GUI.skin.button)
             {
-                padding = new RectOffset(9, 9, 7, 7),
-                margin = new RectOffset(2, 2, 2, 7)
-            };
-            editorToolbarStyle.normal.background = editorToolbarTexture;
-
-            editorToolbarButtonStyle = new GUIStyle(GUI.skin.button)
-            {
-                fontSize = 11,
-                alignment = TextAnchor.MiddleCenter,
+                fontSize = Caption.fontSize,
                 clipping = TextClipping.Clip,
                 wordWrap = false,
-                padding = new RectOffset(8, 8, 4, 4),
-                margin = new RectOffset(2, 2, 1, 1)
+                padding = new RectOffset(4, 4, 4, 4),
+                margin = new RectOffset(2, 2, 2, 2)
             };
-            editorToolButtonStyle = new GUIStyle(editorToolbarButtonStyle)
-            {
-                fontSize = 11,
-                wordWrap = true,
-                padding = new RectOffset(4, 4, 4, 4)
-            };
-
-            editorSectionTitleStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 12,
-                fontStyle = FontStyle.Bold,
-                alignment = TextAnchor.MiddleLeft,
-                clipping = TextClipping.Clip,
-                wordWrap = false
-            };
-            editorSectionTitleStyle.normal.textColor = Text;
-
-            editorMutedStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 10,
-                alignment = TextAnchor.MiddleLeft,
-                clipping = TextClipping.Clip,
-                wordWrap = true
-            };
-            editorMutedStyle.normal.textColor = Muted;
-
-            editorLayerStyle = new GUIStyle(GUI.skin.button)
-            {
-                fontSize = 11,
-                alignment = TextAnchor.MiddleLeft,
-                clipping = TextClipping.Clip,
-                wordWrap = false,
-                padding = new RectOffset(9, 7, 5, 5),
-                margin = new RectOffset(1, 1, 1, 1)
-            };
-            editorLayerStyle.normal.textColor = Muted;
-            editorLayerStyle.hover.textColor = Text;
-            editorLayerStyle.active.textColor = Text;
-            editorLayerStyle.focused.textColor = Text;
-
-            editorLayerSelectedStyle = new GUIStyle(editorLayerStyle);
-            editorLayerSelectedStyle.normal.background = editorSelectedTexture;
-            editorLayerSelectedStyle.hover.background = editorSelectedTexture;
-            editorLayerSelectedStyle.active.background = editorSelectedTexture;
-            editorLayerSelectedStyle.focused.background = editorSelectedTexture;
-            editorLayerSelectedStyle.normal.textColor = Text;
-
-            editorFooterStyle = new GUIStyle(GUI.skin.box)
-            {
-                alignment = TextAnchor.MiddleLeft,
-                padding = new RectOffset(9, 9, 3, 3),
-                margin = new RectOffset(2, 2, 5, 1)
-            };
-            editorFooterStyle.normal.background = editorPanelTexture;
-            editorFooterStyle.hover.background = editorPanelTexture;
-            editorFooterStyle.active.background = editorPanelTexture;
 
             if (sliderTrack == null) sliderTrack = CreateRoundedTexture(16, 8, 3.5f, new Color(0.220f, 0.255f, 0.310f, 1f));
             if (sliderThumb == null) sliderThumb = CreateRoundedTexture(16, 16, 7.5f, Accent);
@@ -1116,59 +906,89 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
-        private static Texture2D CreateShadowTexture(int size, int centerAlpha)
+        // Bake the shadow into the nine-slice margin. Only the painted area expands, so
+        // scroll limits, control hit boxes and the glass cutout use the original rectangles.
+        private readonly struct PanelShadow
         {
-            var texture = new Texture2D(size, size, TextureFormat.RGBA32, false)
-            {
-                name = "JKV UI window shadow",
-                filterMode = FilterMode.Bilinear,
-                hideFlags = HideFlags.HideAndDontSave
-            };
-            var pixels = new Color32[size * size];
-            float center = (size - 1f) * 0.5f;
-            float reach = center - 8f;
-            for (int y = 0; y < size; y++)
-            for (int x = 0; x < size; x++)
-            {
-                float dx = Mathf.Max(Mathf.Abs(x + 0.5f - center) - reach * 0.70f, 0f) / (reach * 0.30f);
-                float dy = Mathf.Max(Mathf.Abs(y + 0.5f - center) - reach * 0.70f, 0f) / (reach * 0.30f);
-                float distance = Mathf.Sqrt(dx * dx + dy * dy);
-                byte alpha = (byte)(Mathf.Clamp01(1f - distance) * centerAlpha);
-                pixels[y * size + x] = new Color32(0, 0, 0, alpha);
-            }
-            texture.SetPixels32(pixels);
-            texture.Apply(false, true);
-            return texture;
-        }
+            private readonly int radius, blur, offsetY;
+            private readonly float opacity;
+            internal int Padding => blur + offsetY + 1;
 
-        private static Texture2D CreatePanel3DTexture(int size, float radius)
-        {
-            var texture = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            internal PanelShadow(int radius, int blur, int offsetY, float opacity)
             {
-                name = "JKV UI raised settings card",
-                filterMode = FilterMode.Bilinear,
-                hideFlags = HideFlags.HideAndDontSave
-            };
-            var pixels = new Color32[size * size];
-            float edge = 0.75f;
-            for (int y = 0; y < size; y++)
-            for (int x = 0; x < size; x++)
-            {
-                float dx = Mathf.Max(Mathf.Max(radius - x - 0.5f, 0f), x + 0.5f - (size - radius));
-                float dy = Mathf.Max(Mathf.Max(radius - y - 0.5f, 0f), y + 0.5f - (size - radius));
-                float distance = Mathf.Sqrt(dx * dx + dy * dy);
-                float alpha = Mathf.Clamp01((radius + edge - distance) / edge);
-                float t = (float)y / (size - 1);
-                Color color = Color.Lerp(new Color(0.055f, 0.058f, 0.070f, 1f),
-                    new Color(0.102f, 0.106f, 0.121f, 1f), Mathf.SmoothStep(0f, 1f, t));
-                if (y == size - 2) color = new Color(1f, 1f, 1f, 0.06f);
-                if (y == 0) color = new Color(0.012f, 0.014f, 0.018f, 1f);
-                color.a *= alpha;
-                pixels[y * size + x] = color;
+                this.radius = radius;
+                this.blur = blur;
+                this.offsetY = offsetY;
+                this.opacity = opacity;
             }
-            texture.SetPixels32(pixels);
-            texture.Apply(false, true);
-            return texture;
+
+            internal RectOffset SliceBorder()
+            {
+                int edge = Padding + radius + 1;
+                // The shadow's top corners end lower than the panel's. Keep both arcs out of the stretched strip.
+                return new RectOffset(edge, edge, edge + offsetY, edge);
+            }
+
+            internal void ApplyTo(GUIStyle style, Texture2D normal, Texture2D hover = null)
+            {
+                style.border = SliceBorder();
+                style.overflow = new RectOffset(Padding, Padding, Padding, Padding);
+                style.normal.background = style.active.background = style.focused.background = normal;
+                style.hover.background = hover != null ? hover : normal;
+            }
+
+            private float Distance(float x, float y, float core)
+            {
+                float dx = Mathf.Max(Mathf.Abs(x) - core, 0f);
+                float dy = Mathf.Max(Mathf.Abs(y) - core, 0f);
+                return Mathf.Sqrt(dx * dx + dy * dy) - radius;
+            }
+
+            internal Color Sample(float x, float y, Color? fill, bool gradient)
+            {
+                float core = offsetY + 4f;
+                // Texture rows run bottom to top. Positive offsetY casts the shadow downward.
+                float distance = Distance(x, y + offsetY, core);
+                float fade = Mathf.Clamp01((blur - distance) / (blur + offsetY));
+                float shadow = opacity * fade * fade;
+                if (!fill.HasValue) return new Color(0f, 0f, 0f, shadow);
+
+                float edge = Distance(x, y, core);
+                float coverage = Mathf.Clamp01(0.5f - edge);
+                if (coverage == 0f) return new Color(0f, 0f, 0f, shadow);
+                Color face = fill.Value;
+                float height = Mathf.Clamp01(0.5f + y / (2f * (core + radius)));
+                if (gradient)
+                    face = Color.Lerp(new Color(0.055f, 0.058f, 0.070f, 1f),
+                        new Color(0.102f, 0.106f, 0.121f, 1f), Mathf.SmoothStep(0f, 1f, height));
+                float rim = Mathf.Clamp01(edge + 1.5f);
+                face = Color.Lerp(face, new Color(1f, 1f, 1f, face.a), 0.08f * rim * height);
+                // An exterior shadow must not tint the translucent face. Mix only at the antialiased edge.
+                float faceAlpha = face.a * coverage;
+                float alpha = faceAlpha + shadow * (1f - coverage);
+                float weight = alpha > 0f ? faceAlpha / alpha : 0f;
+                return new Color(face.r * weight, face.g * weight, face.b * weight, alpha);
+            }
+
+            internal Texture2D CreateTexture(string name, Color? fill, bool gradient = false)
+            {
+                int half = Padding + radius + offsetY + 4;
+                int size = half * 2;
+                var texture = new Texture2D(size, size, TextureFormat.RGBA32, false)
+                {
+                    name = name,
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                var pixels = new Color32[size * size];
+                for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                    pixels[y * size + x] = Sample(x + 0.5f - half, y + 0.5f - half, fill, gradient);
+                texture.SetPixels32(pixels);
+                texture.Apply(false, true);
+                return texture;
+            }
         }
 
         internal struct Scope

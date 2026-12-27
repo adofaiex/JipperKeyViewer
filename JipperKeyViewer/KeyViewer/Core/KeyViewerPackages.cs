@@ -610,7 +610,9 @@ namespace JipperKeyViewer.KeyViewer
             {
                 if (node == null) continue;
                 node.ImagePath = CollectAsset(node.ImagePath, imagesRoot, assets);
+                node.ImagePathPress = CollectAsset(node.ImagePathPress, imagesRoot, assets);
                 node.ImagePathPressed = CollectAsset(node.ImagePathPressed, imagesRoot, assets);
+                node.ImagePathRelease = CollectAsset(node.ImagePathRelease, imagesRoot, assets);
                 if (!string.IsNullOrEmpty(node.DmNoteIconPath))
                     node.DmNoteIconPath = CollectAsset(node.DmNoteIconPath, imagesRoot, assets);
                 node.VideoPath = CollectAsset(node.VideoPath, imagesRoot, assets);

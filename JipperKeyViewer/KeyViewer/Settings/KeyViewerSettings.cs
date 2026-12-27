@@ -1831,9 +1831,10 @@ namespace JipperKeyViewer.KeyViewer.Settings
         // Layer group id ("" = ungrouped); groups carry a name and a visibility toggle. /
         // 图层组 id（"" = 未分组）；组带名称与可见性开关。
         public string GroupId = "";
-        // Image keys: swap to this image while pressed. /
-        // 图片按键：按下时切换到该图片（按压语义）。
+        // The original pair remains the idle/held loop. Edges optionally play one cycle.
+        public string ImagePathPress = "";
         public string ImagePathPressed = "";
+        public string ImagePathRelease = "";
         public bool HideLabel;
         public bool HideLabelWhilePressed;
         // Per-node count hiding (independent of the global HideMainKeyCount). /
@@ -2006,12 +2007,37 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public string Language = "en";
         /// <summary>Last active settings GUI tab (persisted in meta JSON) / 上次停留的设置界面标签页(存入 meta JSON)</summary>
         public int UiTab;
+        public SettingsWindowLayout WindowLayout = new SettingsWindowLayout();
         public ProfileData Data = new ProfileData();
 
         public KeyViewerSettings()
         {
             CurrentProfile = CurrentProfile ?? "Default";
             ProfileNames = ProfileNames ?? new[] { "Default" };
+        }
+    }
+
+    [Serializable]
+    public class SettingsWindowLayout
+    {
+        public bool Floating;
+        public bool HorizontalTabs;
+        public float X, Y, Width, Height;
+        public int WidthPercent, HeightPercent;
+        public float EditorX, EditorY, EditorWidth, EditorHeight;
+
+        // Both serializers persist the four scalar fields, independent of Unity's Rect format.
+        [JsonIgnore]
+        internal Rect EditorRect
+        {
+            get => new Rect(EditorX, EditorY, EditorWidth, EditorHeight);
+            set
+            {
+                EditorX = value.x;
+                EditorY = value.y;
+                EditorWidth = value.width;
+                EditorHeight = value.height;
+            }
         }
     }
 
@@ -2037,7 +2063,7 @@ namespace JipperKeyViewer.KeyViewer.Settings
         public static void DrawRect(Rect position, Color color)
         {
             Color prev = GUI.color;
-            GUI.color = color;
+            GUI.color = prev * color;
             GUI.DrawTexture(position, Texture2D.whiteTexture);
             GUI.color = prev;
         }

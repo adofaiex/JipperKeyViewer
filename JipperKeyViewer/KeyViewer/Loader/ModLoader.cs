@@ -8,6 +8,12 @@ using UnityEngine;
 
 namespace JipperKeyViewer
 {
+    // Change the parent window only outside the loader's IMGUI pass.
+    public interface ISettingsHost
+    {
+        bool HostOpen { get; set; }
+    }
+
     /// <summary>
     /// Abstract mod loader interface / 抽象 Mod 加载器接口
     /// Each supported mod loader (UMM, MelonLoader) implements this.

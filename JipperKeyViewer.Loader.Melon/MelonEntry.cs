@@ -13,13 +13,12 @@ namespace JipperKeyViewer.LoaderMelon
     {
         private MelonHandler _handler;
         private bool _initialized;
-        private bool _settingsWindowVisible;
 
         private MelonPreferences_Entry<string> _hotkeyEntry;
         private bool _capturingHotkey;
 
         /// <summary>Window visibility for the rebind-capture gate (IModLoader). / 供改键捕获门控查询的窗口可见性(IModLoader)。</summary>
-        internal bool IsSettingsWindowVisible => _settingsWindowVisible;
+        internal bool IsSettingsWindowVisible => KeyViewer.KeyViewer.instance != null && KeyViewer.KeyViewer.instance.SettingsOpen;
 
         /// <summary>Currently configured settings hotkey (None when unset/unparseable). / 当前配置的设置热键(未设置/不可解析时为 None)。</summary>
         internal KeyCode CurrentHotkey =>
@@ -113,6 +112,7 @@ namespace JipperKeyViewer.LoaderMelon
             // ——真正的那行错误会被上千条堆栈淹没，让"保持关闭"看起来像"疯狂报错"。
             if (_hotkeyEntry == null || !Main.IsActiveLoader(_handler)) return;
 
+            if (_capturingHotkey && (!IsSettingsWindowVisible || !Application.isFocused)) _capturingHotkey = false;
             if (_capturingHotkey)
             {
                 if (Input.anyKeyDown)
@@ -208,12 +208,6 @@ namespace JipperKeyViewer.LoaderMelon
             GUILayout.EndVertical();
         }
 
-        public override void OnGUI()
-        {
-            if (!_settingsWindowVisible || !Main.IsActiveLoader(_handler)) return;
-            KeyViewer.KeyViewer.instance?.DrawSettingsWindow();
-        }
-
         public override void OnApplicationQuit()
         {
             if (!Main.IsActiveLoader(_handler)) return;
@@ -223,16 +217,10 @@ namespace JipperKeyViewer.LoaderMelon
 
         private void ToggleSettings()
         {
-            _settingsWindowVisible = !_settingsWindowVisible;
-            if (!_settingsWindowVisible)
-            {
-                // UMM saves on window close via OnSaveGUI/OnHideGUI; Melon's equivalents are no-op
-                // events, so persist directly on hide — several sliders rely on close-time saving.
-                // UMM 关窗经 OnSaveGUI/OnHideGUI 保存；Melon 对应事件为空实现，隐藏窗口时直接
-                // 落盘——多处滑块依赖关窗时保存。
-                var kv = KeyViewer.KeyViewer.instance;
-                if (kv != null) kv.SaveSettings();
-            }
+            var viewer = KeyViewer.KeyViewer.instance;
+            bool control = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+            if (viewer != null && viewer.CanToggleSettingsWithKey(_hotkeyKey, control))
+                viewer.ToggleSettingsWindow();
         }
     }
 

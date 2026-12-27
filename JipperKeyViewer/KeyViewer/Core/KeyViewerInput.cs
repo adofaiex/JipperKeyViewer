@@ -69,7 +69,7 @@ namespace JipperKeyViewer.KeyViewer
             // 武装，而不只是跳过。下方其余出口都会复位 SelectedKey/changeState，唯独这里直接
             // 返回——于是 Alt-Tab 回来后，下一次物理按键被吞成改绑并经 SaveSettings 写进槽位，
             // 屏幕上却没有任何捕获 UI 能解释这件事。
-            if (!Application.isFocused) { SelectedKey = -1; changeState = 0; return; }
+            if (!Application.isFocused || !BindingGroupOpen()) { SelectedKey = -1; changeState = 0; return; }
             // Loader-reported visibility is authoritative: a closed window (hotkey toggle, UMM
             // panel hidden) must disarm immediately — the frame heuristic below only catches it
             // a couple of frames later. / loader 上报的可见性是权威判定:窗口关闭(热键切换、UMM
@@ -89,6 +89,7 @@ namespace JipperKeyViewer.KeyViewer
                 // ESC 取消武装中的改键,而不是把 Escape 绑进槽位。
                 if (keyCode == KeyCode.Escape)
                 {
+                    settingsEscapeHeld = true;
                     SelectedKey = -1;
                     changeState = 0;
                     return;
@@ -130,7 +131,7 @@ namespace JipperKeyViewer.KeyViewer
                 if (SelectedKey < ghostKeyCodes.Length)
                 {
                     ghostKeyCodes[SelectedKey] = keyCode;
-                    if (SelectedKey < ghostKeyStates.Length)
+                    if (ghostKeyStates != null && SelectedKey < ghostKeyStates.Length)
                         // Sync to the physical state (same swallow as main keys below): the bound
                         // key is still held, so the ghost poller must not fire a fresh press edge
                         // (one extra ghost-rain release) for the key the user just chose.

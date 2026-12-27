@@ -542,6 +542,7 @@ namespace JipperKeyViewer.KeyViewer
         /// </summary>
         void OnDisable()
         {
+            ReleaseSettingsWindow();
             ClearEditorInteractionState();
             CancelPackageJob();
             SaveSettings();
@@ -584,6 +585,7 @@ namespace JipperKeyViewer.KeyViewer
             bool stillOurs = ReferenceEquals(instance, this);
             if (stillOurs) instance = null; // stop loader GUI callbacks from running on the destroyed component / 阻止加载器 GUI 回调继续在已销毁组件上运行
             SceneManager.sceneLoaded -= OnSceneLoaded;
+            DestroyEditorTextures();
             ClearLiveImages();
             rainSystem?.ClearAll(Keys);
             // The cross-rebuild image cache outlives every per-build teardown by design; without this
@@ -645,7 +647,7 @@ namespace JipperKeyViewer.KeyViewer
         /// </summary>
         void Update()
         {
-            AdvanceSettingsNavigationAnimation(Time.unscaledDeltaTime);
+            UpdateSettingsWindow();
             PumpPackageJob();
             // Flush debounced GUI saves regardless of the focus/enable gates below — a pending
             // save must not be lost just because the window lost focus or the overlay is off.
@@ -667,14 +669,16 @@ namespace JipperKeyViewer.KeyViewer
                         ResetKeyViewerPosition();
                         ResetFootKeyViewerPosition();
                     }
-                }                else DisableKeyViewer();
+                }
+                else DisableKeyViewer();
                 wasEnabled = enabled;
             }
+            // Binding belongs to the settings window, including when the overlay is hidden.
+            if (SelectedKey >= 0) RunStage("key selection", FrameStage.KeySelection, 0L);
             if (KeyViewerObject != null && enabled)
             {
                 RunStage("resolution", FrameStage.Resolution, 0L);
                 long now = Stopwatch.ElapsedMilliseconds;
-                RunStage("key selection", FrameStage.KeySelection, 0L);   // Handle key rebinding input / 处理按键重新绑定输入
                 if (IsCustomLayout)
                 {
                     // FreeMake nodes: bindings/counters live on the nodes; ghosts included. /
@@ -1654,7 +1658,6 @@ namespace JipperKeyViewer.KeyViewer
             SaveCurrentProfile();
             SaveMetaOnly();
             lastSaveError = null;
-            guardedSaveErrors?.Remove("the tab selection");
             guiSaveDirty = false;
         }
 
@@ -1759,6 +1762,14 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
+        // SaveMetaOnly tracks failures until any successful metadata write, including a full save.
+        // A separate GuardedSave entry would outlive that retry.
+        private void SaveWindowMetadata()
+        {
+            try { SaveMetaOnly(); }
+            catch (Exception e) { Loader.Error($"Failed to save window settings: {e.Message}"); }
+        }
+
         /// <summary>
         /// Save only the meta file (settings.json) — Version, CurrentProfile, ProfileNames, Language / 仅保存元数据文件（settings.json）
         /// </summary>
@@ -1775,7 +1786,8 @@ namespace JipperKeyViewer.KeyViewer
                     CurrentProfile = Settings.CurrentProfile,
                     ProfileNames = Settings.ProfileNames,
                     Language = Settings.Language,
-                    UiTab = Settings.UiTab
+                    UiTab = Settings.UiTab,
+                    WindowLayout = Settings.WindowLayout
                 }, Formatting.Indented);
                 WriteProfileText(ConfigPath, metaJson, replaceExisting: !createMetadataOnly);
                 createMetadataOnly = false;
@@ -2813,6 +2825,7 @@ namespace JipperKeyViewer.KeyViewer
             public string[] ProfileNames = new[] { "Default" };
             public string Language = "en";
             public int UiTab;
+            public SettingsWindowLayout WindowLayout;
         }
 
     }

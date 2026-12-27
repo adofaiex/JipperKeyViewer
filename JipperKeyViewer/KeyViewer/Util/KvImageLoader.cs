@@ -14,7 +14,7 @@ using UnityEngine;
 
 namespace JipperKeyViewer.KeyViewer.Util
 {
-    internal static class KvImageLoader
+    internal static partial class KvImageLoader
     {
         /// <summary>One cached decode of a PNG, plus the file identity it was decoded from so an
         /// edited file is not served stale. / 一次缓存的 PNG 解码结果，外加解码时的文件身份，
@@ -101,6 +101,7 @@ namespace JipperKeyViewer.KeyViewer.Util
         /// profile change or teardown. Same-profile rebuilds reuse them.</summary>
         internal static void ReleaseCachedTextures()
         {
+            ReleaseImageClips();
             imageProfile = null;
             foreach (Sprite sprite in cachedSprites.Values)
                 if (sprite != null) UnityEngine.Object.Destroy(sprite);
@@ -179,12 +180,14 @@ namespace JipperKeyViewer.KeyViewer.Util
             // A missing file never reaches LoadTextureCached. Detach users of the old image
             // when a lookup first observes its removal, including when a rain key requests it.
             if (textureCache.TryGetValue(fullPath, out CachedTexture hit)) EvictImage(fullPath, hit);
+            if (clips.TryGetValue(fullPath, out ClipEntry entry)) EvictClip(fullPath, entry);
             return false;
         }
 
         private static void EvictImage(string path, CachedTexture hit)
         {
             textureCache.Remove(path);
+            ClipGeneration++;
             cachedOwnership.Remove(hit.Texture);
             liveCachedImageBytes = Math.Max(0L, liveCachedImageBytes - (long)hit.LastWidth * hit.LastHeight * 4L);
             CachedImageChanged?.Invoke(path, null);

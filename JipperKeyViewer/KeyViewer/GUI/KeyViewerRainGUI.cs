@@ -134,7 +134,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawRainRowEffectSection(bool ghost, bool isOutline)
         {
             string title = (ghost ? I18n.Tr("ghost_rain") + " " : "") + I18n.Tr(isOutline ? "rain_outline" : "rain_shadow");
-            GUILayout.Label(title, KeyViewerUiTheme.EditorSectionTitleStyle);
+            GUILayout.Label(title, KeyViewerUiTheme.RowTitle);
             for (int r = 0; r < 3; r++)
             {
                 if (r == 2 && !HasThirdRow) break;
@@ -169,7 +169,9 @@ namespace JipperKeyViewer.KeyViewer
                     if (ghost) ghostShadowColorExpanded[r] = expanded; else rainShadowColorExpanded[r] = expanded;
                 }
 
-                if (expanded)
+                int picker = (ghost ? 6 : 0) + (isOutline ? 3 : 0) + r;
+                using (var body = new KeyViewerUiTheme.FoldoutBody(nameof(rainOutlineColorExpanded), expanded, picker))
+                if (body.Visible)
                 {
                     Color newCol = DrawColorPicker("", curCol, isOutline ? RainOutlineColorDefault : RainShadowColorDefault);
                     if (newCol != curCol)
@@ -218,7 +220,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawRainSection()
         {
             BeginRainSectionCard("rain_rows");
-            bool newRainEffect = KeyViewerUiTheme.Switch(Settings.Data.EnableRainEffect, I18n.Tr("enable"));
+            bool newRainEffect = KeyViewerUiTheme.SwitchWithTip(Settings.Data.EnableRainEffect, I18n.Tr("rain_master"), I18n.Tr("rain_master_tip"));
             if (newRainEffect != Settings.Data.EnableRainEffect)
             {
                 Settings.Data.EnableRainEffect = newRainEffect;
@@ -227,7 +229,6 @@ namespace JipperKeyViewer.KeyViewer
                 SaveSettingsFromGui();
             }
 
-            GUILayout.Label(I18n.Tr("rain_rows") + ":");
             GUILayout.BeginHorizontal();
             // Turning a row off also clears that row's in-flight drops, so the toggle takes effect
             // immediately / 关闭某排时同时清掉该排飞行中的雨滴，开关立即生效
@@ -574,8 +575,8 @@ namespace JipperKeyViewer.KeyViewer
 
         private static void BeginRainSectionCard(string titleKey)
         {
-            GUILayout.BeginVertical(KeyViewerUiTheme.EditorPanelStyle, GUILayout.ExpandWidth(true));
-            GUILayout.Label(I18n.Tr(titleKey), KeyViewerUiTheme.EditorSectionTitleStyle);
+            GUILayout.BeginVertical(GUILayout.ExpandWidth(true));
+            GUILayout.Label(I18n.Tr(titleKey), KeyViewerUiTheme.RowTitle);
             GUILayout.Space(4f);
         }
 
