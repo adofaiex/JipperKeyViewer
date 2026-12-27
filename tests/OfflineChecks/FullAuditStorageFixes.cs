@@ -13,9 +13,34 @@ internal static partial class Program
     private static void FullAuditStorageFixes()
     {
         using var work = new StorageAuditWorkspace();
+        ImageClipRefusals(work.CreateCase("image-clips"));
         ExportResourceBoundaries(work.CreateCase("export"));
         LegacyPackageRecovery(work.CreateCase("legacy-package"));
         PanelMigrationInterruption(work.CreateCase("migration"));
+    }
+
+    private static void ImageClipRefusals(string work)
+    {
+        var loader = typeof(KeyViewer).Assembly.GetType("JipperKeyViewer.KeyViewer.Util.KvImageLoader", true)!;
+        var clips = (System.Collections.IDictionary)loader.GetField("clips", Hidden)!.GetValue(null)!;
+        var load = Method(loader, "LoadClip");
+        var prune = Method(loader, "PruneImageClips");
+        var folder = Directory.CreateDirectory(Path.Combine(work, "CustomImages"));
+        var path = Path.Combine(folder.FullName, "button.svg");
+        File.WriteAllText(path, "");
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Check(load.Invoke(null, new object[] { path }) == null && !clips.Contains(path),
+                "a file lock allows a retry without changing the image timestamp or length");
+        }
+        load.Invoke(null, new object[] { path });
+        Check(clips.Contains(path), "an empty clip is examined again after unlock and cached as invalid");
+        var nodes = new List<FmNode> { new() { NodeType = 3, KeyBind = "A", ImagePathRelease = "button.svg" } };
+        prune.Invoke(null, new object[] { nodes });
+        Check(clips.Contains(path), "a release-only animation retains its cache entry across an editor rebuild");
+        nodes.Clear();
+        prune.Invoke(null, new object[] { nodes });
+        Check(!clips.Contains(path), "deleting the last referencing key releases the cached refusal");
     }
 
     private sealed class StorageAuditWorkspace : IDisposable

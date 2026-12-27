@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Xml;
 using JipperKeyViewer;
 using JipperKeyViewer.KeyViewer;
 using JipperKeyViewer.KeyViewer.Settings;
@@ -107,9 +108,51 @@ internal static partial class Program
         Check(Phase(true, 2000) == "Hold", "rebuilding with an already held key skips the press transition");
     }
 
+    private static void SvgImageTiming()
+    {
+        var animation = typeof(KeyViewer).Assembly.GetType("JipperKeyViewer.KeyViewer.Util.KvSvgAnimation", true)!;
+        var apply = Method(animation, "ApplyFrame");
+        var end = animation.GetProperty("End", Hidden)!;
+        (int Duration, Func<int, string> Sample) Timeline(string content)
+        {
+            var doc = new XmlDocument();
+            doc.LoadXml("<rect x='2'>" + content + "</rect>");
+            var rect = doc.DocumentElement!;
+            var tracks = Array.CreateInstance(animation, rect.ChildNodes.Count);
+            int duration = 0;
+            for (int i = 0; i < tracks.Length; i++)
+            {
+                var track = Activator.CreateInstance(animation, Hidden, null, new object[] { rect.ChildNodes[i]! }, null)!;
+                tracks.SetValue(track, i);
+                duration = Math.Max(duration, (int)end.GetValue(track)!);
+            }
+            string Sample(int elapsed)
+            {
+                apply.Invoke(null, new object[] { tracks, elapsed });
+                return rect.GetAttribute("x");
+            }
+            return (duration, Sample);
+        }
+
+        var blink = Timeline("<animate attributeName='x' values='0;1' calcMode='discrete' dur='1s' repeatCount='indefinite'/>");
+        Check(blink.Sample(499) == "0" && blink.Sample(500) == "1" && blink.Sample(1000) == "0",
+            "discrete SVG values each occupy one equal time interval");
+        var steps = Timeline("<animate attributeName='x' values='0;4;9' calcMode='discrete' keyTimes='0;0.2;0.8' dur='1s'/>");
+        Check(steps.Sample(200) == "4" && steps.Sample(800) == "9" && steps.Sample(1000) == "2",
+            "a discrete track accepts a last key time below one and restores its base value");
+        var segments = Timeline("<animate attributeName='x' from='0' to='50' dur='1s'/>" +
+            "<animate attributeName='x' from='50' to='100' begin='1s' dur='1s'/>");
+        Check(segments.Sample(500) == "25" && segments.Sample(1500) == "75" && segments.Sample(2000) == "2",
+            "a delayed SVG animation does not overwrite the current segment");
+        var twice = Timeline("<animate attributeName='x' from='0' to='100' dur='600ms' repeatCount='2' fill='freeze'/>");
+        Check(twice.Duration == 1200 && twice.Sample(600) == "0" && twice.Sample(900) == "50" && twice.Sample(1200) == "100",
+            "finite SVG transitions retain all repeats and freeze at the last value");
+    }
+
     private static void AuditRuntimeRendering()
     {
         ImageKeyTiming();
+        SvgImageTiming();
         Type viewerType = typeof(KeyViewer);
         var show = Method(viewerType, "ResolveStatTextVisibility")
             .CreateDelegate<Func<FmNode?, bool, bool, (bool, bool)>>();

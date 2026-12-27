@@ -109,6 +109,17 @@ namespace JipperKeyViewer.KeyViewer
                 GUI.color = color;
                 GUI.enabled = enabled;
             }
+            // Only text fields in this window have control names. Update polls bindings
+            // before the next OnGUI, so relinquish capture as soon as the field gains focus.
+            if (Event.current.type != EventType.Layout)
+            {
+                settingsEditingText = !string.IsNullOrEmpty(GUI.GetNameOfFocusedControl());
+                if (settingsEditingText && SelectedKey >= 0 && changeState != 1)
+                {
+                    SelectedKey = -1;
+                    changeState = 0;
+                }
+            }
             DrawSettingsActions(new Rect(left, floating ? 6f : bounds.y - 52f,
                 (floating ? area.width - 56f : right.xMax) - left, 36f));
             if (!floating) GUI.Label(WorkspaceFooter(right),
@@ -118,6 +129,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private void ResetSettingsPage()
         {
+            settingsEditingText = false;
             settingsContentScroll = Vector2.zero;
             revealSelection = true;
             followMenuReveal = false;

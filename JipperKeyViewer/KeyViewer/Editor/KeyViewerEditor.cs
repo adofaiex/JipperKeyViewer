@@ -570,7 +570,7 @@ namespace JipperKeyViewer.KeyViewer
             var removedCounts = new Dictionary<int, int>(nodes.Count);
             foreach (FmNode node in nodes)
             {
-                ClearCaptureForNode(node);
+                ForgetEditorNode(node);
                 if (node != null) removedCounts[node.Id] = node.Count;
             }
             Settings.Data.CustomNodes = new List<FmNode>();
@@ -764,7 +764,7 @@ namespace JipperKeyViewer.KeyViewer
             for (int i = editorSelection.Count - 1; i >= 0; i--)
             {
                 FmNode removed = editorSelection[i];
-                ClearCaptureForNode(removed);
+                ForgetEditorNode(removed);
                 if (removed != null) removedCounts[removed.Id] = removed.Count;
                 Settings.Data.CustomNodes.Remove(removed);
             }
@@ -1078,7 +1078,7 @@ namespace JipperKeyViewer.KeyViewer
             // 在崩溃后存活）。
             SaveSettings();
             Loader.Log($"KeyViewer: saved {Settings.Data.CustomNodes.Count} custom nodes");
-            if (KeyViewerObject != null && IsCustomLayout) ResetKeyViewer();
+            RequestEditorRebuild();
         }
 
         /// <summary>Toggle that only affects EDITOR behaviour (no runtime visual, no geometry, no
@@ -1113,7 +1113,9 @@ namespace JipperKeyViewer.KeyViewer
 
         private void RequestEditorRebuild()
         {
-            if (KeyViewerObject != null && IsCustomLayout) ResetKeyViewer();
+            if (!IsCustomLayout) return;
+            if (KeyViewerObject != null) ResetKeyViewer();
+            else KvImageLoader.PruneImageClips(Settings.Data.CustomNodes);
         }
 
         // ======================== history / 撤销 ========================
@@ -1186,9 +1188,10 @@ namespace JipperKeyViewer.KeyViewer
             SeedEditorHistoryBaseline();
         }
 
-        private void ClearCaptureForNode(FmNode node)
+        private void ForgetEditorNode(FmNode node)
         {
             if (node == null) return;
+            imagePreviews?.Remove(node.Id);
             if (fmCaptureNode == node) fmCaptureNode = null;
             if (fmCaptureGhostNode == node) fmCaptureGhostNode = null;
         }
@@ -1409,6 +1412,7 @@ namespace JipperKeyViewer.KeyViewer
                         if (liveNodes[i] != null) liveCounts[liveNodes[i].Id] = liveNodes[i].Count;
                 int liveTotal = Settings.Data.TotalCount;
 
+                imagePreviews?.Clear();
                 Settings.Data.CustomNodes = doc?.Nodes ?? new List<FmNode>();
                 Settings.Data.LayerGroups = doc?.Groups ?? new List<FmLayerGroup>();
                 if (doc != null)
@@ -2790,6 +2794,7 @@ namespace JipperKeyViewer.KeyViewer
                 DrawRectOutline(bounds, KeyViewerUiTheme.Muted, 1f);
             }
             // Nodes / 节点
+            editorGradientIndex = 0;
             foreach (FmNode node in EditorDrawOrder())
             {
                 Rect sr = new Rect(origin.x + node.X * fmZoom, origin.y + node.Y * fmZoom,
@@ -2849,85 +2854,37 @@ namespace JipperKeyViewer.KeyViewer
             GUIUtils.DrawRect(new Rect(r.xMax - t, r.y + t, t, Mathf.Max(0f, r.height - 2f * t)), color);
         }
 
-        // ---- rounded-rect preview / 圆角矩形预览 ----
-        // The editor canvas mirrors the runtime box shape, so a radius typed in the panel must be
-        // visible on the canvas. IMGUI has no rounded primitive, so the corners are filled with a
-        // small per-row span scan (12 rows per corner): cheap, allocation-free, and exact enough
-        // at canvas zoom. / 编辑器画布要反映运行时盒子形状，面板里输入的圆角必须能在画布上看到。
-        // IMGUI 没有圆角图元，故用逐行跨度扫描填角（每角 12 行）：廉价、零分配，在画布缩放下
-        // 足够精确。
-        private const int FmCornerRows = 12;
+        // Each visible gradient reuses one strip across repaints. Unity's rounded texture
+        // shader covers the whole rect in one draw, including fractional canvas scales.
+        private readonly List<(Color Top, Color Bottom, Texture2D Texture)> editorGradients = new();
+        private int editorGradientIndex;
 
-        private static void DrawRoundedRect(Rect r, Color color, float radius)
+        private Texture2D EditorGradient(Color top, Color bottom)
         {
-            if (r.width <= 0f || r.height <= 0f) return;
-            float rad = Mathf.Max(0f, Mathf.Min(radius, Mathf.Min(r.width, r.height) * 0.5f));
-            if (rad <= 0.5f)
-            {
-                GUIUtils.DrawRect(r, color);
-                return;
-            }
-            // Middle band (full width) + two side bands minus the corner notches. /
-            // 中间整宽带 + 两侧带（扣掉圆角缺口）。
-            GUIUtils.DrawRect(new Rect(r.x, r.y + rad, r.width, r.height - 2f * rad), color);
-            GUIUtils.DrawRect(new Rect(r.x + rad, r.y, r.width - 2f * rad, rad), color);
-            GUIUtils.DrawRect(new Rect(r.x + rad, r.yMax - rad, r.width - 2f * rad, rad), color);
-            int rows = FmCornerRows;
-            float rowH = rad / rows;
-            for (int i = 0; i < rows; i++)
-            {
-                // Half-width of the circle at this row, measured from the row's outer edge. /
-                // 该行处圆的半宽（自该行外缘起算）。
-                float dy = rad - (i + 0.5f) * rowH;
-                float dx = rad - Mathf.Sqrt(Mathf.Max(0f, rad * rad - dy * dy));
-                float w = rad - dx;
-                if (w <= 0f) continue;
-                float yTop = r.y + i * rowH;
-                float yBot = r.yMax - (i + 1) * rowH;
-                GUIUtils.DrawRect(new Rect(r.x + dx, yTop, w, rowH), color);
-                GUIUtils.DrawRect(new Rect(r.xMax - dx - w, yTop, w, rowH), color);
-                GUIUtils.DrawRect(new Rect(r.x + dx, yBot, w, rowH), color);
-                GUIUtils.DrawRect(new Rect(r.xMax - dx - w, yBot, w, rowH), color);
-            }
+            int index = editorGradientIndex++;
+            if (index == editorGradients.Count) editorGradients.Add(default);
+            var slot = editorGradients[index];
+            if (slot.Texture != null && slot.Top == top && slot.Bottom == bottom) return slot.Texture;
+            const int height = 64;
+            var texture = slot.Texture;
+            if (texture == null)
+                texture = new Texture2D(1, height, TextureFormat.RGBA32, false) { wrapMode = TextureWrapMode.Clamp };
+            for (int y = 0; y < height; y++)
+                texture.SetPixel(0, y, Color.Lerp(bottom, top, y / (height - 1f)));
+            texture.Apply(false);
+            editorGradients[index] = (top, bottom, texture);
+            return texture;
         }
 
-        private static void DrawRoundedVerticalGradient(Rect r, Color top, Color bottom, float radius)
+        private void DrawEditorBox(Rect rect, Color top, Color bottom, float dim, float radius, float border)
         {
-            if (r.width <= 0f || r.height <= 0f) return;
-            const int steps = 16;
-            float rad = Mathf.Max(0f, Mathf.Min(radius, Mathf.Min(r.width, r.height) * 0.5f));
-            for (int i = 0; i < steps; i++)
-            {
-                float y0 = r.yMin + r.height * i / steps;
-                float y1 = r.yMin + r.height * (i + 1) / steps;
-                float inset = 0f;
-                if (rad > 0f)
-                {
-                    if (y0 < r.yMin + rad)
-                    {
-                        float dy = rad - (y0 - r.yMin);
-                        inset = Mathf.Max(inset, rad - Mathf.Sqrt(Mathf.Max(0f, rad * rad - dy * dy)));
-                    }
-                    if (y1 > r.yMax - rad)
-                    {
-                        float dy = rad - (r.yMax - y1);
-                        inset = Mathf.Max(inset, rad - Mathf.Sqrt(Mathf.Max(0f, rad * rad - dy * dy)));
-                    }
-                }
-                float t = (i + 0.5f) / steps;
-                GUIUtils.DrawRect(new Rect(r.xMin + inset, y0,
-                    Mathf.Max(0f, r.width - inset * 2f), y1 - y0), Color.Lerp(bottom, top, t));
-            }
-        }
-
-        private static void DrawRectOutlineGradient(Rect r, Color top, Color bottom, float width)
-        {
-            float w = Mathf.Min(width, Mathf.Min(r.width, r.height) * 0.5f);
-            if (w <= 0f) return;
-            DrawRoundedVerticalGradient(new Rect(r.xMin, r.yMin, r.width, w), top, bottom, 0f);
-            DrawRoundedVerticalGradient(new Rect(r.xMin, r.yMax - w, r.width, w), top, bottom, 0f);
-            DrawRoundedVerticalGradient(new Rect(r.xMin, r.yMin + w, w, Mathf.Max(0f, r.height - 2f * w)), top, bottom, 0f);
-            DrawRoundedVerticalGradient(new Rect(r.xMax - w, r.yMin + w, w, Mathf.Max(0f, r.height - 2f * w)), top, bottom, 0f);
+            if (rect.width <= 0f || rect.height <= 0f) return;
+            bool solid = top == bottom;
+            var texture = solid ? Texture2D.whiteTexture : EditorGradient(top, bottom);
+            var tint = WithAlpha(solid ? top : Color.white, dim);
+            float limit = Mathf.Min(rect.width, rect.height) * 0.5f;
+            GUI.DrawTexture(rect, texture, ScaleMode.StretchToFill, true, 0f, GUI.color * tint,
+                Mathf.Min(border, limit), Mathf.Min(radius, limit));
         }
 
         private void DrawEditorNode(FmNode node, Rect sr, Rect canvasRect)
@@ -2959,12 +2916,12 @@ namespace JipperKeyViewer.KeyViewer
                 {
                     Color prev = GUI.color;
                     GUI.color = prev * new Color(1f, 1f, 1f, Mathf.Clamp01(node.Opacity) * dim);
-                    GUI.DrawTexture(ClipRect(sr, canvasRect), tex, ScaleMode.StretchToFill);
+                    GUI.DrawTexture(sr, tex, ScaleMode.StretchToFill);
                     GUI.color = prev;
                 }
                 else
                 {
-                    GUIUtils.DrawRect(ClipRect(sr, canvasRect), new Color(0.3f, 0.3f, 0.34f, 0.9f * dim));
+                    GUIUtils.DrawRect(sr, new Color(0.3f, 0.3f, 0.34f, 0.9f * dim));
                 }
                 // Video nodes cannot be previewed here (the frame only exists in a RenderTexture at
                 // runtime), so the canvas marks them with a play glyph and a brighter border — an
@@ -2973,8 +2930,7 @@ namespace JipperKeyViewer.KeyViewer
                 // 的边框标记它们——不标记的话视频节点和坏掉的图片节点看起来完全一样。
                 if (!string.IsNullOrWhiteSpace(node.VideoPath))
                 {
-                    Rect r = ClipRect(sr, canvasRect);
-                    DrawRectOutline(r, WithAlpha(new Color(0.45f, 0.85f, 1f, 1f), dim), 2f);
+                    DrawRectOutline(sr, WithAlpha(new Color(0.45f, 0.85f, 1f, 1f), dim), 2f);
                     if (fmVideoGlyphStyle == null)
                         fmVideoGlyphStyle = new GUIStyle(GUI.skin.label)
                         {
@@ -2983,7 +2939,7 @@ namespace JipperKeyViewer.KeyViewer
                         };
                     fmVideoGlyphStyle.fontSize = Mathf.Max(9, Mathf.RoundToInt(22f * fmZoom));
                     fmVideoGlyphStyle.normal.textColor = WithAlpha(Color.white, dim);
-                    GUI.Label(r, "▶", fmVideoGlyphStyle);
+                    GUI.Label(sr, "▶", fmVideoGlyphStyle);
                 }
             }
             else
@@ -2995,44 +2951,11 @@ namespace JipperKeyViewer.KeyViewer
                 Color gradientBottom = node.UseBackgroundGradient ? NodeColor(node.BackgroundGradientBottom, bg) : bg;
                 Color outlineGradientTop = node.UseOutlineGradient ? NodeColor(node.OutlineGradientTop, ol) : ol;
                 Color outlineGradientBottom = node.UseOutlineGradient ? NodeColor(node.OutlineGradientBottom, ol) : ol;
-                // Mirror the runtime box shape. Rounded nodes: the outline color fills the
-                // rounded rect and the background covers it inset by the border width (the
-                // same ring the runtime mesh draws). Square nodes keep the legacy rect +
-                // 1.5px marker outline. / 复刻运行时盒子形状。圆角节点：描边色填充圆角矩形，
-                // 背景色按边框宽度内缩覆盖（与运行时 mesh 画的是同一个环）。直角节点沿用
-                // 原矩形 + 1.5px 标记描边。
-                Rect clipped = ClipRect(sr, canvasRect);
-                if (node.CornerRadius > 0.5f)
-                {
-                    float b = node.BorderThickness > 0f ? node.BorderThickness * fmZoom : 1.5f;
-                    if (node.UseOutlineGradient)
-                        DrawRoundedVerticalGradient(clipped, WithAlpha(outlineGradientTop, dim), WithAlpha(outlineGradientBottom, dim),
-                            node.CornerRadius * fmZoom);
-                    else
-                        DrawRoundedRect(clipped, WithAlpha(ol, dim), node.CornerRadius * fmZoom);
-                    Rect inner = new Rect(clipped.x + b, clipped.y + b,
-                        Mathf.Max(0f, clipped.width - 2f * b), Mathf.Max(0f, clipped.height - 2f * b));
-                    if (node.UseBackgroundGradient)
-                        DrawRoundedVerticalGradient(inner, WithAlpha(gradientTop, dim), WithAlpha(gradientBottom, dim),
-                            Mathf.Max(0f, node.CornerRadius * fmZoom - b));
-                    else
-                        DrawRoundedRect(inner, WithAlpha(bg, dim), Mathf.Max(0f, node.CornerRadius * fmZoom - b));
-                }
-                else
-                {
-                    // Mirror the runtime square-ring border: custom thickness when set, the
-                    // legacy 1.5px marker otherwise. / 复刻运行时直角描边环：有自定义厚度
-                    // 用自定义值，否则沿用 1.5px 标记线。
-                    float sq = node.BorderThickness > 0f ? node.BorderThickness * fmZoom : 1.5f;
-                    if (node.UseBackgroundGradient)
-                        DrawRoundedVerticalGradient(clipped, WithAlpha(gradientTop, dim), WithAlpha(gradientBottom, dim), 0f);
-                    else
-                        GUIUtils.DrawRect(clipped, WithAlpha(bg, dim));
-                    if (node.UseOutlineGradient)
-                        DrawRectOutlineGradient(clipped, WithAlpha(outlineGradientTop, dim), WithAlpha(outlineGradientBottom, dim), sq);
-                    else
-                        DrawRectOutline(clipped, WithAlpha(ol, dim), sq);
-                }
+                // The enclosing canvas group clips the original node and its texture together.
+                float border = node.BorderThickness > 0f ? node.BorderThickness * fmZoom : 1.5f;
+                float radius = node.CornerRadius * fmZoom;
+                DrawEditorBox(sr, gradientTop, gradientBottom, dim, radius, 0f);
+                DrawEditorBox(sr, outlineGradientTop, outlineGradientBottom, dim, radius, border);
                 if (Event.current.type == EventType.Repaint && node.NodeType == 0 && !string.IsNullOrWhiteSpace(node.DmNoteIconPath))
                 {
                     Texture2D glyph = EditorDmNoteGlyphTexture(node);
@@ -3140,12 +3063,15 @@ namespace JipperKeyViewer.KeyViewer
         {
             bool bound = CustomNodeHasKey(node);
             if (!KvImagePlayback.Needed(node, bound) && (!bound || string.IsNullOrWhiteSpace(node.ImagePathPressed)))
+            {
+                imagePreviews?.Remove(node.Id);
                 return EditorNodeTexture(node.ImagePath);
+            }
             if (KeyViewerObject == null) KvImageLoader.BeginProfile(Settings.Data);
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000);
             imagePreviews ??= new Dictionary<int, ImagePreview>();
             if (!imagePreviews.TryGetValue(node.Id, out ImagePreview preview) ||
-                preview.Bound != bound || preview.Playback.Generation != KvImageLoader.ClipGeneration || preview.Idle != node.ImagePath ||
+                preview.Bound != bound || preview.Idle != node.ImagePath ||
                 preview.Press != node.ImagePathPress || preview.Hold != node.ImagePathPressed ||
                 preview.Release != node.ImagePathRelease)
             {
@@ -3157,6 +3083,7 @@ namespace JipperKeyViewer.KeyViewer
                 preview.Playback.Reset(false, now);
                 imagePreviews[node.Id] = preview;
             }
+            else if (preview.Playback.NeedsRefresh) preview.Playback.Refresh(node, bound);
             int mask = 0;
             bool held = bound && !EditorHasFocusedTextField() && fmCaptureNode == null && fmCaptureGhostNode == null &&
                 node.Binding.Sample(KeySource.GetKey, ref mask, out _);
@@ -6317,6 +6244,13 @@ namespace JipperKeyViewer.KeyViewer
         private void DestroyEditorTextures()
         {
             imagePreviews?.Clear();
+            if (editorGradients != null)
+            {
+                foreach (var gradient in editorGradients)
+                    if (gradient.Texture != null) Destroy(gradient.Texture);
+                editorGradients.Clear();
+                editorGradientIndex = 0;
+            }
             if (fmTexCache == null) return;
             foreach (Texture2D tex in fmTexCache.Values)
                 if (tex != null) UnityEngine.Object.Destroy(tex);

@@ -235,6 +235,18 @@ internal static partial class Program
             "editing a FreeMake text field protects typed letters while keeping the default function key available");
         editingText.SetValue(viewer, false);
         editorOpen.SetValue(viewer, false);
+        var settingsText = type.GetField("settingsEditingText", Hidden)!;
+        var open = type.GetProperty("SettingsOpen")!;
+        open.SetValue(viewer, true);
+        settingsText.SetValue(viewer, true);
+        Check(!viewer.CanToggleSettingsWithKey(KeyCode.A, false) && !viewer.CanToggleSettingsWithKey(KeyCode.V, true)
+            && viewer.CanToggleSettingsWithKey(KeyCode.F1, false), "settings text protects letters and paste from Melon hotkeys");
+        settingsText.SetValue(viewer, false);
+        Check(viewer.CanToggleSettingsWithKey(KeyCode.A, false), "a letter hotkey works after leaving a settings field");
+        viewer.CancelBindingWithEscape();
+        Check(viewer.SettingsOpen && (bool)type.GetField("settingsEscapeHeld", Hidden)!.GetValue(viewer)!,
+            "Escape during binding capture leaves settings open and consumes the subsequent window keydown");
+        open.SetValue(viewer, false);
 
         Type theme = type.Assembly.GetType("JipperKeyViewer.KeyViewer.KeyViewerUiTheme", true)!;
         PanelShadowRegressions(theme);

@@ -11,7 +11,10 @@ namespace JipperKeyViewer.KeyViewer.Rendering
     internal sealed class KvImagePlayback
     {
         private KvImageClip idle, press, hold, release;
-        internal int Generation { get; private set; }
+        private int generation;
+        private long retryAt;
+        internal bool NeedsRefresh => generation != KvImageLoader.ClipGeneration ||
+            (retryAt != 0 && System.Diagnostics.Stopwatch.GetTimestamp() >= retryAt);
         internal Texture2D IdleFrame => idle?.Frames[0];
         private long started;
         private bool down;
@@ -23,7 +26,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             this.press = press;
             this.hold = hold;
             this.release = release;
-            Generation = KvImageLoader.ClipGeneration;
+            generation = KvImageLoader.ClipGeneration;
         }
 
         internal static bool Needed(FmNode node, bool bound)
@@ -35,8 +38,9 @@ namespace JipperKeyViewer.KeyViewer.Rendering
 
         internal static KvImagePlayback Load(FmNode node, bool bound)
         {
+            bool retry = false;
             KvImageClip Loop(string path) => KvImageLoader.IsClipPath(path)
-                ? KvImageLoader.LoadClip(KeyViewer.ResolveCustomImagePath(path)) : null;
+                ? KvImageLoader.LoadPlaybackClip(KeyViewer.ResolveCustomImagePath(path), ref retry) : null;
             KvImageClip Edge(string path)
             {
                 if (string.IsNullOrWhiteSpace(path)) return null;
@@ -44,8 +48,10 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                 Texture2D still = KvImageLoader.LoadOwnedImage(KeyViewer.ResolveCustomImagePath(path));
                 return still == null ? null : new KvImageClip(still);
             }
-            return new KvImagePlayback(Loop(node.ImagePath), bound ? Edge(node.ImagePathPress) : null,
+            var playback = new KvImagePlayback(Loop(node.ImagePath), bound ? Edge(node.ImagePathPress) : null,
                 bound ? Loop(node.ImagePathPressed) : null, bound ? Edge(node.ImagePathRelease) : null);
+            if (retry) playback.retryAt = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency;
+            return playback;
         }
 
         internal void Reset(bool held, long now)
@@ -62,7 +68,8 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             press = updated.press;
             hold = updated.hold;
             release = updated.release;
-            Generation = updated.Generation;
+            generation = updated.generation;
+            retryAt = updated.retryAt;
         }
 
         internal Texture Sample(bool held, long now, Texture normal, Texture pressed, Texture video)

@@ -33,9 +33,9 @@ namespace JipperKeyViewer.KeyViewer
             // 同时消费：固定布局槽位绑定与 FreeMake 节点 KeyBind 一起被改。
             CancelEditorNodeCapture();
             DrawMainKeyRows(I18n.Tr("row1_keys"), I18n.Tr("row2_keys"), I18n.Tr("row3_keys"),
-                keyCodes, (i, _) => { SelectedKey = i; changeState = 0; });
+                keyCodes, (i, _) => StartKeyCapture(i, 0));
             DrawFootKeyRows(I18n.Tr("foot_keys_list"), FootKeyBase,
-                (i, _) => { SelectedKey = i; changeState = 0; });
+                (i, _) => StartKeyCapture(i, 0));
             if (SelectedKey != -1 && changeState == 0)
                 GUILayout.Label("<b>" + I18n.Tr("press_new_key") + "</b>");
             GUILayout.EndVertical();
@@ -206,8 +206,7 @@ namespace JipperKeyViewer.KeyViewer
                 }
                 else
                 {
-                    SelectedKey = i;
-                    changeState = 2;
+                    StartKeyCapture(i, 2);
                 }
             }
         }
@@ -319,6 +318,13 @@ namespace JipperKeyViewer.KeyViewer
             }
         }
 
+        private void StartKeyCapture(int slot, int state)
+        {
+            GUIUtility.keyboardControl = 0;
+            SelectedKey = slot;
+            changeState = state;
+        }
+
         private bool BindingGroupOpen()
         {
             if (IsFullKeyboard || IsCustomLayout) return false;
@@ -396,6 +402,7 @@ namespace JipperKeyViewer.KeyViewer
             // ---- KPS 标签 ----
             GUILayout.BeginHorizontal();
             GUILayout.Label("KPS " + I18n.Tr("input_text") + ":");
+            GUI.SetNextControlName("kps_label");
             string newKpsLabel = GUILayout.TextField(Settings.Data.KpsLabel, GUILayout.Width(100));
             if (newKpsLabel != Settings.Data.KpsLabel)
             {
@@ -414,6 +421,7 @@ namespace JipperKeyViewer.KeyViewer
             // ---- Total 标签 ----
             GUILayout.BeginHorizontal();
             GUILayout.Label("Total " + I18n.Tr("input_text") + ":");
+            GUI.SetNextControlName("total_label");
             string newTotalLabel = GUILayout.TextField(Settings.Data.TotalLabel, GUILayout.Width(100));
             if (newTotalLabel != Settings.Data.TotalLabel)
             {

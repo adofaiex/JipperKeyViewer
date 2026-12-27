@@ -2004,6 +2004,7 @@ namespace JipperKeyViewer.KeyViewer
         /// </summary>
         private void ResetKeyViewer()
         {
+            Util.KvImageLoader.PruneImageClips(IsCustomLayout ? Settings.Data.CustomNodes : null);
             SelectedKey = -1;
             // Per-key editor selections point at slots of the old layout — drop them so the Colors /
             // Display tabs don't keep editing a slot the new layout never draws.

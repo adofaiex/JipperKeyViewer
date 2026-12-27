@@ -15,9 +15,10 @@ namespace JipperKeyViewer.KeyViewer.Util
         private readonly string original;
         private readonly float[][] values;
         private readonly float[] times;
-        private readonly bool repeat, freeze, discrete;
+        private readonly bool indefinite, freeze, discrete;
         private readonly int start, duration;
-        internal int End => start + duration;
+        internal int Start => start;
+        internal int End { get; }
 
         internal static float Number(string value)
         {
@@ -54,7 +55,13 @@ namespace JipperKeyViewer.KeyViewer.Util
             original = target.GetAttribute(attribute);
             start = Milliseconds(tag.GetAttribute("begin"));
             duration = Milliseconds(tag.GetAttribute("dur"));
-            repeat = tag.GetAttribute("repeatCount") == "indefinite";
+            string repeatCount = tag.GetAttribute("repeatCount");
+            indefinite = repeatCount == "indefinite";
+            // Bake one cycle of an indefinite track, or the whole finite transition.
+            double repeats = indefinite || repeatCount.Length == 0 ? 1 : Number(repeatCount);
+            double length = Math.Round(duration * repeats);
+            if (length < 1 || length > int.MaxValue - start) throw new InvalidDataException("Invalid SVG repeat count");
+            End = start + (int)length;
             freeze = tag.GetAttribute("fill") == "freeze";
             discrete = tag.GetAttribute("calcMode") == "discrete";
             string from = tag.HasAttribute("from") ? tag.GetAttribute("from") : original;
@@ -66,7 +73,7 @@ namespace JipperKeyViewer.KeyViewer.Util
             if (times.Length != steps.Length) throw new InvalidDataException("Invalid SVG keyTimes");
             for (int i = 0; i < steps.Length; i++)
             {
-                if (!tag.HasAttribute("keyTimes")) times[i] = (float)i / (steps.Length - 1);
+                if (!tag.HasAttribute("keyTimes")) times[i] = (float)i / (discrete ? steps.Length : steps.Length - 1);
                 if (attribute == "fill" || attribute == "stroke")
                 {
                     if (!ColorUtility.TryParseHtmlString(steps[i].Trim(), out Color c)) throw new InvalidDataException("Invalid SVG colour");
@@ -76,23 +83,33 @@ namespace JipperKeyViewer.KeyViewer.Util
                 if (values[i].Length < 1 || values[i].Length > 3 || values[i].Length != values[0].Length ||
                     (i > 0 && times[i] <= times[i - 1])) throw new InvalidDataException("Invalid SVG keyframe");
             }
-            if (times[0] != 0f || times[times.Length - 1] != 1f) throw new InvalidDataException("Invalid SVG time range");
+            float last = times[times.Length - 1];
+            if (times[0] != 0f || last > 1f || (!discrete && last != 1f)) throw new InvalidDataException("Invalid SVG time range");
         }
 
-        internal void Apply(int elapsed)
+        internal static void ApplyFrame(KvSvgAnimation[] tracks, int elapsed)
         {
-            if (elapsed < start || (!repeat && !freeze && elapsed >= End))
+            // Restore the base attributes before compositing active tracks. An inactive
+            // later track must never overwrite an earlier animation on the same element.
+            foreach (var track in tracks)
             {
-                if (original.Length == 0) target.RemoveAttribute(attribute);
-                else target.SetAttribute(attribute, original);
-                return;
+                if (track.original.Length == 0) track.target.RemoveAttribute(track.attribute);
+                else track.target.SetAttribute(track.attribute, track.original);
             }
-            int time = elapsed - start;
-            float t = (repeat ? time % duration : Math.Min(time, duration)) / (float)duration;
-            int next = 1;
-            while (next < times.Length - 1 && t >= times[next]) next++;
-            float weight = discrete && t < 1f ? 0f : Mathf.InverseLerp(times[next - 1], times[next], t);
-            float Interpolate(int i) => Mathf.Lerp(values[next - 1][i], values[next][i], weight);
+            foreach (var track in tracks) track.Apply(elapsed);
+        }
+
+        private void Apply(int elapsed)
+        {
+            if (elapsed < start || (!indefinite && !freeze && elapsed >= End)) return;
+            bool frozen = !indefinite && elapsed >= End;
+            int time = ((frozen ? End : elapsed) - start) % duration;
+            float t = frozen && time == 0 ? 1f : time / (float)duration;
+            int current = 0;
+            while (current + 1 < times.Length && t >= times[current + 1]) current++;
+            int next = discrete ? current : Math.Min(current + 1, times.Length - 1);
+            float weight = next == current ? 0f : Mathf.InverseLerp(times[current], times[next], t);
+            float Interpolate(int i) => Mathf.Lerp(values[current][i], values[next][i], weight);
             if (attribute == "fill" || attribute == "stroke")
             {
                 target.SetAttribute(attribute, "#" + ColorUtility.ToHtmlStringRGB(new Color(Interpolate(0), Interpolate(1), Interpolate(2))));

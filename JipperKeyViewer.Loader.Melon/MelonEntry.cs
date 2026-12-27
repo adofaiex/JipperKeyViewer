@@ -128,6 +128,11 @@ namespace JipperKeyViewer.LoaderMelon
                     // 键盘关窗。
                     _capturingHotkey = false;
                     KeyCode captured = ReadPressedKey();
+                    if (captured == KeyCode.Escape)
+                    {
+                        KeyViewer.KeyViewer.instance.CancelBindingWithEscape();
+                        return;
+                    }
                     if (captured != KeyCode.None)
                     {
                         try
@@ -195,14 +200,17 @@ namespace JipperKeyViewer.LoaderMelon
             GUILayout.Label("Settings Hotkey / 设置界面热键", GUILayout.MinWidth(200));
             if (_capturingHotkey)
             {
-                if (GUILayout.Button("Press any key... / 按任意键...", GUILayout.MinWidth(160)))
+                if (GUILayout.Button("Press a key (Esc cancels) / 按键，Esc 取消", GUILayout.MinWidth(160)))
                     _capturingHotkey = false;
             }
             else
             {
                 string cur = string.IsNullOrEmpty(_hotkeyEntry.Value) ? "None" : _hotkeyEntry.Value;
                 if (GUILayout.Button(cur, GUILayout.MinWidth(160)))
+                {
+                    GUIUtility.keyboardControl = 0;
                     _capturingHotkey = true;
+                }
             }
             GUILayout.EndHorizontal();
             GUILayout.EndVertical();

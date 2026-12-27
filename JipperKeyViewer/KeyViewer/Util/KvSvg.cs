@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Xml;
 using UnityEngine;
@@ -91,12 +92,13 @@ namespace JipperKeyViewer.KeyViewer.Util
                 }
             }
             foreach (XmlElement tag in tags) tag.ParentNode.RemoveChild(tag);
+            var timeline = tracks.OrderBy(track => track.Start).ToArray();
             string[] box = root.GetAttribute("viewBox").Split(new[] { ' ', ',', (char)9, (char)13, (char)10 }, StringSplitOptions.RemoveEmptyEntries);
             int w = Dimension(root.GetAttribute("width"), box.Length == 4 ? KvSvgAnimation.Number(box[2]) : 128f);
             int h = Dimension(root.GetAttribute("height"), box.Length == 4 ? KvSvgAnimation.Number(box[3]) : 128f);
             root.SetAttribute("width", w.ToString(CultureInfo.InvariantCulture));
             root.SetAttribute("height", h.ToString(CultureInfo.InvariantCulture));
-            int count = duration == 0 ? 1 : Mathf.Clamp(Mathf.CeilToInt(duration * .03f), 2, 120);
+            int count = duration == 0 ? 1 : Math.Min(duration, Mathf.Clamp(Mathf.CeilToInt(duration * .03f), 2, 120));
             // Fit a full cycle in the per-clip budget, reducing resolution for long animations.
             int maxSide = Math.Min(512, (int)Math.Sqrt(KvImageClip.MaxBytes / (4 * count)));
             float scale = Mathf.Clamp(Math.Max(w, h), 128, maxSide) / (float)Math.Max(w, h);
@@ -115,8 +117,8 @@ namespace JipperKeyViewer.KeyViewer.Util
                 surface = RenderTexture.GetTemporary(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default, 4);
                 for (int i = 0; i < count; i++)
                 {
-                    ends[i] = (i + 1) * duration / count;
-                    foreach (var track in tracks) track.Apply(i * duration / count);
+                    ends[i] = (int)((i + 1L) * duration / count);
+                    KvSvgAnimation.ApplyFrame(timeline, i == 0 ? 0 : ends[i - 1]);
                     VectorApi.Build(mesh, root.OuterXml, w, h);
                     RenderTexture.active = surface;
                     GL.Clear(true, true, Color.clear);

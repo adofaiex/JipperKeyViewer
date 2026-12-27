@@ -1747,7 +1747,7 @@ namespace JipperKeyViewer.KeyViewer
             {
                 Key key = item.Node.RuntimeKey;
                 if (item.Raw == null || (key == null && item.Raw.texture is RenderTexture)) continue;
-                if (item.Playback.Generation != KvImageLoader.ClipGeneration)
+                if (item.Playback.NeedsRefresh)
                 {
                     item.Playback.Refresh(item.Node, key != null);
                     if (key != null && KvImageLoader.IsClipPath(item.Node.ImagePath))

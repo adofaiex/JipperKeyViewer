@@ -381,6 +381,7 @@ namespace JipperKeyViewer.KeyViewer
                 }
                 return;
             }
+            GUI.SetNextControlName("rename_profile");
             profileRenameBuffer = GUILayout.TextField(profileRenameBuffer, GUILayout.ExpandWidth(true), GUILayout.Height(32f));
             if (KeyViewerUiTheme.Button("✓", GUILayout.Width(36f), GUILayout.Height(32f)))
             {

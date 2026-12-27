@@ -89,9 +89,7 @@ namespace JipperKeyViewer.KeyViewer
                 // ESC 取消武装中的改键,而不是把 Escape 绑进槽位。
                 if (keyCode == KeyCode.Escape)
                 {
-                    settingsEscapeHeld = true;
-                    SelectedKey = -1;
-                    changeState = 0;
+                    CancelBindingWithEscape();
                     return;
                 }
                 // Mouse buttons never bind: a click on ANY settings control in the same frame used

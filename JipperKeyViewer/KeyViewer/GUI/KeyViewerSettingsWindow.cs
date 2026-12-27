@@ -36,15 +36,26 @@ namespace JipperKeyViewer.KeyViewer
             if (GUILayout.Button(I18n.Tr("open_settings"), GUILayout.Height(32f))) launchSettings = true;
         }
 
+        private bool settingsEditingText;
+
+        // Both the loader and fixed-layout capture poll before the window receives KeyDown.
+        public void CancelBindingWithEscape()
+        {
+            settingsEscapeHeld = true;
+            SelectedKey = -1;
+            changeState = 0;
+        }
+
         // The window handles Escape itself. An editor shortcut or text edit must reach OnGUI
         // before a loader hotkey can end the editing session and discard the undo stack.
         public bool CanToggleSettingsWithKey(KeyCode key, bool control)
         {
             if (SettingsOpen && key == KeyCode.Escape) return false;
-            if (!editorOpen) return true;
+            bool functionKey = key >= KeyCode.F1 && key <= KeyCode.F15;
+            if (!editorOpen) return !SettingsOpen || !settingsEditingText || functionKey;
             if (fmCaptureNode != null || fmCaptureGhostNode != null) return false;
             if (control || !EditorKeyEndsPointerGesture(key)) return false;
-            if (key >= KeyCode.F1 && key <= KeyCode.F15) return true;
+            if (functionKey) return true;
             if (fmEditingText) return false;
             return key != KeyCode.Delete && key != KeyCode.Backspace
                 && key != KeyCode.LeftArrow && key != KeyCode.RightArrow
@@ -62,6 +73,7 @@ namespace JipperKeyViewer.KeyViewer
             if (SettingsOpen)
             {
                 SettingsOpen = false;
+                settingsEditingText = false;
                 requestedCategory = requestedPage = -1;
                 SelectedKey = -1;
                 changeState = 0;
@@ -228,6 +240,7 @@ namespace JipperKeyViewer.KeyViewer
             if (restoreHost && ReferenceEquals(instance, this) && Loader.Instance is ISettingsHost parent)
                 parent.HostOpen = true;
             launchSettings = SettingsOpen = restoreHost = false;
+            settingsEditingText = false;
             editorOpen = false;
             settingsEscapeHeld = false;
             settingsFade = 0f;
@@ -345,10 +358,8 @@ namespace JipperKeyViewer.KeyViewer
                 if (!editing && SettingsOpen && e.type == EventType.KeyDown && e.keyCode == KeyCode.Escape)
                 {
                     bool close = !settingsEscapeHeld && SelectedKey < 0;
-                    settingsEscapeHeld = true;
+                    CancelBindingWithEscape();
                     if (close) ToggleSettingsWindow();
-                    SelectedKey = -1;
-                    changeState = 0;
                     e.Use();
                 }
             }
