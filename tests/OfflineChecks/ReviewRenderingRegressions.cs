@@ -162,7 +162,7 @@ internal static partial class Program
         {
             vh.Clear();
             Method(typeof(RainLayer), "DrawRoundedRainGlowRing").Invoke(null, new object[]
-            { vh, new Rect(10, 20, 80, 200), radius, 16f, Color.white, 0f, 200f, 1000f, 0f, 200f, true, horizontal, reversed });
+            { vh, new Rect(10, 20, 80, 200), radius, 16f, Color.white, 0f, 200f, 1000f, 0f, true, horizontal, reversed });
             var vertices = new UIVertex[vh.currentVertCount];
             for (int i = 0; i < vertices.Length; i++) vh.PopulateUIVertex(ref vertices[i], i);
             var indices = ((IEnumerable<int>)typeof(VertexHelper).GetField("m_Indices", Hidden)!.GetValue(vh)!).ToArray();
@@ -180,10 +180,10 @@ internal static partial class Program
             vh.Clear();
             if (rounded)
                 Method(typeof(RainLayer), "DrawRoundedRainOutline").Invoke(null, new object[]
-                { vh, new Rect(0,0,80,200), 2f, 12f, sides, Color.white, 0f,200f,1000f,0f,200f,true,false,false });
+                { vh, new Rect(0,0,80,200), 2f, 12f, sides, Color.white, 0f,200f,1000f,0f,true,false,false });
             else
                 Method(typeof(RainLayer), "DrawRainOutlineBySide").Invoke(null, new object[]
-                { vh, new Rect(0,0,80,200), 2f, sides, Color.white, 0f,200f,1000f,0f,200f,true,false,false });
+                { vh, new Rect(0,0,80,200), 2f, sides, Color.white, 0f,200f,1000f,0f,true,false,false });
             bool directionCorrect = vh.currentVertCount >= 8;
             for (int i = 0; i < 8; i++)
             {

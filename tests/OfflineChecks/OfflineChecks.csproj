@@ -8,6 +8,7 @@
   <ItemGroup>
     <Reference Include="JipperKeyViewer" HintPath="../../bin/JipperKeyViewer.dll" />
     <Reference Include="UnityEngine.CoreModule" HintPath="../../libs/UnityEngine.CoreModule.dll" />
+    <Reference Include="UnityEngine.IMGUIModule" HintPath="../../libs/UnityEngine.IMGUIModule.dll" />
     <Reference Include="UnityEngine.UI" HintPath="../../libs/UnityEngine.UI.dll" />
     <Reference Include="UnityEngine.TextRenderingModule" HintPath="../../libs/UnityEngine.TextRenderingModule.dll" />
     <Reference Include="Newtonsoft.Json" HintPath="../../libs/Newtonsoft.Json.dll" />

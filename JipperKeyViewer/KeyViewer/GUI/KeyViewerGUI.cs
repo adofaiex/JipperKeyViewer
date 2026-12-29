@@ -1,80 +1,32 @@
-// Settings GUI window drawn inside UnityModManager / MelonLoader / 在 UnityModManager / MelonLoader 内绘制的设置 GUI 窗口
-// Main window shell: header bar, category tabs, and per-tab dispatch into section drawers / 主窗口外壳:常驻顶部栏、分类标签栏、各标签内容分派
-// Section rendering lives in KeyViewerSettingsGUI / BindingGUI / RainGUI / ColorGUI partial files.
-// 各区块绘制逻辑位于 KeyViewerSettingsGUI / BindingGUI / RainGUI / ColorGUI 分部文件中。
-
 using UnityEngine;
-
-using JipperKeyViewer.KeyViewer.Settings;
-using JipperKeyViewer.KeyViewer.Rain;
-using JipperKeyViewer.KeyViewer.Rendering;
 using JipperKeyViewer.KeyViewer.Util;
-using JipperKeyViewer.KeyViewer.Editor;
 
 namespace JipperKeyViewer.KeyViewer
 {
-    /// <summary>
-    /// Settings window rendered via loader OnGUI / 通过加载器 OnGUI 渲染的设置窗口
-    /// Uses IMGUI (GUILayout) for immediate-mode UI / 使用 IMGUI (GUILayout) 即时模式 UI
-    /// Scrolling is owned by the loader (UMM panel / Melon window), so no inner scrollview here / 滚动由加载器持有(UMM 面板 / Melon 窗口),这里不包内层滚动
-    /// </summary>
     public partial class KeyViewer : MonoBehaviour
     {
-        /// <summary>Number of settings tabs / 设置标签页数量</summary>
         const int TabCount = 6;
         /// <summary>Currently selected settings tab index / 当前选中的设置标签索引</summary>
         int settingsGuiTab;
-
-        /// <summary>
-        /// Draw the settings window shell: header bar, tab bar, then the active tab's sections / 绘制设置窗口外壳:常驻栏、标签栏,然后分发到当前标签页的区块
-        /// </summary>
-        public void DrawSettingsWindow()
+        private int settingsGuiSubTab;
+        private string[] cachedSettingsNavLabels;
+        private string[] cachedSettingsSubNavLabels;
+        private string[][] cachedSettingsAllSubNavLabels;
+        private string cachedSettingsNavigationLanguage;
+        private Vector2 settingsNavScroll;
+        private Vector2 settingsContentScroll;
+        private readonly bool[] settingsNavigationExpanded = new bool[TabCount];
+        private readonly float[] settingsNavigationProgress = new float[TabCount];
+        private bool settingsNavigationInitialized;
+        private static readonly string[][] SettingsSubPageKeys =
         {
-            // Mark the window alive for the rebind capture gate (ProcessKeySelection).
-            // 为改键捕获的存活门控标记窗口存活(见 ProcessKeySelection)。
-            lastSettingsGuiFrame = Time.frameCount;
-            colorPickerFieldSeq = 0;
-            sliderFieldSeq = 0;
-            BeginTextInputPass();
-            GUILayout.BeginVertical();
-            DrawHeaderBar();
-            DrawSaveFailureBanner();
-            DrawProfileMigrationRecovery();
-            DrawTabBar();
-            switch (settingsGuiTab)
-            {
-                case 1:
-                    if (!IsCustomLayout) DrawCustomPositionSection(); // nodes are their own position / 节点即位置
-                    DrawLayoutSection();
-                    if (KeyViewer.IsFullKeyboard)
-                        DrawFullKeyboardKpsTotalSection();
-                    if (!IsCustomLayout) DrawStatTextPositionSection();
-                    break;
-                case 2:
-                    DrawFontSection();
-                    DrawDisplaySection();
-                    break;
-                case 3:
-                    DrawRainSection();
-                    break;
-                case 4:
-                    DrawBindingSection();
-                    break;
-                case 5:
-                    DrawColorSection();
-                    break;
-                default:
-                    DrawProfileSection();
-                    DrawLanguageSection();
-                    DrawCountResetSection();
-                    DrawFolderButtons();
-                    Loader.DrawExtraSettingsUI();
-                    break;
-            }
-            GUILayout.EndVertical();
-            EndTextInputPass();
-        }
-
+            new[] { "profile", "language", "count_options", "window_layout" },
+            new[] { "key_layout", "stat_positions" },
+            new[] { "font_style", "display_settings", "text_style", "visual_effects", "animations" },
+            new[] { "rain_options" },
+            new[] { "key_bindings" },
+            new[] { "color_settings" }
+        };
         /// <summary>Persistent red banner while the last settings write failed. Without it a full
         /// disk, a read-only profile folder or a file locked by a sync client silently discarded
         /// every change since the last successful save — the GUI looked completely normal. Stays up
@@ -91,87 +43,118 @@ namespace JipperKeyViewer.KeyViewer
                 saveErrorStyle = new GUIStyle(GUI.skin.box) { normal = { textColor = new Color(1f, 0.45f, 0.45f) } };
             string label = profileLoadError != null && metadataLoadError == null
                 ? "profile_load_blocked" : "save_failed";
-            GUILayout.Label(I18n.Tr(label) + " " + error, saveErrorStyle);
+            KeyViewerUiTheme.Label(I18n.Tr(label) + " " + error, saveErrorStyle);
         }
 
-        /// <summary>
-        /// Always-visible top bar: master key-display toggle, reset-counts button, current profile / 常驻顶部栏:密钥显示总开关、重置计数按钮、当前配置名
-        /// </summary>
-        // Cached red-text button style — IMGUI redraws every event, so a per-call new GUIStyle was a
-        // per-frame allocation. / 缓存的红字按钮样式——IMGUI 每事件重绘,逐调用 new GUIStyle 是每帧分配。
-        private static GUIStyle redButtonStyle;
-
-        private void DrawHeaderBar()
-        {
-            GUILayout.BeginVertical("box");
-            GUILayout.BeginHorizontal();
-            bool newEnabled = GUILayout.Toggle(Settings.Data.Enabled,
-                (Settings.Data.Enabled ? "✓ " : "✗ ") + I18n.Tr("key_display_on"));
-            if (newEnabled != Settings.Data.Enabled)
-            {
-                Settings.Data.Enabled = newEnabled;
-                SaveSettingsFromGui();
-            }
-            GUILayout.FlexibleSpace();
-            GUILayout.Label(I18n.Tr("profile") + ": " + Settings.CurrentProfile);
-            GUILayout.EndHorizontal();
-
-            GUILayout.BeginHorizontal();
-            if (redButtonStyle == null)
-                redButtonStyle = new GUIStyle(GUI.skin.button) { normal = { textColor = Color.red } };
-            if (GUILayout.Button(I18n.Tr("reset_counts"), redButtonStyle, GUILayout.MinWidth(120)))
-                ExecuteCountReset();
-            GUILayout.EndHorizontal();
-            GUILayout.EndVertical();
-            GUILayout.Space(5);
-        }
-
-        /// <summary>
-        /// Category tab bar (3-column grid so it wraps cleanly on narrow UMM panels) / 分类标签栏(3 列网格,窄面板下自动换行)
-        /// Active tab persists across sessions via Settings.UiTab / 当前标签跨会话记忆(通过 Settings.UiTab)
-        /// </summary>
-        /// <summary>Stable i18n keys per tab, in tab order / 每个标签页的固定 i18n 键（按标签顺序）
-        /// </summary>
         private static readonly string[] TabKeys = { "general", "layout", "display", "rain", "keys", "colors" };
 
-        /// <summary>Translated tab labels, rebuilt only when the UI language changes. The old code
-        /// allocated a string[6] plus six "tab_" + key concatenations on EVERY IMGUI event, i.e.
-        /// seven objects per event, every event, for the whole session — on the window that is
-        /// always open. / 已翻译的标签文本，仅在界面语言变化时重建。旧代码在**每个** IMGUI 事件
-        /// 都分配一个 string[6] 加六次「"tab_" + 键」拼接，即每事件 7 个对象，整个会话持续不断
-        /// ——而这个窗口一直是开着的。</summary>
-        private string[] cachedTabLabels;
-        private string cachedTabLang;
-
-        private void DrawTabBar()
+        private void EnsureSettingsNavigationLabels()
         {
-            if (cachedTabLabels == null || cachedTabLang != I18n.Lang)
+            if (cachedSettingsAllSubNavLabels == null || cachedSettingsNavigationLanguage != I18n.Lang)
             {
-                cachedTabLang = I18n.Lang;
-                cachedTabLabels = new string[TabCount];
+                cachedSettingsNavigationLanguage = I18n.Lang;
+                cachedSettingsNavLabels = new string[TabCount];
+                cachedSettingsAllSubNavLabels = new string[TabCount][];
                 for (int i = 0; i < TabCount; i++)
-                    cachedTabLabels[i] = I18n.Tr("tab_" + TabKeys[i]);
+                {
+                    cachedSettingsNavLabels[i] = I18n.Tr("tab_" + TabKeys[i]);
+                    string[] keys = SettingsSubPageKeys[i];
+                    cachedSettingsAllSubNavLabels[i] = new string[keys.Length];
+                    for (int sub = 0; sub < keys.Length; sub++)
+                        cachedSettingsAllSubNavLabels[i][sub] = I18n.Tr(keys[sub]);
+                }
+            }
+            cachedSettingsSubNavLabels = cachedSettingsAllSubNavLabels[settingsGuiTab];
+        }
+
+        private void SelectSettingsCategoryFromNavigation(int tab)
+        {
+            if (tab == settingsGuiTab)
+            {
+                settingsNavigationExpanded[tab] = !settingsNavigationExpanded[tab];
+                return;
             }
 
-            int newTab = GUILayout.SelectionGrid(settingsGuiTab, cachedTabLabels, 3);
-            if (newTab != settingsGuiTab)
+            rememberedPages[settingsGuiTab] = settingsGuiSubTab;
+            SelectSettingsTab(tab);
+            settingsGuiSubTab = rememberedPages[tab];
+            ResetSettingsPage();
+            for (int i = 0; i < TabCount; i++) settingsNavigationExpanded[i] = false;
+            settingsNavigationExpanded[tab] = true;
+            followMenuReveal = !horizontalTabs;
+        }
+
+        private void AdvanceSettingsNavigationAnimation(float deltaTime)
+        {
+            pageProgress = Mathf.MoveTowards(pageProgress, 1f, deltaTime / 0.14f);
+            if (!settingsNavigationInitialized) return;
+            float step = Mathf.Max(0f, deltaTime) / 0.22f;
+            for (int i = 0; i < TabCount; i++)
+                settingsNavigationProgress[i] = Mathf.MoveTowards(settingsNavigationProgress[i],
+                    settingsNavigationExpanded[i] ? 1f : 0f, step);
+            if (!settingsNavigationExpanded[settingsGuiTab] || settingsNavigationProgress[settingsGuiTab] >= 1f)
+                followMenuReveal = false;
+        }
+
+        private void DrawSettingsPageContent()
+        {
+            switch (settingsGuiTab)
             {
-                // Cancel an armed rebind when leaving the Keys tab — the capture gate alone
-                // wouldn't stop typing in other tabs' text fields from being eaten as bindings.
-                // 离开关键页时取消武装中的改键——仅靠存活门控挡不住在其它标签页文本框打字被吞成绑定。
-                SelectedKey = -1;
-                changeState = 0;
-                settingsGuiTab = newTab;
-                Settings.UiTab = newTab;
-                // Guarded: this is the single widest trigger for a storage failure (every tab
-                // click), and an IOException escaping a GUILayout callback breaks this window's
-                // layout permanently. Full SaveSettings also re-persists the profile, so the
-                // per-tab click did more work than it needed to.
-                // 加保护：这是写盘失败触发面最广的一处（每次点标签），而从 GUILayout 回调抛出的
-                // IOException 会**永久**破坏本窗口布局。
-                GuardedSave("the tab selection", () => SaveMetaOnly());
+                case 0:
+                    if (settingsGuiSubTab == 0)
+                    {
+                        DrawProfileSection();
+                        DrawFolderButtons();
+                        Loader.DrawExtraSettingsUI();
+                    }
+                    else if (settingsGuiSubTab == 1) DrawLanguageSection();
+                    else if (settingsGuiSubTab == 2) DrawCountResetSection();
+                    else DrawWindowPreferences();
+                    break;
+                case 1:
+                    if (settingsGuiSubTab == 0)
+                    {
+                        if (!IsCustomLayout) DrawCustomPositionSection();
+                        DrawLayoutSection();
+                    }
+                    else
+                    {
+                        if (KeyViewer.IsFullKeyboard) DrawFullKeyboardKpsTotalSection();
+                        if (!IsCustomLayout) DrawStatTextPositionSection();
+                        else DrawEditorLink("fm_custom_pos_hint");
+                    }
+                    break;
+                case 2:
+                    if (settingsGuiSubTab == 0) DrawFontSection();
+                    else DrawDisplaySection();
+                    break;
+                case 3: DrawRainSection(); break;
+                case 4: DrawBindingSection(); break;
+                default: DrawColorSection(); break;
             }
-            GUILayout.Space(5);
+        }
+
+        private void SelectSettingsTab(int tab)
+        {
+            if (settingsGuiTab == tab)
+            {
+                if (settingsGuiSubTab != 0)
+                {
+                    settingsGuiSubTab = 0;
+                    settingsContentScroll = Vector2.zero;
+                }
+                return;
+            }
+            // Cancel an armed rebind when leaving the Keys page so keyboard input cannot be
+            // consumed while the user types in another page's fields.
+            SelectedKey = -1;
+            changeState = 0;
+            settingsGuiTab = tab;
+            settingsGuiSubTab = 0;
+            settingsNavScroll = Vector2.zero;
+            settingsContentScroll = Vector2.zero;
+            Settings.UiTab = tab;
+            SaveWindowMetadata();
         }
 
         /// <summary>Re-apply the current rain style to the drops that are already falling, after a

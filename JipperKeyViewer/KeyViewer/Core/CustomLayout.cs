@@ -34,6 +34,7 @@ namespace JipperKeyViewer.KeyViewer
         private readonly Dictionary<int, bool> customGhostStates = new Dictionary<int, bool>();
         private readonly Dictionary<FmNode, RectTransform> customImageRects = new Dictionary<FmNode, RectTransform>();
         private readonly Dictionary<FmNode, RawImage> customImageRaws = new Dictionary<FmNode, RawImage>();
+        private readonly List<(FmNode Node, RawImage Raw, KvImagePlayback Playback)> animatedImages = new();
         private readonly Dictionary<FmNode, Image> customGlowImages = new Dictionary<FmNode, Image>();
         private Sprite customGlowSprite;
         private readonly HashSet<int> customVideoFallbackApplied = new HashSet<int>();
@@ -920,6 +921,7 @@ namespace JipperKeyViewer.KeyViewer
             customKpsGroups.Clear();
             customImageRects.Clear();
             customImageRaws.Clear();
+            animatedImages.Clear();
             customGlowImages.Clear();
             customVideoFallbackApplied.Clear();
             // Normalize a legacy/drifted global Total against the node document before the first
@@ -1592,6 +1594,15 @@ namespace JipperKeyViewer.KeyViewer
                 ? null
                 : KvVideoTextureManager.GetOrCreate(node.Id, node.VideoPath, node.VideoLoop, node.Width, node.Height);
             Texture2D normal = BindLayoutImage(raw, node, key, pressed: false, load: video == null || key != null);
+            KvImagePlayback playback = null;
+            if (KvImagePlayback.Needed(node, key != null))
+            {
+                playback = KvImagePlayback.Load(node, key != null);
+                playback.Reset(false, Stopwatch?.ElapsedMilliseconds ?? 0L);
+                animatedImages.Add((node, raw, playback));
+                if (KvImageLoader.IsClipPath(node.ImagePath))
+                    normal = playback.IdleFrame;
+            }
             if (video == null && normal == null &&
                 (!string.IsNullOrWhiteSpace(node.ImagePath) || !string.IsNullOrWhiteSpace(node.VideoPath)))
                 Loader.Warning($"KeyViewer: custom image/video '{node.ImagePath}{node.VideoPath}' not found, drew a placeholder");
@@ -1600,6 +1611,7 @@ namespace JipperKeyViewer.KeyViewer
             {
                 key.CustomImageRect = rt;
                 key.CustomImage = raw;
+                key.ImagePlayback = playback;
                 key.CustomVideoTexture = video;
                 key.CustomTexNormal = normal;
                 key.CustomTexPressed = BindLayoutImage(raw, node, key, pressed: true);
@@ -1628,6 +1640,7 @@ namespace JipperKeyViewer.KeyViewer
         private Texture2D BindLayoutImage(RawImage raw, FmNode node, Key key, bool pressed, bool load = true)
         {
             string configured = pressed ? node.ImagePathPressed : node.ImagePath;
+            if (KvImageLoader.IsClipPath(configured)) return null;
             bool exists = LocateCustomImage(configured, out string path);
             if (path == null) return null;
             Texture2D texture = load && exists ? LoadLayoutTexture(path) : null;
@@ -1728,6 +1741,24 @@ namespace JipperKeyViewer.KeyViewer
         private static void ApplyCustomKeyImage(Key key, FmNode node)
             => SetCustomImageTexture(key.CustomImage, ResolveCustomKeyImage(key), node.Opacity);
 
+        private void UpdateImageAnimations(long nowMs)
+        {
+            foreach (var item in animatedImages)
+            {
+                Key key = item.Node.RuntimeKey;
+                if (item.Raw == null || (key == null && item.Raw.texture is RenderTexture)) continue;
+                if (item.Playback.NeedsRefresh)
+                {
+                    item.Playback.Refresh(item.Node, key != null);
+                    if (key != null && KvImageLoader.IsClipPath(item.Node.ImagePath))
+                        key.CustomTexNormal = item.Playback.IdleFrame;
+                }
+                Texture frame = item.Playback.Sample(key != null && key.isPressed, nowMs,
+                    key?.CustomTexNormal, key?.CustomTexPressed, key?.CustomVideoTexture);
+                if (frame != item.Raw.texture) SetCustomImageTexture(item.Raw, frame, item.Node.Opacity);
+            }
+        }
+
         private static void SetCustomImageTexture(RawImage raw, Texture texture, float opacity)
         {
             raw.texture = texture;
@@ -1825,6 +1856,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private void ReleaseCustomTextures()
         {
+            animatedImages.Clear();
             ClearLiveImages();
             ClearTextGradientStates();
             ClearFixedGlowImages();
@@ -1872,6 +1904,7 @@ namespace JipperKeyViewer.KeyViewer
                     if (!KvImageLoader.IsCacheOwned(k.CustomTexPressed))
                         k.CustomTexPressed = null;
                     k.CustomImage = null;
+                    k.ImagePlayback = null;
                     k.CustomImageRect = null;
                     k.CustomVideoTexture = null;
                 }
@@ -2227,7 +2260,8 @@ namespace JipperKeyViewer.KeyViewer
                 Texture2D normal = key != null ? key.CustomTexNormal : null;
                 if (normal == null)
                 {
-                    normal = LoadLayoutTexture(ResolveCustomImagePath(node.ImagePath));
+                    string path = ResolveCustomImagePath(node.ImagePath);
+                    normal = KvImageLoader.IsClipPath(path) ? KvImageLoader.LoadClip(path)?.Frames[0] : LoadLayoutTexture(path);
                     if (key != null) key.CustomTexNormal = normal;
                 }
                 if (key != null) ApplyCustomKeyImage(key, node);
@@ -2310,6 +2344,7 @@ namespace JipperKeyViewer.KeyViewer
                 {
                     if (bindingChanged)
                     {
+                        key.ImagePlayback?.Reset(current, nowMs);
                         if (rainEnabled && node.RainEnabled && key.isPressed)
                             rainSystem.ReleaseRainEffect(key.shapeSlot, key);
                         ApplyCustomKeyPressVisuals(key, node, current);
@@ -2378,6 +2413,7 @@ namespace JipperKeyViewer.KeyViewer
                     RefreshCustomStatKey(key);
                 }
             }
+            if (animatedImages.Count != 0) UpdateImageAnimations(nowMs);
             if (rainEnabled) rainSystem.UpdateEffects(Keys);
             // Same reason as the fixed layout: without this, turning rain off mid-play left every
             // in-flight drop frozen, the merged mesh stuck on its last vertices, and the user saw

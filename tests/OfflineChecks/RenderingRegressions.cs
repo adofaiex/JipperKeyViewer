@@ -166,13 +166,13 @@ internal static partial class Program
         {
             vh.Clear();
             object[] args = { vh, new Rect(0f, 0f, 80f, 200f), 2f, 24f, 0, Color.white,
-                0f, 200f, 200f, 80f, 200f, simple, horizontal, reversed };
+                0f, 200f, 200f, 80f, simple, horizontal, reversed };
             outline.Invoke(null, args);
             Check(vh.currentVertCount > 0 && vh.currentVertCount <= Budget(false, false, true) - 16,
                 $"real rounded outline fits conservative budget, horizontal={horizontal} reversed={reversed} simple={simple}");
             vh.Clear();
             glow.Invoke(null, new object[] { vh, new Rect(0f, 0f, 80f, 200f), 24f, 16f, Color.white,
-                0f, 200f, 200f, 80f, 200f, simple, horizontal, reversed });
+                0f, 200f, 200f, 80f, simple, horizontal, reversed });
             Check(vh.currentVertCount > 0 && vh.currentVertCount <= 208,
                 $"real glow ring fits independent arc budget, horizontal={horizontal} reversed={reversed} simple={simple}");
         }
@@ -183,7 +183,7 @@ internal static partial class Program
             "real dotted body stays within 24 possibly split bands");
         vh.Clear();
         object[] rounded = { vh, new Rect(0f, 0f, 80f, 200f), 2f, 24f, 0, Color.white,
-            0f, 200f, 1000f, 0f, 200f, true, false, false };
+            0f, 200f, 1000f, 0f, true, false, false };
         outline.Invoke(null, rounded);
         int one = vh.currentVertCount;
         Check(one == 208 && (60000 / Budget(false, false, true)) * one <= 60000,

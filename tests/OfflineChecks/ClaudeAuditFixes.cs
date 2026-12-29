@@ -170,6 +170,19 @@ internal static partial class Program
         Check(string.IsNullOrEmpty((string?)typeof(KeyViewer).GetProperty("LastSaveError", Hidden)!.GetValue(metadataRetryViewer))
             && ReadFirstCount(metadataRetryProfile) == 16,
             "a successful metadata-only retry clears the metadata error without another full save");
+
+        var selectTab = Method(typeof(KeyViewer), "SelectSettingsTab").CreateDelegate<Action<int>>(metadataRetryViewer);
+        var banner = typeof(KeyViewer).GetProperty("LastSaveError", Hidden)!;
+        using (File.OpenRead(metadataRetryPath))
+        {
+            selectTab(3);
+            Check(!string.IsNullOrEmpty((string?)banner.GetValue(metadataRetryViewer)),
+                "navigation reports a locked settings file");
+        }
+        metadataRetryViewer.SaveSettings();
+        var restored = JObject.Parse(File.ReadAllText(metadataRetryPath));
+        Check((int?)restored["UiTab"] == 3 && string.IsNullOrEmpty((string?)banner.GetValue(metadataRetryViewer)),
+            "a full save retries navigation metadata and clears its failure without another tab click");
     }
 
     private static void ClaudeAuditEditorFixes()

@@ -1,4 +1,4 @@
-// Settings GUI: General / Layout / Display tab content / 设置界面:常规 / 布局 / 显示 标签页内容
+﻿// Settings GUI: General / Layout / Display tab content / 设置界面:常规 / 布局 / 显示 标签页内容
 // Profile, language, count reset, font, folder buttons, custom position, layout, display, full-keyboard KPS/Total layout / 配置、语言、计数重置、字体、文件夹、自定义位置、布局、显示、全键盘 KPS/Total 布局
 // Shared small draw helpers (FloatSliderField, foldout buttons) also live here / 通用小绘制工具(FloatSliderField、折叠按钮)也放在此文件
 
@@ -16,7 +16,7 @@ namespace JipperKeyViewer.KeyViewer
     public partial class KeyViewer : MonoBehaviour
     {
         // ===== Profile UI state / 配置选择器 UI 状态 =====
-        bool profileExpanded;
+        bool profileExpanded = true;
         /// <summary>Id of the currently expanded easing list (null = none). / 当前展开的缓动列表
         /// id（null = 无）。</summary>
         private string easingListExpanded;
@@ -45,8 +45,7 @@ namespace JipperKeyViewer.KeyViewer
         /// settings page. / 实例字段而非静态：静态初始化器会在该分部类首次被触碰时运行，从而把
         /// GUIContent/GUILayoutOption 拖进类型的静态构造，让从不绘制设置页的调用方也需要
         /// UnityEngine.IMGUIModule。</summary>
-        private readonly GUILayoutOption floatLabelWidth = GUILayout.Width(100f);
-        private readonly GUILayoutOption floatSliderWidth = GUILayout.Width(120f);
+        private readonly GUILayoutOption floatSliderWidth = GUILayout.Width(128f);
 
         /// <summary>Pre-generated control names for the float rows. The name only has to be unique
         /// WITHIN one pass, and the pass draws the same fields in the same order every event — so
@@ -77,11 +76,13 @@ namespace JipperKeyViewer.KeyViewer
             return content;
         }
 
-        private float FloatSliderField(GUIContent label, float value, float min, float max, string format = "F2")
+        private float FloatSliderField(GUIContent label, float value, float min, float max, string format = "F2", float arrowStep = 0f)
         {
-            GUILayout.BeginHorizontal();
-            GUILayout.Label(label, floatLabelWidth);
-            float slid = GUILayout.HorizontalSlider(value, min, max, floatSliderWidth);
+            GUILayout.BeginHorizontal(KeyViewerUiTheme.Row);
+            KeyViewerUiTheme.Label(label, KeyViewerUiTheme.RowTitle, GUILayout.ExpandWidth(true));
+            GUILayout.Space(12f);
+            float arrowFraction = arrowStep > 0f && max > min ? arrowStep / (max - min) : 0.01f;
+            float slid = KeyViewerUiTheme.HorizontalSlider(value, min, max, arrowFraction, floatSliderWidth);
             // Buffered text field (TextInputField): typed intermediate states ("", "-", "0.") survive
             // until they parse, and the model only changes when the text actually differs from the
             // model echo. The old version re-fed value.ToString every event, wiping half-typed values
@@ -184,21 +185,21 @@ namespace JipperKeyViewer.KeyViewer
 
         private static bool DrawFoldoutButton(string label, bool expanded)
         {
-            if (GUILayout.Button((expanded ? "◢ " : "▶ ") + label, GUI.skin.label, GUILayout.MinWidth(200)))
+            if (KeyViewerUiTheme.Disclosure(label, expanded, KeyViewerUiTheme.FoldoutStyle, GUILayout.MinWidth(200)))
                 return !expanded;
             return expanded;
         }
 
         private static int DrawFoldoutButton(string label, int expandedType, int expandValue = 0)
         {
-            if (GUILayout.Button((expandedType >= 0 ? "◢ " : "▶ ") + label, GUI.skin.label, GUILayout.MinWidth(200)))
+            if (KeyViewerUiTheme.Disclosure(label, expandedType >= 0, KeyViewerUiTheme.FoldoutStyle, GUILayout.MinWidth(200)))
                 return expandedType >= 0 ? -1 : expandValue;
             return expandedType;
         }
 
         private static void DrawFoldoutItemButton(string label, ref int state, int itemIndex)
         {
-            if (GUILayout.Button((state == itemIndex ? "◢ " : "▶ ") + label, GUI.skin.label, GUILayout.MinWidth(200)))
+            if (KeyViewerUiTheme.Disclosure(label, state == itemIndex, KeyViewerUiTheme.FoldoutStyle, GUILayout.MinWidth(200)))
                 state = state == itemIndex ? -1 : itemIndex;
         }
 
@@ -206,43 +207,47 @@ namespace JipperKeyViewer.KeyViewer
         {
             if (pendingMigrationProfile == null) return;
             GUILayout.BeginVertical("box");
-            GUILayout.Label(string.Format(I18n.Tr("profile_migration_choice"), pendingMigrationProfile));
-            bool foot = GUILayout.Toggle((migrationCopyChoice & ProfileMigrationChoice.LegacyFootSlots) != 0,
+            KeyViewerUiTheme.Label(string.Format(I18n.Tr("profile_migration_choice"), pendingMigrationProfile));
+            bool foot = KeyViewerUiTheme.Switch((migrationCopyChoice & ProfileMigrationChoice.LegacyFootSlots) != 0,
                 I18n.Tr("profile_migration_foot"));
-            bool panelY = GUILayout.Toggle((migrationCopyChoice & ProfileMigrationChoice.LegacyPanelY) != 0,
+            bool panelY = KeyViewerUiTheme.Switch((migrationCopyChoice & ProfileMigrationChoice.LegacyPanelY) != 0,
                 I18n.Tr("profile_migration_y"));
             migrationCopyChoice = (foot ? ProfileMigrationChoice.LegacyFootSlots : ProfileMigrationChoice.KeepExisting)
                 | (panelY ? ProfileMigrationChoice.LegacyPanelY : ProfileMigrationChoice.KeepExisting);
-            if (GUILayout.Button(I18n.Tr("profile_migration_create"))) ResolveProfileMigration(migrationCopyChoice);
+            if (KeyViewerUiTheme.Button(I18n.Tr("profile_migration_create"))) ResolveProfileMigration(migrationCopyChoice);
             // Dismissal leaves startup write protection in place; reselecting the file reopens it.
-            if (GUILayout.Button(I18n.Tr("profile_migration_dismiss"))) DismissProfileMigrationChoice();
+            if (KeyViewerUiTheme.Button(I18n.Tr("profile_migration_dismiss"))) DismissProfileMigrationChoice();
             GUILayout.EndVertical();
         }
 
         private void DrawProfileSection()
         {
-            GUILayout.BeginVertical("box");
+            GUILayout.BeginVertical(KeyViewerUiTheme.Row);
             DrawProfileFoldout();
-            if (profileExpanded)
+            using (var body = new KeyViewerUiTheme.FoldoutBody(nameof(profileExpanded), profileExpanded))
+            if (body.Visible)
             {
                 DrawProfileList();
-                GUILayout.Space(3);
+                KeyViewerUiTheme.SectionRule(7f, 8f);
                 GUILayout.BeginHorizontal();
                 DrawProfileSaveAs();
+                GUILayout.EndHorizontal();
+                if (Time.unscaledTime < profileSaveAsNoticeUntil && !string.IsNullOrEmpty(profileSaveAsNotice))
+                    KeyViewerUiTheme.Label(I18n.Tr(profileSaveAsNotice), KeyViewerUiTheme.Description);
+                GUILayout.BeginHorizontal();
                 DrawProfileRenameButton();
                 DrawProfileDeleteButton();
                 GUILayout.EndHorizontal();
-                GUILayout.Space(4);
-                DrawPackageSection();
             }
             GUILayout.EndVertical();
-            GUILayout.Space(5);
+            DrawPackageSection();
         }
 
         private void DrawProfileFoldout()
         {
             string label = I18n.Tr("profile") + ": " + Settings.CurrentProfile;
-            if (GUILayout.Button((profileExpanded ? "◢ " : "▶ ") + label, GUILayout.MinWidth(200)))
+            if (KeyViewerUiTheme.QuietDisclosure(label, profileExpanded,
+                GUILayout.MinHeight(34f), GUILayout.ExpandWidth(true)))
             {
                 profileExpanded = !profileExpanded;
                 // Sync with disk once on open instead of on every OnGUI event while expanded — IMGUI
@@ -264,7 +269,7 @@ namespace JipperKeyViewer.KeyViewer
             {
                 string p = Settings.ProfileNames[i];
                 bool selected = p == Settings.CurrentProfile;
-                if (GUILayout.Button((selected ? "✓ " : "  ") + p, GUILayout.MinWidth(200)))
+                if (KeyViewerUiTheme.ProfileChoice((selected ? "✓  " : "  ") + p, selected, GUILayout.Height(32f)))
                 {
                     if (!selected || profileLoadError != null) SwitchProfile(p);
                     profileExpanded = false;
@@ -317,8 +322,17 @@ namespace JipperKeyViewer.KeyViewer
 
         private void DrawProfileSaveAs()
         {
-            profileSaveAsBuffer = GUILayout.TextField(profileSaveAsBuffer, GUILayout.Width(120));
-            if (GUILayout.Button(I18n.Tr("save_as"), GUILayout.MinWidth(60)))
+            GUI.SetNextControlName("new_profile");
+            profileSaveAsBuffer = GUILayout.TextField(profileSaveAsBuffer, GUILayout.MinWidth(124f),
+                GUILayout.ExpandWidth(true), GUILayout.Height(34f));
+            if (profileSaveAsBuffer.Length == 0 && GUI.GetNameOfFocusedControl() != "new_profile" && Event.current.type == EventType.Repaint)
+            {
+                Rect placeholder = GUILayoutUtility.GetLastRect();
+                placeholder.xMin += 10f;
+                KeyViewerUiTheme.Label(placeholder, I18n.Tr("profile_name"), KeyViewerUiTheme.Caption);
+            }
+            if (KeyViewerUiTheme.Button(I18n.Tr("save_as"), KeyViewerUiTheme.PrimaryButton,
+                GUILayout.Width(144f), GUILayout.Height(34f)))
             {
                 if (ProfileNameUnusable(profileSaveAsBuffer))
                 {
@@ -354,27 +368,22 @@ namespace JipperKeyViewer.KeyViewer
                 profileSaveAsBuffer = "";
                 profileExpanded = false;
             }
-            // Rendered inside the same row so the notice sits next to the button the user just
-            // clicked; a refusal must be readable where the action happened, not buried in a log.
-            // 与按钮同行渲染，提示就落在用户刚点的那颗按钮旁；拒绝必须发生在行动处可读，
-            // 而不是埋进日志里。
-            if (Time.unscaledTime < profileSaveAsNoticeUntil && !string.IsNullOrEmpty(profileSaveAsNotice))
-                GUILayout.Label("<i>" + I18n.Tr(profileSaveAsNotice) + "</i>", GUILayout.ExpandWidth(true));
         }
 
         private void DrawProfileRenameButton()
         {
             if (!profileIsRenaming)
             {
-                if (GUILayout.Button(I18n.Tr("rename"), GUILayout.MinWidth(60)))
+                if (KeyViewerUiTheme.Button(I18n.Tr("rename"), GUILayout.Height(32f)))
                 {
                     profileIsRenaming = true;
                     profileRenameBuffer = Settings.CurrentProfile;
                 }
                 return;
             }
-            profileRenameBuffer = GUILayout.TextField(profileRenameBuffer, GUILayout.Width(100));
-            if (GUILayout.Button("✓", GUILayout.Width(24)))
+            GUI.SetNextControlName("rename_profile");
+            profileRenameBuffer = GUILayout.TextField(profileRenameBuffer, GUILayout.ExpandWidth(true), GUILayout.Height(32f));
+            if (KeyViewerUiTheme.Button("✓", GUILayout.Width(36f), GUILayout.Height(32f)))
             {
                 if (!ProfileNameUnusable(profileRenameBuffer)
                     && SanitizeFileName(profileRenameBuffer.Trim()) != SanitizeFileName(Settings.CurrentProfile))
@@ -397,7 +406,7 @@ namespace JipperKeyViewer.KeyViewer
                 profileIsRenaming = false;
                 profileExpanded = false;
             }
-            if (GUILayout.Button("✗", GUILayout.Width(24)))
+            if (KeyViewerUiTheme.Button("✗", GUILayout.Width(36f), GUILayout.Height(32f)))
                 profileIsRenaming = false;
         }
 
@@ -417,12 +426,15 @@ namespace JipperKeyViewer.KeyViewer
         /// 导出 / 导入为可分享的 .jkv 归档。</summary>
         private void DrawPackageSection()
         {
-            GUILayout.BeginVertical("box");
-            GUILayout.Label(I18n.Tr("pkg_section"));
+            GUILayout.BeginVertical(KeyViewerUiTheme.Row);
+            KeyViewerUiTheme.Label(I18n.Tr("pkg_section"), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(32f));
+            KeyViewerUiTheme.Label(I18n.Tr("pkg_hint"), KeyViewerUiTheme.Description);
+            GUILayout.Space(8f);
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button(I18n.Tr("pkg_export"), GUILayout.MinWidth(110f)) && !IsPackageBusy)
+            if (KeyViewerUiTheme.Button(I18n.Tr("pkg_export"), GUILayout.MinWidth(110f)) && !IsPackageBusy)
                 BeginPackageExport(Settings.CurrentProfile);
-            if (GUILayout.Button(I18n.Tr("pkg_import"), GUILayout.MinWidth(110f)))
+            if (KeyViewerUiTheme.Disclosure(I18n.Tr("pkg_import"), packageListExpanded,
+                KeyViewerUiTheme.FoldoutStyle, GUILayout.MinWidth(110f)))
             {
                 // Refresh on open, not per event: IMGUI fires Layout+Repaint per frame and this is a
                 // directory scan. / 展开时刷新而非每事件刷新：IMGUI 每帧触发 Layout+Repaint 多次，
@@ -436,7 +448,7 @@ namespace JipperKeyViewer.KeyViewer
                 // 重启），且从不设置 lastSaveError，连红色横幅都不出现。
                 if (packageListExpanded) { packageCache = null; GuardedSave("the profile list", SyncProfilesWithDisk); }
             }
-            if (GUILayout.Button(I18n.Tr("fm_open_dir"), GUILayout.MinWidth(90f)))
+            if (KeyViewerUiTheme.Button(I18n.Tr("fm_open_dir"), GUILayout.MinWidth(90f)))
             {
                 try
                 {
@@ -451,7 +463,8 @@ namespace JipperKeyViewer.KeyViewer
             }
             GUILayout.EndHorizontal();
 
-            if (packageListExpanded)
+            using (var body = new KeyViewerUiTheme.FoldoutBody(nameof(packageListExpanded), packageListExpanded))
+            if (body.Visible)
             {
                 // Cached for the lifetime of the expansion. Listing re-stat'ed every file on EVERY
                 // IMGUI event (Layout + Repaint + input, ~2-3 per frame) — the sort comparator alone
@@ -464,16 +477,15 @@ namespace JipperKeyViewer.KeyViewer
                 List<string> packages = packageCache;
                 if (packages.Count == 0)
                 {
-                    GUILayout.Label(I18n.Tr("pkg_none"));
+                    KeyViewerUiTheme.Label(I18n.Tr("pkg_none"));
                 }
                 else
                 {
                     foreach (string pkg in packages)
                     {
-                        if (!GUILayout.Button(pkg, GUILayout.MinWidth(200f)) || IsPackageBusy) continue;
+                        if (!KeyViewerUiTheme.Button(pkg, GUILayout.MinWidth(200f)) || IsPackageBusy) continue;
                         BeginPackageImport(pkg);
                         packageListExpanded = false;
-                        packageCache = null;
                     }
                 }
             }
@@ -481,8 +493,8 @@ namespace JipperKeyViewer.KeyViewer
             if (IsPackageBusy)
             {
                 GUILayout.BeginHorizontal();
-                GUILayout.Label(I18n.Tr("pkg_working"));
-                if (packageJob != null && GUILayout.Button(I18n.Tr("pkg_cancel")))
+                KeyViewerUiTheme.Label(I18n.Tr("pkg_working"));
+                if (packageJob != null && KeyViewerUiTheme.Button(I18n.Tr("pkg_cancel")))
                 {
                     CancelPackageJob();
                     packageMessage = I18n.Tr("pkg_cancelled");
@@ -490,18 +502,20 @@ namespace JipperKeyViewer.KeyViewer
                 GUILayout.EndHorizontal();
             }
             else if (!string.IsNullOrEmpty(packageMessage))
-                GUILayout.Label(packageMessage);
-            GUILayout.Label(I18n.Tr("pkg_hint"));
-
-            GUILayout.Space(6f);
-            GUILayout.Label("<b>" + I18n.Tr("dmnote_section") + "</b>");
+                KeyViewerUiTheme.Label(packageMessage);
+            GUILayout.EndVertical();
+            GUILayout.BeginVertical(KeyViewerUiTheme.Row);
+            KeyViewerUiTheme.Label(I18n.Tr("dmnote_section"), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(32f));
+            KeyViewerUiTheme.Label(I18n.Tr("dmnote_hint"), KeyViewerUiTheme.Description);
+            GUILayout.Space(8f);
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button(I18n.Tr("dmnote_import"), GUILayout.MinWidth(140f)))
+            if (KeyViewerUiTheme.Disclosure(I18n.Tr("dmnote_import"), dmNoteListExpanded,
+                KeyViewerUiTheme.FoldoutStyle, GUILayout.MinWidth(140f)))
             {
                 dmNoteListExpanded = !dmNoteListExpanded;
-                dmNoteCache = null; // rescan on every expand / 每次展开都重新扫描
+                if (dmNoteListExpanded) dmNoteCache = null;
             }
-            if (GUILayout.Button(I18n.Tr("dmnote_open_dir"), GUILayout.MinWidth(100f)))
+            if (KeyViewerUiTheme.Button(I18n.Tr("dmnote_open_dir"), GUILayout.MinWidth(100f)))
             {
                 try
                 {
@@ -514,44 +528,42 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
             GUILayout.EndHorizontal();
-            if (dmNoteListExpanded)
+            using (var body = new KeyViewerUiTheme.FoldoutBody(nameof(dmNoteListExpanded), dmNoteListExpanded))
+            if (body.Visible)
             {
-                // Cached like the package list: a directory scan plus one FileInfo per file on
-                // every IMGUI event. Collapsing (the toggle below) and importing both drop it.
-                // 与包列表同样缓存：每个 IMGUI 事件都要扫目录并为每个文件建 FileInfo。
+                // Reuse the last list during collapse, then rescan on the next open.
                 dmNoteCache ??= ListDmNotePresetFiles();
                 List<string> presets = dmNoteCache;
                 if (presets.Count == 0)
                 {
-                    GUILayout.Label(I18n.Tr("dmnote_none"));
+                    KeyViewerUiTheme.Label(I18n.Tr("dmnote_none"));
                 }
                 else
                 {
                     foreach (string preset in presets)
                     {
-                        if (!GUILayout.Button(Path.GetFileName(preset), GUILayout.MinWidth(220f))) continue;
+                        if (!KeyViewerUiTheme.Button(Path.GetFileName(preset), GUILayout.MinWidth(220f))) continue;
                         if (ImportDmNotePresetFile(preset, out string imported)) dmNoteMessage = imported;
                         else dmNoteMessage = imported ?? I18n.Tr("dmnote_import_failed");
                         dmNoteListExpanded = false;
-                        dmNoteCache = null;
                     }
                 }
             }
-            if (!string.IsNullOrEmpty(dmNoteMessage)) GUILayout.Label(dmNoteMessage);
-            GUILayout.Label(I18n.Tr("dmnote_hint"));
+            if (!string.IsNullOrEmpty(dmNoteMessage)) KeyViewerUiTheme.Label(dmNoteMessage);
             GUILayout.EndVertical();
         }
 
         private void DrawProfileDeleteButton()
         {
             bool canDelete = Settings.ProfileNames != null && Settings.ProfileNames.Length > 1;
-            GUI.enabled = canDelete;
-            if (GUILayout.Button(I18n.Tr("delete"), GUILayout.MinWidth(60)))
+            bool enabled = GUI.enabled;
+            GUI.enabled = enabled && canDelete;
+            if (KeyViewerUiTheme.Button(I18n.Tr("delete"), KeyViewerUiTheme.DangerButton, GUILayout.Width(144f), GUILayout.Height(32f)))
             {
                 DeleteProfile(Settings.CurrentProfile);
                 profileExpanded = false;
             }
-            GUI.enabled = true;
+            GUI.enabled = enabled;
         }
 
         /// <summary>Language names are fixed literals, never translated, so a static table is safe
@@ -583,7 +595,7 @@ namespace JipperKeyViewer.KeyViewer
             // entry matches what is actually shown. / I18n 将未知语言代码按英文渲染——此处保持一致,
             // 让高亮项与实际显示一致。
             int langIdx = Settings.Language == "zh" ? 1 : Settings.Language == "ko" ? 2 : 0;
-            if (GUILayout.Button(I18n.Tr("language") + ": " + langLabels[langIdx]))
+            if (KeyViewerUiTheme.Button(I18n.Tr("language") + ": " + langLabels[langIdx]))
             {
                 langIdx = (langIdx + 1) % 3;
                 Settings.Language = langIdx == 0 ? "en" : langIdx == 1 ? "zh" : "ko";
@@ -599,7 +611,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawCountResetSection()
         {
             GUILayout.BeginHorizontal();
-            bool newFormatting = GUILayout.Toggle(Settings.Data.EnableCountFormatting, I18n.Tr("count_formatting"));
+            bool newFormatting = KeyViewerUiTheme.Switch(Settings.Data.EnableCountFormatting, I18n.Tr("count_formatting"));
             if (newFormatting != Settings.Data.EnableCountFormatting)
             {
                 Settings.Data.EnableCountFormatting = newFormatting;
@@ -667,7 +679,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private void DrawFontSection()
         {
-            GUILayout.Label(I18n.Tr("font_style") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("font_style") + ":");
             // Same resolution the renderer uses (name first, index as the legacy fallback), so the
             // label here cannot disagree with what is actually drawn. Reading FontIndex directly
             // made the page show one font while the overlay drew another.
@@ -675,9 +687,10 @@ namespace JipperKeyViewer.KeyViewer
             // 的字体不一致。此前直接读 FontIndex，于是设置页显示一个字体、覆盖层画出另一个。
             FontEntry curEntry = GetCurrentFontEntry();
             string curFont = curEntry != null ? curEntry.name : "None";
-            if (GUILayout.Button((fontListExpanded ? "◢ " : "▶ ") + curFont, GUILayout.MinWidth(200)))
+            if (KeyViewerUiTheme.Disclosure(curFont, fontListExpanded, KeyViewerUiTheme.FoldoutStyle, GUILayout.MinWidth(200)))
                 fontListExpanded = !fontListExpanded;
-            if (fontListExpanded)
+            using (var body = new KeyViewerUiTheme.FoldoutBody(nameof(fontListExpanded), fontListExpanded))
+            if (body.Visible)
             {
                 if (fontList.Count > 0)
                 {
@@ -685,7 +698,7 @@ namespace JipperKeyViewer.KeyViewer
                     for (int i = 0; i < fontList.Count; i++)
                     {
                         bool selected = ReferenceEquals(fontList[i], curEntry);
-                        if (GUILayout.Button((selected ? "✓ " : "  ") + fontList[i].name, GUILayout.MinWidth(200)))
+                        if (KeyViewerUiTheme.Button((selected ? "✓ " : "  ") + fontList[i].name, GUILayout.MinWidth(200)))
                             newIdx = i;
                     }
                     // Commit an explicit click even on the fallback's current slot: the requested
@@ -700,19 +713,20 @@ namespace JipperKeyViewer.KeyViewer
                     }
                 }
                 else
-                    GUILayout.Label("▶ " + I18n.Tr("no_fonts_found"), GUILayout.MinWidth(200));
+                    KeyViewerUiTheme.Label("▶ " + I18n.Tr("no_fonts_found"), GUILayout.MinWidth(200));
 
                 GUILayout.Space(5);
                 GUILayout.BeginVertical("box");
-                GUILayout.Label(I18n.Tr("custom_font_tip"));
-                GUILayout.Label($"CustomFont : {Path.Combine(Loader.ResolveModPath(), "CustomFont")}");
+                KeyViewerUiTheme.Label(I18n.Tr("custom_font_tip"));
+                KeyViewerUiTheme.Label($"CustomFont : {Path.Combine(Loader.ResolveModPath(), "CustomFont")}");
                 GUILayout.EndVertical();
             }
 
             GUILayout.Space(3);
             string styleSummary = BuildFontStyleSummary();
             fontStyleExpanded = DrawFoldoutButton(I18n.Tr("font_style") + ": " + styleSummary, fontStyleExpanded);
-            if (fontStyleExpanded)
+            using (var body = new KeyViewerUiTheme.FoldoutBody(nameof(fontStyleExpanded), fontStyleExpanded))
+            if (body.Visible)
             {
                 // Three fixed tables, hoisted to statics. Nothing here is i18n or IMGUI-typed, so
                 // static is safe in this partial class (see the round-45 note) — and the section
@@ -725,7 +739,7 @@ namespace JipperKeyViewer.KeyViewer
                 for (int i = 0; i < styleFlags.Length; i++)
                 {
                     bool active = (Settings.Data.FontStyleFlags & styleFlags[i]) != 0;
-                    bool newActive = GUILayout.Toggle(active, FontStyleNames[i]);
+                    bool newActive = KeyViewerUiTheme.Switch(active, FontStyleNames[i]);
                     if (newActive != active)
                     {
                         if (newActive)
@@ -749,6 +763,8 @@ namespace JipperKeyViewer.KeyViewer
 
         private void DrawFolderButtons()
         {
+            GUILayout.BeginVertical(KeyViewerUiTheme.Row);
+            KeyViewerUiTheme.Label(I18n.Tr("save_folder"), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(32f));
             GUILayout.BeginHorizontal();
             // Both branches are wrapped, matching the structurally identical Packages (:312) and
             // DmNote (:367) folder buttons a few hundred lines down. CreateDirectory throws
@@ -762,7 +778,7 @@ namespace JipperKeyViewer.KeyViewer
             // 要回退的那种情况），explorer.exe 起不来时 Process.Start 抛 Win32Exception；任一者从
             // GUILayout 回调逃出都会让布局组失衡、整个设置窗口失效直到重启，且没有横幅可显示
             // （这些路径不是保存，不存在 lastSaveError）。
-            if (GUILayout.Button(I18n.Tr("open_config_folder"), GUILayout.MinWidth(120)))
+            if (KeyViewerUiTheme.Button(I18n.Tr("open_config_folder"), GUILayout.MinWidth(120)))
             {
                 try
                 {
@@ -772,7 +788,7 @@ namespace JipperKeyViewer.KeyViewer
                 }
                 catch (Exception e) { Loader.Error($"KeyViewer: could not open the config folder: {e.Message}"); }
             }
-            if (GUILayout.Button(I18n.Tr("open_font_folder"), GUILayout.MinWidth(120)))
+            if (KeyViewerUiTheme.Button(I18n.Tr("open_font_folder"), GUILayout.MinWidth(120)))
             {
                 try
                 {
@@ -784,13 +800,14 @@ namespace JipperKeyViewer.KeyViewer
                 catch (Exception e) { Loader.Error($"KeyViewer: could not open the font folder: {e.Message}"); }
             }
             GUILayout.EndHorizontal();
+            GUILayout.EndVertical();
 
             // DownLocation shifts the fixed layouts' preset rows — custom nodes are absolute
             // screen coordinates, the toggle is meaningless there. / 下移对固定布局的预设排生效
             // ——自定义节点是绝对屏幕坐标，该开关对其无意义。
             if (!IsCustomLayout)
             {
-                bool newDownLocation = GUILayout.Toggle(Settings.Data.DownLocation, I18n.Tr("place_below"));
+                bool newDownLocation = KeyViewerUiTheme.Switch(Settings.Data.DownLocation, I18n.Tr("place_below"));
                 if (newDownLocation != Settings.Data.DownLocation)
                 {
                     Settings.Data.DownLocation = newDownLocation;
@@ -810,14 +827,15 @@ namespace JipperKeyViewer.KeyViewer
             // 而它对自定义布局刻意空操作（会变成死控件）。
             if (IsCustomLayout)
             {
-                GUILayout.Label(I18n.Tr("fm_custom_pos_hint"));
+                KeyViewerUiTheme.Label(I18n.Tr("fm_custom_pos_hint"));
                 return;
             }
             CustomPositionExpanded = DrawFoldoutButton(I18n.Tr("custom_pos"), CustomPositionExpanded);
-            if (!CustomPositionExpanded) return;
+            using var positions = new KeyViewerUiTheme.FoldoutBody(nameof(CustomPositionExpanded), CustomPositionExpanded);
+            if (!positions.Visible) return;
 
             GUILayout.BeginVertical("box");
-            bool newEnabled = GUILayout.Toggle(Settings.Data.CustomPositionEnabled,
+            bool newEnabled = KeyViewerUiTheme.Switch(Settings.Data.CustomPositionEnabled,
                 I18n.Tr("custom_pos") + " " + I18n.Tr("enable"));
             if (newEnabled != Settings.Data.CustomPositionEnabled)
             {
@@ -840,7 +858,7 @@ namespace JipperKeyViewer.KeyViewer
             {
                 if (KeyViewer.IsFullKeyboard)
                 {
-                    GUILayout.Label(I18n.Tr("main_key_pos") + ":");
+                    KeyViewerUiTheme.Label(I18n.Tr("main_key_pos") + ":");
                     Vector2 tempMainPos = Settings.Data.MainKeyViewerPosition;
                     bool positionChanged = false;
                     float newMainX = FloatSliderField("X", tempMainPos.x, 0f, 1f);
@@ -853,7 +871,7 @@ namespace JipperKeyViewer.KeyViewer
                         ResetKeyViewerPosition();
                         SaveSettingsFromGui();
                     }
-                    if (GUILayout.Button(I18n.Tr("reset_pos")))
+                    if (KeyViewerUiTheme.Button(I18n.Tr("reset_pos")))
                     {
                         Settings.Data.MainKeyViewerPosition = new Vector2(0, 1);
                         ResetKeyViewerPosition();
@@ -862,7 +880,7 @@ namespace JipperKeyViewer.KeyViewer
                 }
                 else
                 {
-                    GUILayout.Label(I18n.Tr("main_key_pos") + ":");
+                    KeyViewerUiTheme.Label(I18n.Tr("main_key_pos") + ":");
                     Vector2 tempMainPos = Settings.Data.MainKeyViewerPosition;
                     Vector2 tempFootPos = Settings.Data.FootKeyViewerPosition;
                     bool positionChanged = false;
@@ -872,7 +890,7 @@ namespace JipperKeyViewer.KeyViewer
                     float newMainY = FloatSliderField("Y", tempMainPos.y, 0f, 1f);
                     if (newMainY != tempMainPos.y) { tempMainPos.y = newMainY; positionChanged = true; }
 
-                    GUILayout.Label(I18n.Tr("foot_key_pos") + ":");
+                    KeyViewerUiTheme.Label(I18n.Tr("foot_key_pos") + ":");
                     float newFootX = FloatSliderField("X", tempFootPos.x, 0f, 1f);
                     if (newFootX != tempFootPos.x) { tempFootPos.x = newFootX; positionChanged = true; }
                     float newFootY = FloatSliderField("Y", tempFootPos.y, 0f, 1f);
@@ -887,7 +905,7 @@ namespace JipperKeyViewer.KeyViewer
                         SaveSettingsFromGui();
                     }
 
-                    if (GUILayout.Button(I18n.Tr("reset_pos")))
+                    if (KeyViewerUiTheme.Button(I18n.Tr("reset_pos")))
                     {
                         Settings.Data.MainKeyViewerPosition = new Vector2(0, 1);
                         Settings.Data.FootKeyViewerPosition = new Vector2(0.24f, 1f);
@@ -900,10 +918,13 @@ namespace JipperKeyViewer.KeyViewer
             GUILayout.EndVertical();
         }
 
+        private readonly string[] layoutChoices = (string[])KeyLayoutNames.Clone();
+        private readonly string[] footChoices = (string[])FootKeyLayoutNames.Clone();
+
         private void DrawLayoutSection()
         {
-            GUILayout.Label(I18n.Tr("key_layout") + ":");
-            KeyviewerStyle newStyle = (KeyviewerStyle)GUILayout.SelectionGrid((int)Settings.Data.KeyViewerStyle, KeyLayoutNames, 3);
+            layoutChoices[(int)KeyviewerStyle.Custom] = I18n.Tr("custom_choice");
+            KeyviewerStyle newStyle = (KeyviewerStyle)KeyViewerUiTheme.SelectionGrid((int)Settings.Data.KeyViewerStyle, layoutChoices, 3);
             if (newStyle != Settings.Data.KeyViewerStyle)
             {
                 Settings.Data.KeyViewerStyle = newStyle;
@@ -913,8 +934,11 @@ namespace JipperKeyViewer.KeyViewer
 
             if (IsCustomLayout)
             {
-                if (GUILayout.Button(I18n.Tr("fm_open_editor"), GUILayout.Height(26f)))
+                GUILayout.Space(6f);
+                if (KeyViewerUiTheme.Button(I18n.Tr("fm_open_editor"), KeyViewerUiTheme.PrimaryButton, GUILayout.Height(38f)))
                     OpenFreeMakeEditor();
+                GUILayout.Space(14f);
+                KeyViewerUiTheme.Label(I18n.Tr("layout_preset_tip"), KeyViewerUiTheme.Description);
             }
 
             // Custom layouts keep the width toggle visible — it picks WHICH variant (standard
@@ -932,7 +956,7 @@ namespace JipperKeyViewer.KeyViewer
                 };
                 if (hasNonStandardWidth)
                 {
-                    bool newStdWidth = GUILayout.Toggle(Settings.Data.StandardKeyWidth, I18n.Tr("standard_key_width"));
+                    bool newStdWidth = KeyViewerUiTheme.Switch(Settings.Data.StandardKeyWidth, I18n.Tr("standard_key_width"));
                     if (newStdWidth != Settings.Data.StandardKeyWidth)
                     {
                         Settings.Data.StandardKeyWidth = newStdWidth;
@@ -946,8 +970,9 @@ namespace JipperKeyViewer.KeyViewer
                 // is already a no-op for custom layout, so exposing the grid is safe. / FreeMake
                 // 预设生成会按 FootKeyViewerStyle 创建脚键节点，因此自定义布局下也必须保留
                 // 该选择器；ResetFootKeyViewer 在自定义布局下已是空操作，暴露网格安全。
-                GUILayout.Label(I18n.Tr("foot_keys") + ":");
-                FootKeyviewerStyle newFootStyle = (FootKeyviewerStyle)GUILayout.SelectionGrid((int)Settings.Data.FootKeyViewerStyle, FootKeyLayoutNames, 5);
+                KeyViewerUiTheme.Label(I18n.Tr("foot_keys"), KeyViewerUiTheme.RowTitle);
+                footChoices[0] = I18n.Tr("off_choice");
+                FootKeyviewerStyle newFootStyle = (FootKeyviewerStyle)KeyViewerUiTheme.SelectionGrid((int)Settings.Data.FootKeyViewerStyle, footChoices, 5);
                 if (newFootStyle != Settings.Data.FootKeyViewerStyle)
                 {
                     Settings.Data.FootKeyViewerStyle = newFootStyle;
@@ -1000,10 +1025,11 @@ namespace JipperKeyViewer.KeyViewer
             if (KeyViewer.IsFullKeyboard) return;
             if (IsCustomLayout) return; // custom nodes carry their own sizes / 自定义节点的字号在编辑器里配
             perKeyTextExpanded = DrawFoldoutButton(I18n.Tr("per_key_text_size"), perKeyTextExpanded);
-            if (!perKeyTextExpanded) return;
+            using var textSize = new KeyViewerUiTheme.FoldoutBody(nameof(perKeyTextExpanded), perKeyTextExpanded);
+            if (!textSize.Visible) return;
 
             GUILayout.BeginVertical("box");
-            bool pk = GUILayout.Toggle(Settings.Data.EnablePerKeyTextSize, I18n.Tr("enable"));
+            bool pk = KeyViewerUiTheme.Switch(Settings.Data.EnablePerKeyTextSize, I18n.Tr("enable"));
             if (pk != Settings.Data.EnablePerKeyTextSize)
             {
                 Settings.Data.EnablePerKeyTextSize = pk;
@@ -1049,7 +1075,7 @@ namespace JipperKeyViewer.KeyViewer
                     return;
                 }
 
-                GUILayout.Label(I18n.Tr("row1_keys") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("row1_keys") + ":");
                 GUILayout.BeginHorizontal();
                 for (int i = 0; i < 8; i++) DrawPerKeyTextSizeBtn(i, KeyToString(keyCodes[i]));
                 GUILayout.EndHorizontal();
@@ -1057,7 +1083,7 @@ namespace JipperKeyViewer.KeyViewer
                 byte[] backSequence = GetBackSequence();
                 if (backSequence != null && backSequence.Length > 0)
                 {
-                    GUILayout.Label(I18n.Tr("row2_keys") + ":");
+                    KeyViewerUiTheme.Label(I18n.Tr("row2_keys") + ":");
                     GUILayout.BeginHorizontal();
                     for (int b = 0; b < backSequence.Length && b < 8; b++)
                         if (backSequence[b] < keyCodes.Length)
@@ -1067,7 +1093,7 @@ namespace JipperKeyViewer.KeyViewer
 
                 if (backSequence != null && backSequence.Length > 8)
                 {
-                    GUILayout.Label(I18n.Tr("row3_keys") + ":");
+                    KeyViewerUiTheme.Label(I18n.Tr("row3_keys") + ":");
                     GUILayout.BeginHorizontal();
                     for (int b = 8; b < backSequence.Length; b++)
                     {
@@ -1083,7 +1109,7 @@ namespace JipperKeyViewer.KeyViewer
 
                 if (footKeyCodes != null && footKeyCodes.Length > 0)
                 {
-                    GUILayout.Label(I18n.Tr("foot_keys") + ":");
+                    KeyViewerUiTheme.Label(I18n.Tr("foot_keys") + ":");
                     int rows = footKeyCodes.Length <= 8 ? 1 : 2;
                     for (int r = 0; r < rows; r++)
                     {
@@ -1105,7 +1131,7 @@ namespace JipperKeyViewer.KeyViewer
                 if (perKeyTextSelected >= 0 && perKeyTextSelected < PerKeySlotCount)
                     DrawPerKeyTextSizeEditor(perKeyTextSelected);
 
-                if (GUILayout.Button(I18n.Tr("per_key_color_reset")))
+                if (KeyViewerUiTheme.Button(I18n.Tr("per_key_color_reset")))
                 {
                     int n = PerKeySlotCount;
                     if (Settings.Data.PerKeyFontSize != null)
@@ -1142,7 +1168,7 @@ namespace JipperKeyViewer.KeyViewer
                     (selected ? "[ " : "  ") + label + (selected ? " ]" : ""), label, selected);
                 cached = perKeyTextSizeBtnLabels[idx];
             }
-            if (GUILayout.Button(cached.Label, perKeyTextSizeMinWidth))
+            if (KeyViewerUiTheme.Button(cached.Label, perKeyTextSizeMinWidth))
             {
                 perKeyTextSelected = perKeyTextSelected == idx ? -1 : idx;
             }
@@ -1161,7 +1187,7 @@ namespace JipperKeyViewer.KeyViewer
         {
             GUILayout.Space(5);
             string label = s == MaxKeySlots ? "KPS" : s == MaxKeySlots + 1 ? "Total" : "Key " + s;
-            GUILayout.Label("<b>" + label + " " + I18n.Tr("key_font_size") + "</b>");
+            KeyViewerUiTheme.Label("<b>" + label + " " + I18n.Tr("key_font_size") + "</b>");
 
             // Font size: 0 = use global, 1-72 = per-key override.
             // The PerKeyFontSize length check is done by the caller, not repeated here: this local
@@ -1195,6 +1221,26 @@ namespace JipperKeyViewer.KeyViewer
 
         private void DrawDisplaySection()
         {
+            switch (settingsGuiSubTab)
+            {
+                case 1:
+                    DrawDisplayBasics();
+                    break;
+                case 2:
+                    DrawTextAppearanceSettings();
+                    break;
+                case 3:
+                    if (IsCustomLayout) DrawEditorLink("fm_glow_hint");
+                    else DrawVisualEffectsSettings();
+                    break;
+                case 4:
+                    DrawAnimationSettings();
+                    break;
+            }
+        }
+
+        private void DrawDisplayBasics()
+        {
             // The main-count / per-key-KPS toggles only apply to the normal (non-full-keyboard) layouts;
             // the full 108-key view shows key labels and has its own KPS/Total controls. Custom nodes
             // carry their own HideCount / PerKeyKps per node. / 主区域计数与每键KPS 开关仅对普通布局
@@ -1202,7 +1248,7 @@ namespace JipperKeyViewer.KeyViewer
             // HideCount / PerKeyKps。
             if (!KeyViewer.IsFullKeyboard && !IsCustomLayout)
             {
-                bool newHideCount = GUILayout.Toggle(Settings.Data.HideMainKeyCount, I18n.Tr("hide_main_count"));
+                bool newHideCount = KeyViewerUiTheme.Switch(Settings.Data.HideMainKeyCount, I18n.Tr("hide_main_count"));
                 if (newHideCount != Settings.Data.HideMainKeyCount)
                 {
                     Settings.Data.HideMainKeyCount = newHideCount;
@@ -1212,7 +1258,7 @@ namespace JipperKeyViewer.KeyViewer
 
                 if (!Settings.Data.HideMainKeyCount)
                 {
-                    bool newPerKeyKps = GUILayout.Toggle(Settings.Data.EnablePerKeyKps, I18n.Tr("per_key_kps"));
+                    bool newPerKeyKps = KeyViewerUiTheme.Switch(Settings.Data.EnablePerKeyKps, I18n.Tr("per_key_kps"));
                     if (newPerKeyKps != Settings.Data.EnablePerKeyKps)
                     {
                         SetPerKeyKpsMode(newPerKeyKps, Stopwatch?.ElapsedMilliseconds ?? 0L);
@@ -1226,7 +1272,7 @@ namespace JipperKeyViewer.KeyViewer
             // 主播模式（隐藏 KPS/Total）仅对普通布局生效；全键盘已有专属的「显示 KPS/Total」开关，故不再显示这个重复的。
             if (!KeyViewer.IsFullKeyboard)
             {
-                bool newStreamer = GUILayout.Toggle(Settings.Data.StreamerMode, I18n.Tr("streamer_mode"));
+                bool newStreamer = KeyViewerUiTheme.Switch(Settings.Data.StreamerMode, I18n.Tr("streamer_mode"));
                 if (newStreamer != Settings.Data.StreamerMode)
                 {
                     Settings.Data.StreamerMode = newStreamer;
@@ -1240,7 +1286,7 @@ namespace JipperKeyViewer.KeyViewer
             bool hasNonSlimKpsTotal = !KeyViewer.KpsTotalIsSlim();
             if (hasNonSlimKpsTotal)
             {
-                bool newHideLabel = GUILayout.Toggle(Settings.Data.HideKpsTotalLabel, I18n.Tr("hide_kps_total_label"));
+                bool newHideLabel = KeyViewerUiTheme.Switch(Settings.Data.HideKpsTotalLabel, I18n.Tr("hide_kps_total_label"));
                 if (newHideLabel != Settings.Data.HideKpsTotalLabel)
                 {
                     Settings.Data.HideKpsTotalLabel = newHideLabel;
@@ -1256,15 +1302,44 @@ namespace JipperKeyViewer.KeyViewer
                 UpdateAllFonts();
                 SaveSettingsFromGui();
             }
+            // Center KPS / Total text — only for flat (slim) KPS/Total designs (e.g. full keyboard, 8K/14K/16K/24K).
+            // Hidden for stacked (non-slim) layouts like 12K/10K/20K standard. / 仅对扁平（slim）KPS/Total 生效（全键盘及 8K/14K/16K/24K 等），堆叠布局（12K/10K/20K 标准）隐藏。
+            if (KeyViewer.KpsTotalIsSlim())
+            {
+                bool newCenterKt = KeyViewerUiTheme.Switch(Settings.Data.KpsTotalCentered, I18n.Tr("fk_kps_total_centered"));
+                if (newCenterKt != Settings.Data.KpsTotalCentered)
+                {
+                    Settings.Data.KpsTotalCentered = newCenterKt;
+                    ChangeKeyViewer();
+                    SaveSettingsFromGui();
+                }
+                // Stack KPS/Total text vertically — only available when centered is enabled
+                // KPS/Total 上下堆叠 — 仅在居中开启时可用
+                if (Settings.Data.KpsTotalCentered)
+                {
+                    bool newStacked = KeyViewerUiTheme.Switch(Settings.Data.KpsTotalStackedWhenCentered, I18n.Tr("kps_total_stacked"));
+                    if (newStacked != Settings.Data.KpsTotalStackedWhenCentered)
+                    {
+                        Settings.Data.KpsTotalStackedWhenCentered = newStacked;
+                        ChangeKeyViewer();
+                        SaveSettingsFromGui();
+                    }
+                }
+            }
 
+
+        }
+
+        private void DrawVisualEffectsSettings()
+        {
             // Global fixed-layout glow. It is deliberately separate from FreeMake node glow and
             // updates cached Images in place — changing a slider never rebuilds the key mesh.
             // 固定布局全局光效：与 FreeMake 节点光效分开，修改滑块只更新缓存 Image，不重建 Mesh。
             if (!IsCustomLayout)
             {
                 GUILayout.Space(5f);
-                GUILayout.Label("<b>" + I18n.Tr("fixed_glow") + "</b>");
-                bool newFixedGlow = GUILayout.Toggle(Settings.Data.EnableFixedKeyGlow, I18n.Tr("fixed_glow_enable"));
+                KeyViewerUiTheme.Label("<b>" + I18n.Tr("fixed_glow") + "</b>");
+                bool newFixedGlow = KeyViewerUiTheme.Switch(Settings.Data.EnableFixedKeyGlow, I18n.Tr("fixed_glow_enable"));
                 if (newFixedGlow != Settings.Data.EnableFixedKeyGlow)
                 {
                     Settings.Data.EnableFixedKeyGlow = newFixedGlow;
@@ -1273,7 +1348,7 @@ namespace JipperKeyViewer.KeyViewer
                 }
                 if (Settings.Data.EnableFixedKeyGlow)
                 {
-                    bool newFollow = GUILayout.Toggle(Settings.Data.FixedKeyGlowFollowBody, I18n.Tr("fixed_glow_follow"));
+                    bool newFollow = KeyViewerUiTheme.Switch(Settings.Data.FixedKeyGlowFollowBody, I18n.Tr("fixed_glow_follow"));
                     if (newFollow != Settings.Data.FixedKeyGlowFollowBody)
                     {
                         Settings.Data.FixedKeyGlowFollowBody = newFollow;
@@ -1305,7 +1380,7 @@ namespace JipperKeyViewer.KeyViewer
                         }
                     }
 
-                    bool newPressedOverride = GUILayout.Toggle(Settings.Data.FixedKeyGlowPressedOverride, I18n.Tr("fixed_glow_pressed_override"));
+                    bool newPressedOverride = KeyViewerUiTheme.Switch(Settings.Data.FixedKeyGlowPressedOverride, I18n.Tr("fixed_glow_pressed_override"));
                     if (newPressedOverride != Settings.Data.FixedKeyGlowPressedOverride)
                     {
                         Settings.Data.FixedKeyGlowPressedOverride = newPressedOverride;
@@ -1314,7 +1389,7 @@ namespace JipperKeyViewer.KeyViewer
                     }
                     if (Settings.Data.FixedKeyGlowPressedOverride)
                     {
-                        bool newPressedFollow = GUILayout.Toggle(Settings.Data.FixedKeyGlowFollowBodyPressed, I18n.Tr("fixed_glow_pressed_follow"));
+                        bool newPressedFollow = KeyViewerUiTheme.Switch(Settings.Data.FixedKeyGlowFollowBodyPressed, I18n.Tr("fixed_glow_pressed_follow"));
                         if (newPressedFollow != Settings.Data.FixedKeyGlowFollowBodyPressed)
                         {
                             Settings.Data.FixedKeyGlowFollowBodyPressed = newPressedFollow;
@@ -1349,8 +1424,8 @@ namespace JipperKeyViewer.KeyViewer
                 }
 
                 GUILayout.Space(5f);
-                GUILayout.Label("<b>" + I18n.Tr("fixed_background_gradient") + "</b>");
-                bool newFixedGradient = GUILayout.Toggle(Settings.Data.EnableFixedBackgroundGradient, I18n.Tr("fixed_background_gradient_enable"));
+                KeyViewerUiTheme.Label("<b>" + I18n.Tr("fixed_background_gradient") + "</b>");
+                bool newFixedGradient = KeyViewerUiTheme.Switch(Settings.Data.EnableFixedBackgroundGradient, I18n.Tr("fixed_background_gradient_enable"));
                 if (newFixedGradient != Settings.Data.EnableFixedBackgroundGradient)
                 {
                     Settings.Data.EnableFixedBackgroundGradient = newFixedGradient;
@@ -1373,7 +1448,7 @@ namespace JipperKeyViewer.KeyViewer
                         ApplyFixedBackgroundGradients();
                         SaveSettingsFromGui();
                     }
-                    bool newGradientPressed = GUILayout.Toggle(Settings.Data.FixedBackgroundGradientPressedOverride, I18n.Tr("fixed_background_gradient_pressed"));
+                    bool newGradientPressed = KeyViewerUiTheme.Switch(Settings.Data.FixedBackgroundGradientPressedOverride, I18n.Tr("fixed_background_gradient_pressed"));
                     if (newGradientPressed != Settings.Data.FixedBackgroundGradientPressedOverride)
                     {
                         Settings.Data.FixedBackgroundGradientPressedOverride = newGradientPressed;
@@ -1400,8 +1475,8 @@ namespace JipperKeyViewer.KeyViewer
                 }
 
                 GUILayout.Space(5f);
-                GUILayout.Label("<b>" + I18n.Tr("fixed_outline_gradient") + "</b>");
-                bool newFixedOutlineGradient = GUILayout.Toggle(Settings.Data.EnableFixedOutlineGradient, I18n.Tr("fixed_outline_gradient_enable"));
+                KeyViewerUiTheme.Label("<b>" + I18n.Tr("fixed_outline_gradient") + "</b>");
+                bool newFixedOutlineGradient = KeyViewerUiTheme.Switch(Settings.Data.EnableFixedOutlineGradient, I18n.Tr("fixed_outline_gradient_enable"));
                 if (newFixedOutlineGradient != Settings.Data.EnableFixedOutlineGradient)
                 {
                     Settings.Data.EnableFixedOutlineGradient = newFixedOutlineGradient;
@@ -1424,7 +1499,7 @@ namespace JipperKeyViewer.KeyViewer
                         ApplyFixedOutlineGradients();
                         SaveSettingsFromGui();
                     }
-                    bool newOutlinePressed = GUILayout.Toggle(Settings.Data.FixedOutlineGradientPressedOverride, I18n.Tr("fixed_outline_gradient_pressed"));
+                    bool newOutlinePressed = KeyViewerUiTheme.Switch(Settings.Data.FixedOutlineGradientPressedOverride, I18n.Tr("fixed_outline_gradient_pressed"));
                     if (newOutlinePressed != Settings.Data.FixedOutlineGradientPressedOverride)
                     {
                         Settings.Data.FixedOutlineGradientPressedOverride = newOutlinePressed;
@@ -1451,8 +1526,8 @@ namespace JipperKeyViewer.KeyViewer
                 }
 
                 GUILayout.Space(5f);
-                GUILayout.Label("<b>" + I18n.Tr("fixed_text_gradient") + "</b>");
-                bool newTextGradient = GUILayout.Toggle(Settings.Data.EnableKeyTextGradient, I18n.Tr("fixed_text_gradient_enable"));
+                KeyViewerUiTheme.Label("<b>" + I18n.Tr("fixed_text_gradient") + "</b>");
+                bool newTextGradient = KeyViewerUiTheme.Switch(Settings.Data.EnableKeyTextGradient, I18n.Tr("fixed_text_gradient_enable"));
                 if (newTextGradient != Settings.Data.EnableKeyTextGradient)
                 {
                     Settings.Data.EnableKeyTextGradient = newTextGradient;
@@ -1475,7 +1550,7 @@ namespace JipperKeyViewer.KeyViewer
                         TickTextGradients();
                         SaveSettingsFromGui();
                     }
-                    bool newPressedTextGradient = GUILayout.Toggle(Settings.Data.KeyTextGradientPressedOverride, I18n.Tr("fixed_text_gradient_pressed"));
+                    bool newPressedTextGradient = KeyViewerUiTheme.Switch(Settings.Data.KeyTextGradientPressedOverride, I18n.Tr("fixed_text_gradient_pressed"));
                     if (newPressedTextGradient != Settings.Data.KeyTextGradientPressedOverride)
                     {
                         Settings.Data.KeyTextGradientPressedOverride = newPressedTextGradient;
@@ -1500,7 +1575,7 @@ namespace JipperKeyViewer.KeyViewer
                         }
                     }
                 }
-                bool newCountGradient = GUILayout.Toggle(Settings.Data.EnableCountTextGradient, I18n.Tr("fixed_count_text_gradient"));
+                bool newCountGradient = KeyViewerUiTheme.Switch(Settings.Data.EnableCountTextGradient, I18n.Tr("fixed_count_text_gradient"));
                 if (newCountGradient != Settings.Data.EnableCountTextGradient)
                 {
                     Settings.Data.EnableCountTextGradient = newCountGradient;
@@ -1523,7 +1598,7 @@ namespace JipperKeyViewer.KeyViewer
                         TickTextGradients();
                         SaveSettingsFromGui();
                     }
-                    bool newPressedCountGradient = GUILayout.Toggle(Settings.Data.CountTextGradientPressedOverride, I18n.Tr("fixed_count_text_gradient_pressed"));
+                    bool newPressedCountGradient = KeyViewerUiTheme.Switch(Settings.Data.CountTextGradientPressedOverride, I18n.Tr("fixed_count_text_gradient_pressed"));
                     if (newPressedCountGradient != Settings.Data.CountTextGradientPressedOverride)
                     {
                         Settings.Data.CountTextGradientPressedOverride = newPressedCountGradient;
@@ -1550,38 +1625,21 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
 
+        }
+
+        private void DrawTextAppearanceSettings()
+        {
             // Per-key text size / spacing section / 每键字号/字间距 区块
             DrawPerKeyTextSizeSection();
 
             DrawTextStyleSection();
             DrawForegroundBlurSection();
 
-            // Center KPS / Total text — only for flat (slim) KPS/Total designs (e.g. full keyboard, 8K/14K/16K/24K).
-            // Hidden for stacked (non-slim) layouts like 12K/10K/20K standard. / 仅对扁平（slim）KPS/Total 生效（全键盘及 8K/14K/16K/24K 等），堆叠布局（12K/10K/20K 标准）隐藏。
-            if (KeyViewer.KpsTotalIsSlim())
-            {
-                bool newCenterKt = GUILayout.Toggle(Settings.Data.KpsTotalCentered, I18n.Tr("fk_kps_total_centered"));
-                if (newCenterKt != Settings.Data.KpsTotalCentered)
-                {
-                    Settings.Data.KpsTotalCentered = newCenterKt;
-                    ChangeKeyViewer();
-                    SaveSettingsFromGui();
-                }
-                // Stack KPS/Total text vertically — only available when centered is enabled
-                // KPS/Total 上下堆叠 — 仅在居中开启时可用
-                if (Settings.Data.KpsTotalCentered)
-                {
-                    bool newStacked = GUILayout.Toggle(Settings.Data.KpsTotalStackedWhenCentered, I18n.Tr("kps_total_stacked"));
-                    if (newStacked != Settings.Data.KpsTotalStackedWhenCentered)
-                    {
-                        Settings.Data.KpsTotalStackedWhenCentered = newStacked;
-                        ChangeKeyViewer();
-                        SaveSettingsFromGui();
-                    }
-                }
-            }
+        }
 
-            bool newPressAnim = GUILayout.Toggle(Settings.Data.EnablePressAnimation, I18n.Tr("press_animation"));
+        private void DrawAnimationSettings()
+        {
+            bool newPressAnim = KeyViewerUiTheme.Switch(Settings.Data.EnablePressAnimation, I18n.Tr("press_animation"));
             if (newPressAnim != Settings.Data.EnablePressAnimation)
             {
                 Settings.Data.EnablePressAnimation = newPressAnim;
@@ -1601,7 +1659,7 @@ namespace JipperKeyViewer.KeyViewer
                     SaveSettingsFromGui();
                 }
 
-                bool newRainAnim = GUILayout.Toggle(Settings.Data.EnablePressAnimationOnRain, I18n.Tr("press_anim_rain"));
+                bool newRainAnim = KeyViewerUiTheme.Switch(Settings.Data.EnablePressAnimationOnRain, I18n.Tr("press_anim_rain"));
                 if (newRainAnim != Settings.Data.EnablePressAnimationOnRain)
                 {
                     Settings.Data.EnablePressAnimationOnRain = newRainAnim;
@@ -1634,8 +1692,8 @@ namespace JipperKeyViewer.KeyViewer
             // 对齐参考模组的 Profile 级 VectorConfig。与逐键按压动画（EnablePressAnimation）
             // 相互独立：它移动的是整个覆盖层，故逐键动画关闭时也应可配置。
             GUILayout.Space(5f);
-            GUILayout.Label("<b>" + I18n.Tr("overlay_press_transform") + "</b>");
-            bool newOverlayTransform = GUILayout.Toggle(Settings.Data.UseOverlayPressTransform, I18n.Tr("overlay_press_transform_enable"));
+            KeyViewerUiTheme.Label("<b>" + I18n.Tr("overlay_press_transform") + "</b>");
+            bool newOverlayTransform = KeyViewerUiTheme.Switch(Settings.Data.UseOverlayPressTransform, I18n.Tr("overlay_press_transform_enable"));
             if (newOverlayTransform != Settings.Data.UseOverlayPressTransform)
             {
                 Settings.Data.UseOverlayPressTransform = newOverlayTransform;
@@ -1711,9 +1769,7 @@ namespace JipperKeyViewer.KeyViewer
                     Settings.Data.OverlayReleaseDurationMs = Mathf.Clamp(newOverlayReleaseDur, 10f, 2000f);
                     SaveSettingsFromGui();
                 }
-            }
-        }
-
+            }        }
         // ===== text outline / shadow (Display tab) / 文字描边/阴影（显示页） =====
         // Key label and press count carry INDEPENDENT outline + shadow pairs: a large label and a
         // small count number rarely want the same treatment. / 按键标签与计数文本各自带独立的描边
@@ -1725,7 +1781,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawEasingSelector(string id, string current, Action<string> apply, string labelKey = "press_anim_easing")
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label(I18n.Tr(labelKey), GUILayout.Width(100f));
+            KeyViewerUiTheme.Label(I18n.Tr(labelKey), GUILayout.Width(100f));
             // Normalize, NOT KvEasing.Default. The press animation passes the *stored* name to
             // KvEasing.Ease, where an empty string has IndexOf("") == 0 → "linear" → the default
             // branch returns t unchanged. Labelling the button "ease-out-cubic" and drawing that
@@ -1743,7 +1799,7 @@ namespace JipperKeyViewer.KeyViewer
             // 编辑器里同字段的双胞胎选择器早就在用的，故两者现在一致。它同时把「非空但未知」的
             // 名字规范化，此前那种名字被原样回显、任何一行都没有 ✓。
             string shown = Util.KvEasing.Normalize(current);
-            if (GUILayout.Button(shown, GUILayout.Width(140f)))
+            if (KeyViewerUiTheme.Disclosure(shown, easingListExpanded == id, KeyViewerUiTheme.Dropdown, GUILayout.Width(140f)))
             {
                 easingListExpanded = easingListExpanded == id ? null : id;
                 if (easingListExpanded == id) easingScroll = Vector2.zero;
@@ -1754,7 +1810,8 @@ namespace JipperKeyViewer.KeyViewer
             DrawEasingCurve(new Rect(GUILayoutUtility.GetRect(56f, 22f).position, new Vector2(56f, 22f)), shown);
             GUILayout.EndHorizontal();
 
-            if (easingListExpanded != id) return;
+            using var options = new KeyViewerUiTheme.FoldoutBody(id, easingListExpanded == id);
+            if (!options.Visible) return;
             GUILayout.BeginVertical("box");
             // Fixed-height scroll: 27 entries must not stretch the settings window off-screen. /
             // 固定高度滚动区：27 个条目不能把设置窗口撑出屏幕。
@@ -1764,7 +1821,7 @@ namespace JipperKeyViewer.KeyViewer
                 string name = Util.KvEasing.Names[i];
                 bool selected = string.Equals(name, shown, StringComparison.OrdinalIgnoreCase);
                 GUILayout.BeginHorizontal();
-                if (GUILayout.Button((selected ? "✓ " : "  ") + name, GUILayout.MinWidth(150f)))
+                if (KeyViewerUiTheme.Button((selected ? "✓ " : "  ") + name, GUILayout.MinWidth(150f)))
                 {
                     apply(name);
                     easingListExpanded = null;
@@ -1783,7 +1840,9 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawEasingCurve(Rect r, string name)
         {
             if (Event.current == null || Event.current.type != EventType.Repaint) return;
-            GUIUtils.DrawRect(r, new Color(0.12f, 0.12f, 0.14f, 0.85f));
+            KeyViewerUiTheme.DrawPreview(r, new Color(0.12f, 0.12f, 0.14f, 0.85f));
+            // Leave room for the rounded border and the stroke at either end of the plot.
+            r = Rect.MinMaxRect(r.xMin + 4f, r.yMin + 3f, r.xMax - 4f, r.yMax - 3f);
             const int Steps = 24;
             float minV = 0f, maxV = 1f;
             // Two passes: first find the actual range (only back easings leave [0,1]), then plot. /
@@ -1804,7 +1863,6 @@ namespace JipperKeyViewer.KeyViewer
                 if (i > 0) DrawEasingSegment(prev, p);
                 prev = p;
             }
-            DrawRectOutline(r, new Color(1f, 1f, 1f, 0.18f), 1f);
         }
 
         private void DrawEasingSegment(Vector2 a, Vector2 b)
@@ -1818,7 +1876,7 @@ namespace JipperKeyViewer.KeyViewer
                 float t = i / (float)Dots;
                 float x = Mathf.Lerp(a.x, b.x, t);
                 float y = Mathf.Lerp(a.y, b.y, t);
-                GUIUtils.DrawRect(new Rect(x, y, 1.5f, 1.5f), new Color(0.55f, 0.85f, 1f, 1f));
+                GUIUtils.DrawRect(new Rect(x - 0.75f, y - 0.75f, 1.5f, 1.5f), new Color(0.55f, 0.85f, 1f, 1f));
             }
         }
 
@@ -1826,13 +1884,8 @@ namespace JipperKeyViewer.KeyViewer
         // settings window (all reset to closed on restart; only the active TAB persists). /
         // 文字样式区的折叠开关，默认收起——与设置窗口所有其它折叠区一致（重启后一律回到
         // 收起；跨会话保存的只有当前标签页）。
-        private bool textStyleExpanded = false;
-
         private void DrawTextStyleSection()
         {
-            GUILayout.Space(4f);
-            textStyleExpanded = DrawFoldoutButton(I18n.Tr("text_style"), textStyleExpanded);
-            if (!textStyleExpanded) return;
             DrawTextStyleBlock("key",
                 Settings.Data.EnableKeyTextOutline, Settings.Data.KeyTextOutlineColor, Settings.Data.KeyTextOutlineThickness,
                 Settings.Data.EnableKeyTextShadow, Settings.Data.KeyTextShadowColor,
@@ -1879,18 +1932,19 @@ namespace JipperKeyViewer.KeyViewer
         /// 前景（文字自身）模糊区。它是**独立**折叠区，而不是文字样式折叠区里的一个块：那个折叠区
         /// 默认收起，开关埋在底部就意味着用户得「展开区块 + 滚到底」才看得见它。独立且常驻的标题
         /// 行让用户一次点击就能找到。</summary>
-        private bool foregroundBlurExpanded = false;
+        private bool foregroundBlurExpanded = true;
 
         private void DrawForegroundBlurSection()
         {
             GUILayout.Space(4f);
             foregroundBlurExpanded = DrawFoldoutButton(I18n.Tr("foreground_blur_section"), foregroundBlurExpanded);
-            if (!foregroundBlurExpanded) return;
+            using var blur = new KeyViewerUiTheme.FoldoutBody(nameof(foregroundBlurExpanded), foregroundBlurExpanded);
+            if (!blur.Visible) return;
             // Foreground blur (self-convolution on the glyphs — no grab, no layer reorder). The
             // radius is in screen pixels and costs ONE material per distinct radius.
             // 前景模糊（字形自身卷积——不抓屏、不重排层级）。半径以屏幕像素计，每个不同半径**各占
             // 一份材质**。
-            bool blurOn = GUILayout.Toggle(Settings.Data.EnableForegroundBlur, I18n.Tr("fm_foreground_blur"));
+            bool blurOn = KeyViewerUiTheme.Switch(Settings.Data.EnableForegroundBlur, I18n.Tr("fm_foreground_blur"));
             if (blurOn != Settings.Data.EnableForegroundBlur)
             {
                 Settings.Data.EnableForegroundBlur = blurOn;
@@ -1905,7 +1959,7 @@ namespace JipperKeyViewer.KeyViewer
                     Settings.Data.ForegroundBlurRadius = blurRadius;
                     RefreshTextStyles();
                 }
-                GUILayout.Label("<i>" + I18n.Tr("fm_help_foreground_blur_global") + "</i>");
+                KeyViewerUiTheme.Label("<i>" + I18n.Tr("fm_help_foreground_blur_global") + "</i>");
             }
         }
 
@@ -1914,9 +1968,9 @@ namespace JipperKeyViewer.KeyViewer
             Action<bool, Color, float> applyOutline, Action<bool, Color, float, float, float> applyShadow)
         {
             GUILayout.BeginVertical("box");
-            GUILayout.Label(I18n.Tr(id == "key" ? "fm_key_text_style" : "fm_count_text_style"));
+            KeyViewerUiTheme.Label(I18n.Tr(id == "key" ? "fm_key_text_style" : "fm_count_text_style"));
 
-            bool newOutline = GUILayout.Toggle(outlineOn, I18n.Tr("fm_text_outline"));
+            bool newOutline = KeyViewerUiTheme.Switch(outlineOn, I18n.Tr("fm_text_outline"));
             if (newOutline != outlineOn)
             {
                 applyOutline(newOutline, outlineColor, outlineWidth);
@@ -1938,7 +1992,7 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
 
-            bool newShadow = GUILayout.Toggle(shadowOn, I18n.Tr("fm_text_shadow"));
+            bool newShadow = KeyViewerUiTheme.Switch(shadowOn, I18n.Tr("fm_text_shadow"));
             if (newShadow != shadowOn)
             {
                 applyShadow(newShadow, shadowColor, offX, offY, softness);
@@ -1989,10 +2043,11 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawFullKeyboardKpsTotalSection()
         {
             KpsTotalExpanded = DrawFoldoutButton(I18n.Tr("fk_kps_total"), KpsTotalExpanded);
-            if (!KpsTotalExpanded) return;
+            using var stats = new KeyViewerUiTheme.FoldoutBody(nameof(KpsTotalExpanded), KpsTotalExpanded);
+            if (!stats.Visible) return;
             GUILayout.BeginVertical("box");
             // Show / hide toggle (single source of truth for visibility). / 显示开关（可见性的唯一控制入口）。
-            bool showKt = GUILayout.Toggle(Settings.Data.FullKeyboardShowKpsTotal, I18n.Tr("fk_show_kps_total"));
+            bool showKt = KeyViewerUiTheme.Switch(Settings.Data.FullKeyboardShowKpsTotal, I18n.Tr("fk_show_kps_total"));
             if (showKt != Settings.Data.FullKeyboardShowKpsTotal)
             {
                 Settings.Data.FullKeyboardShowKpsTotal = showKt;
@@ -2011,7 +2066,7 @@ namespace JipperKeyViewer.KeyViewer
             {
                 // KPS / Total custom position (normalized 0-1) / KPS/Total 自定义位置（归一化 0-1）
                 GUILayout.Space(5);
-                GUILayout.Label(I18n.Tr("fk_kps_pos") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("fk_kps_pos") + ":");
                 Vector2 kpsPos = Settings.Data.FullKpsPosition;
                 float kpsX = FloatSliderField("X", kpsPos.x, 0f, 1f);
                 float kpsY = FloatSliderField("Y", kpsPos.y, 0f, 1f);
@@ -2021,7 +2076,7 @@ namespace JipperKeyViewer.KeyViewer
                     ApplyFullKeyboardKpsTotalPosition();
                     SaveSettingsFromGui();
                 }
-                GUILayout.Label(I18n.Tr("fk_total_pos") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("fk_total_pos") + ":");
                 Vector2 totalPos = Settings.Data.FullTotalPosition;
                 float totalX = FloatSliderField("X", totalPos.x, 0f, 1f);
                 float totalY = FloatSliderField("Y", totalPos.y, 0f, 1f);

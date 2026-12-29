@@ -610,7 +610,9 @@ namespace JipperKeyViewer.KeyViewer
             {
                 if (node == null) continue;
                 node.ImagePath = CollectAsset(node.ImagePath, imagesRoot, assets);
+                node.ImagePathPress = CollectAsset(node.ImagePathPress, imagesRoot, assets);
                 node.ImagePathPressed = CollectAsset(node.ImagePathPressed, imagesRoot, assets);
+                node.ImagePathRelease = CollectAsset(node.ImagePathRelease, imagesRoot, assets);
                 if (!string.IsNullOrEmpty(node.DmNoteIconPath))
                     node.DmNoteIconPath = CollectAsset(node.DmNoteIconPath, imagesRoot, assets);
                 node.VideoPath = CollectAsset(node.VideoPath, imagesRoot, assets);
@@ -1149,9 +1151,6 @@ namespace JipperKeyViewer.KeyViewer
         ///
         /// 注：旧的事后比较还最多差 2 倍——拿**字符**数去比**字节**上限。
         /// </summary>
-        private static string ReadPackageEntryText(ZipArchiveEntry entry, long maxBytes)
-            => ReadPackageEntryTextCore(entry, maxBytes, CancellationToken.None, out _);
-
         private static string ReadPackageEntryTextCore(ZipArchiveEntry entry, long maxBytes,
             CancellationToken cancellation, out long bytesRead)
         {

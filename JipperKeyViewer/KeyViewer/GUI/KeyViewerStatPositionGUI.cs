@@ -8,7 +8,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawStatTextPositionSection()
         {
             GUILayout.BeginVertical("box");
-            bool enabled = GUILayout.Toggle(Settings.Data.IndependentStatTextPositions,
+            bool enabled = KeyViewerUiTheme.Switch(Settings.Data.IndependentStatTextPositions,
                 I18n.Tr("stat_independent_positions"));
             if (enabled != Settings.Data.IndependentStatTextPositions)
             {
@@ -18,7 +18,7 @@ namespace JipperKeyViewer.KeyViewer
             }
             if (enabled)
             {
-                GUILayout.Label(I18n.Tr("stat_position_help"));
+                KeyViewerUiTheme.Label(I18n.Tr("stat_position_help"));
                 bool changed = DrawStatTextOffset("stat_kps_label", ref Settings.Data.KpsLabelOffset);
                 changed |= DrawStatTextOffset("stat_kps_value", ref Settings.Data.KpsValueOffset);
                 changed |= DrawStatTextOffset("stat_total_label", ref Settings.Data.TotalLabelOffset);
@@ -35,7 +35,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private bool DrawStatTextOffset(string label, ref Vector2 offset)
         {
-            GUILayout.Label(I18n.Tr(label));
+            KeyViewerUiTheme.Label(I18n.Tr(label));
             float x = SanitizeStatTextOffset(FloatSliderField("X", offset.x, -200f, 200f));
             float y = SanitizeStatTextOffset(FloatSliderField("Y", offset.y, -200f, 200f));
             if (x == offset.x && y == offset.y) return false;

@@ -115,15 +115,15 @@ namespace JipperKeyViewer.KeyViewer.Util
                     if (t < 0.5f) return (1f - Mathf.Sqrt(Mathf.Max(0f, 1f - 4f * t * t))) * 0.5f;
                     return (Mathf.Sqrt(Mathf.Max(0f, 1f - Mathf.Pow(-2f * t + 2f, 2f))) + 1f) * 0.5f;
 
-                case "ease-in-back": return Back(t, 1.70158f, false);
-                case "ease-out-back": return Back(t, 1.70158f, true);
+                case "ease-in-back": return Back(t, false);
+                case "ease-out-back": return Back(t, true);
                 case "ease-in-out-back": return BackInOut(t);
 
                 default: return t; // "linear" and anything unrecognized / "linear" 及任何无法识别项
             }
         }
 
-        private static float Back(float t, float c1, bool outwards)
+        private static float Back(float t, bool outwards)
         {
             const float c3 = 1.70158f + 1f;
             if (!outwards) return c3 * t * t * t - 1.70158f * t * t;

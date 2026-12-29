@@ -1,5 +1,6 @@
 // MelonLoader loader entry / MelonLoader 加载器入口
 using System;
+using System.Collections.Generic;
 using System.IO;
 using JipperKeyViewer;
 using MelonLoader;
@@ -13,15 +14,14 @@ namespace JipperKeyViewer.LoaderMelon
     {
         private MelonHandler _handler;
         private bool _initialized;
-        private bool _settingsWindowVisible;
-        private Rect _settingsRect;
-        private Vector2 _settingsScroll;
 
         private MelonPreferences_Entry<string> _hotkeyEntry;
         private bool _capturingHotkey;
+        private readonly Dictionary<GUIStyle, GUIStyle> _settingsTextStyles = new Dictionary<GUIStyle, GUIStyle>();
+        private readonly Dictionary<GUIStyle, GUIStyle> _settingsShadowStyles = new Dictionary<GUIStyle, GUIStyle>();
 
         /// <summary>Window visibility for the rebind-capture gate (IModLoader). / 供改键捕获门控查询的窗口可见性(IModLoader)。</summary>
-        internal bool IsSettingsWindowVisible => _settingsWindowVisible;
+        internal bool IsSettingsWindowVisible => KeyViewer.KeyViewer.instance != null && KeyViewer.KeyViewer.instance.SettingsOpen;
 
         /// <summary>Currently configured settings hotkey (None when unset/unparseable). / 当前配置的设置热键(未设置/不可解析时为 None)。</summary>
         internal KeyCode CurrentHotkey =>
@@ -115,6 +115,7 @@ namespace JipperKeyViewer.LoaderMelon
             // ——真正的那行错误会被上千条堆栈淹没，让"保持关闭"看起来像"疯狂报错"。
             if (_hotkeyEntry == null || !Main.IsActiveLoader(_handler)) return;
 
+            if (_capturingHotkey && (!IsSettingsWindowVisible || !Application.isFocused)) _capturingHotkey = false;
             if (_capturingHotkey)
             {
                 if (Input.anyKeyDown)
@@ -130,6 +131,11 @@ namespace JipperKeyViewer.LoaderMelon
                     // 键盘关窗。
                     _capturingHotkey = false;
                     KeyCode captured = ReadPressedKey();
+                    if (captured == KeyCode.Escape)
+                    {
+                        KeyViewer.KeyViewer.instance.CancelBindingWithEscape();
+                        return;
+                    }
                     if (captured != KeyCode.None)
                     {
                         try
@@ -194,43 +200,75 @@ namespace JipperKeyViewer.LoaderMelon
         {
             GUILayout.BeginVertical("box");
             GUILayout.BeginHorizontal();
-            GUILayout.Label("Settings Hotkey / 设置界面热键", GUILayout.MinWidth(200));
+            DrawShadowLabel("Settings Hotkey / 设置界面热键", GUILayout.MinWidth(200));
             if (_capturingHotkey)
             {
-                if (GUILayout.Button("Press any key... / 按任意键...", GUILayout.MinWidth(160)))
+                if (DrawShadowButton("Press a key (Esc cancels) / 按键，Esc 取消", GUILayout.MinWidth(160)))
                     _capturingHotkey = false;
             }
             else
             {
                 string cur = string.IsNullOrEmpty(_hotkeyEntry.Value) ? "None" : _hotkeyEntry.Value;
-                if (GUILayout.Button(cur, GUILayout.MinWidth(160)))
+                if (DrawShadowButton(cur, GUILayout.MinWidth(160)))
+                {
+                    GUIUtility.keyboardControl = 0;
                     _capturingHotkey = true;
+                }
             }
             GUILayout.EndHorizontal();
             GUILayout.EndVertical();
         }
 
-        public override void OnGUI()
+        private void DrawShadowLabel(string text, params GUILayoutOption[] options)
         {
-            if (!_settingsWindowVisible || !Main.IsActiveLoader(_handler)) return;
-
-            // Clamp window to current screen resolution / 根据当前分辨率更新窗口
-            _settingsRect.width = Mathf.Min(_settingsRect.width, Screen.width);
-            _settingsRect.height = Mathf.Min(_settingsRect.height, Screen.height);
-            _settingsRect.x = Mathf.Clamp(_settingsRect.x, 0, Screen.width - _settingsRect.width);
-            _settingsRect.y = Mathf.Clamp(_settingsRect.y, 0, Screen.height - _settingsRect.height);
-
-            _settingsRect = GUILayout.Window(999, _settingsRect, DrawSettingsWindow,
-                "Jipper Key Viewer - Settings");
+            var content = new GUIContent(text ?? string.Empty);
+            GUIStyle style = GUI.skin.label;
+            Rect rect = GUILayoutUtility.GetRect(content, style, options);
+            DrawShadowedText(rect, content, style, false);
+            GUI.Label(rect, content, GetTextOnlyStyle(style));
         }
 
-        private void DrawSettingsWindow(int id)
+        private bool DrawShadowButton(string text, params GUILayoutOption[] options)
         {
-            _settingsScroll = GUILayout.BeginScrollView(_settingsScroll);
-            var kv = KeyViewer.KeyViewer.instance;
-            if (kv != null) kv.DrawSettingsWindow();
-            GUILayout.EndScrollView();
-            GUI.DragWindow(new Rect(0, 0, 10000, 20));
+            var content = new GUIContent(text ?? string.Empty);
+            GUIStyle style = GUI.skin.button;
+            Rect rect = GUILayoutUtility.GetRect(content, style, options);
+            bool clicked = GUI.Button(rect, GUIContent.none, style);
+            if (Event.current.type == EventType.Repaint)
+            {
+                bool hover = GUI.enabled && rect.Contains(Event.current.mousePosition);
+                DrawShadowedText(rect, content, style, hover);
+                GetTextOnlyStyle(style).Draw(rect, content, hover, false, false, false);
+            }
+            return clicked;
+        }
+
+        private void DrawShadowedText(Rect rect, GUIContent content, GUIStyle style, bool hover)
+        {
+            if (Event.current.type != EventType.Repaint || string.IsNullOrEmpty(content.text)) return;
+            if (!_settingsShadowStyles.TryGetValue(style, out GUIStyle shadow))
+            {
+                shadow = GetTextOnlyStyle(style);
+                shadow = new GUIStyle(shadow);
+                Color shade = new Color(0f, 0f, 0f, 0.32f);
+                shadow.normal.textColor = shadow.hover.textColor = shadow.active.textColor = shadow.focused.textColor = shade;
+                shadow.onNormal.textColor = shadow.onHover.textColor = shadow.onActive.textColor = shadow.onFocused.textColor = shade;
+                _settingsShadowStyles.Add(style, shadow);
+            }
+            Rect offset = new Rect(rect.x + 1f, rect.y + 1f, rect.width, rect.height);
+            shadow.Draw(offset, content, hover, false, false, false);
+        }
+
+        private GUIStyle GetTextOnlyStyle(GUIStyle style)
+        {
+            if (!_settingsTextStyles.TryGetValue(style, out GUIStyle textOnly))
+            {
+                textOnly = new GUIStyle(style);
+                textOnly.normal.background = textOnly.hover.background = textOnly.active.background = textOnly.focused.background = null;
+                textOnly.onNormal.background = textOnly.onHover.background = textOnly.onActive.background = textOnly.onFocused.background = null;
+                _settingsTextStyles.Add(style, textOnly);
+            }
+            return textOnly;
         }
 
         public override void OnApplicationQuit()
@@ -242,20 +280,10 @@ namespace JipperKeyViewer.LoaderMelon
 
         private void ToggleSettings()
         {
-            _settingsWindowVisible = !_settingsWindowVisible;
-            if (_settingsWindowVisible)
-                _settingsRect = new Rect(
-                    Screen.width * 0.05f, Screen.height * 0.05f,
-                    Screen.width * 0.9f,  Screen.height * 0.85f);
-            else
-            {
-                // UMM saves on window close via OnSaveGUI/OnHideGUI; Melon's equivalents are no-op
-                // events, so persist directly on hide — several sliders rely on close-time saving.
-                // UMM 关窗经 OnSaveGUI/OnHideGUI 保存；Melon 对应事件为空实现，隐藏窗口时直接
-                // 落盘——多处滑块依赖关窗时保存。
-                var kv = KeyViewer.KeyViewer.instance;
-                if (kv != null) kv.SaveSettings();
-            }
+            var viewer = KeyViewer.KeyViewer.instance;
+            bool control = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+            if (viewer != null && viewer.CanToggleSettingsWithKey(_hotkeyKey, control))
+                viewer.ToggleSettingsWindow();
         }
     }
 

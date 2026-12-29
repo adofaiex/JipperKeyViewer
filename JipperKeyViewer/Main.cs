@@ -73,7 +73,7 @@ namespace JipperKeyViewer
 
             // Unity-aware null checks (?. bypasses the destroyed-object check on UnityEngine.Object) /
             // Unity 感知的空检查（?. 会绕过 UnityEngine.Object 的已销毁判断）
-            onGuiHandler = () => { var kv = KeyViewer.KeyViewer.instance; if (kv != null) kv.DrawSettingsWindow(); };
+            onGuiHandler = () => { var kv = KeyViewer.KeyViewer.instance; if (kv != null) kv.DrawSettingsLauncher(); };
             onSaveGuiHandler = () => { var kv = KeyViewer.KeyViewer.instance; if (kv != null) kv.SaveSettings(); };
             loader.OnToggle += onToggleHandler;
             loader.OnGUI += onGuiHandler;

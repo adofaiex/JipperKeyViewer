@@ -19,10 +19,6 @@ namespace JipperKeyViewer.KeyViewer.Rendering
 
         private readonly Point[] a = new Point[8], b = new Point[8], band = new Point[8];
 
-        internal void AppendTriangle(List<UIVertex> output, FmGradientPaint paint,
-            UIVertex va, float ta, UIVertex vb, float tb, UIVertex vc, float tc)
-            => TryAppendTriangle(output, paint, va, ta, vb, tb, vc, tc, int.MaxValue);
-
         internal bool TryAppendTriangle(List<UIVertex> output, FmGradientPaint paint,
             UIVertex va, float ta, UIVertex vb, float tb, UIVertex vc, float tc, int limit, float[] cuts = null)
         {

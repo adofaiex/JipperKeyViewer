@@ -97,6 +97,8 @@
     <!-- 运行时解压内嵌默认资源（DeflateStream）；Unity Mono 的 Managed 目录自带该程序集。 /
          Runtime decompression of the embedded default assets (DeflateStream); the assembly
          ships in Unity Mono's Managed directory. -->
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Xml" />
     <Reference Include="System.IO.Compression">
       <Private>false</Private>
     </Reference>

@@ -479,15 +479,15 @@ namespace JipperKeyViewer.KeyViewer.Rendering
                                 DrawDotOutlineRing(vh, dot, outer, r, rain, oc, simple, horizontal, reversed);
                             else
                                 DrawRainOutlineStrips(vh, outer, r, ow, rain.outlineSides, oc, rain.dNear,
-                                    rain.dFar, rain.trackHeight, rain.fadePx, span, simple, horizontal, reversed);
+                                    rain.dFar, rain.trackHeight, rain.fadePx, simple, horizontal, reversed);
                         }
                     }
                     else if (rain.outlineCornerRadius > 0.5f)
                         DrawRoundedRainOutline(vh, r, ow, rain.outlineCornerRadius, rain.outlineSides, oc, rain.dNear, rain.dFar,
-                            rain.trackHeight, rain.fadePx, span, simple, horizontal, reversed);
+                            rain.trackHeight, rain.fadePx, simple, horizontal, reversed);
                     else
                         DrawRainOutlineBySide(vh, r, ow, rain.outlineSides, oc, rain.dNear, rain.dFar,
-                            rain.trackHeight, rain.fadePx, span, simple, horizontal, reversed);
+                            rain.trackHeight, rain.fadePx, simple, horizontal, reversed);
                 }
             }
             if (drawMain && part != RainDrawPart.Effects)
@@ -718,7 +718,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             bool reversed = rain.direction == 1 || rain.direction == 2;
             int first = gradient ? vh.currentVertCount : 0;
             DrawRoundedRainGlowRing(vh, rain.rect, innerRadius, pad, color, rain.dNear, rain.dFar,
-                rain.trackHeight, rain.fadePx, rain.dFar - rain.dNear, simple, horizontal, reversed);
+                rain.trackHeight, rain.fadePx, simple, horizontal, reversed);
             if (gradient)
             {
                 UIVertex v = default;
@@ -740,7 +740,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
 
         /// <summary>Fade from the body edge to a range-wide outer contour; sample the track fade once.</summary>
         private static void DrawRoundedRainGlowRing(VertexHelper vh, Rect inner, float innerRadius, float pad, Color color,
-            float dNear, float dFar, float trackH, float fade, float span, bool simple,
+            float dNear, float dFar, float trackH, float fade, bool simple,
             bool horizontal = false, bool reversed = false)
         {
             if (!IsFiniteRect(inner) || inner.width <= 0f || inner.height <= 0f
@@ -877,11 +877,11 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         /// 轨迹渐变四边形，自旧 RainGraphic 原样移植并扩展为底→顶双色（单色调用方传同一颜色
         /// 两次）。</summary>
         private static void DrawRainOutlineBySide(VertexHelper vh, Rect body, float width, int sides, Color color,
-            float dNear, float dFar, float trackH, float fade, float span, bool simple,
+            float dNear, float dFar, float trackH, float fade, bool simple,
             bool horizontal = false, bool reversed = false)
         {
             Rect outer = OutlineOuterRect(body, width);
-            DrawRainOutlineStrips(vh, outer, outer, width, sides, color, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+            DrawRainOutlineStrips(vh, outer, outer, width, sides, color, dNear, dFar, trackH, fade, simple, horizontal, reversed);
         }
 
         private static Rect OutlineOuterRect(Rect body, float width)
@@ -916,7 +916,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
         }
 
         private static void DrawRainOutlineStrips(VertexHelper vh, Rect outer, Rect gradient, float width, int sides, Color color,
-            float dNear, float dFar, float trackH, float fade, float span, bool simple, bool horizontal, bool reversed)
+            float dNear, float dFar, float trackH, float fade, bool simple, bool horizontal, bool reversed)
         {
             // GUI contract (KeyViewerRainGUI): sides 1 = "vertical" = draw the LEFT/RIGHT bars,
             // sides 2 = "horizontal" = draw the TOP/BOTTOM bars. The old mapping inverted it —
@@ -952,27 +952,27 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             if (drawTopBottom)
             {
                 DrawRainSolidRect(vh, outer.xMin, outer.xMax, outer.yMin, outer.yMin + width, color, gradient,
-                    dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                    dNear, dFar, trackH, fade, simple, horizontal, reversed);
                 DrawRainSolidRect(vh, outer.xMin, outer.xMax, outer.yMax - width, outer.yMax, color, gradient,
-                    dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                    dNear, dFar, trackH, fade, simple, horizontal, reversed);
             }
             if (drawLeftRight)
             {
                 DrawRainSolidRect(vh, outer.xMin, outer.xMin + width, outer.yMin, outer.yMax, color, gradient,
-                    dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                    dNear, dFar, trackH, fade, simple, horizontal, reversed);
                 DrawRainSolidRect(vh, outer.xMax - width, outer.xMax, outer.yMin, outer.yMax, color, gradient,
-                    dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                    dNear, dFar, trackH, fade, simple, horizontal, reversed);
             }
         }
 
         private static void DrawRoundedRainOutline(VertexHelper vh, Rect body, float width, float requestedRadius, int sides,
-            Color color, float dNear, float dFar, float trackH, float fade, float span, bool simple,
+            Color color, float dNear, float dFar, float trackH, float fade, bool simple,
             bool horizontal = false, bool reversed = false)
         {
             float halfW = Mathf.Min(width, Mathf.Min(body.width, body.height) * 0.5f);
             if (halfW <= 0.01f)
             {
-                DrawRainOutlineBySide(vh, body, width, sides, color, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                DrawRainOutlineBySide(vh, body, width, sides, color, dNear, dFar, trackH, fade, simple, horizontal, reversed);
                 return;
             }
             Rect outer = new Rect(body.xMin - halfW, body.yMin - halfW,
@@ -982,15 +982,15 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             {
                 DrawRainOutlineBySide(vh, new Rect(outer.xMin + halfW, outer.yMin + halfW,
                     outer.width - halfW * 2f, outer.height - halfW * 2f), halfW, sides, color,
-                    dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                    dNear, dFar, trackH, fade, simple, horizontal, reversed);
                 return;
             }
-            DrawRoundedRainOutlineWithRadius(vh, outer, radius, halfW, sides, color, dNear, dFar, trackH, fade, span, simple,
+            DrawRoundedRainOutlineWithRadius(vh, outer, radius, halfW, sides, color, dNear, dFar, trackH, fade, simple,
                 horizontal, reversed);
         }
 
         private static void DrawRoundedRainOutlineWithRadius(VertexHelper vh, Rect outer, float radius, float width,
-            int sides, Color color, float dNear, float dFar, float trackH, float fade, float span, bool simple,
+            int sides, Color color, float dNear, float dFar, float trackH, float fade, bool simple,
             bool horizontal = false, bool reversed = false)
         {
             float inner = Mathf.Max(0f, radius - width);
@@ -1001,16 +1001,16 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             if (drawTopBottom)
             {
                 DrawRainSolidRect(vh, outer.xMin + radius, outer.xMax - radius, outer.yMin, outer.yMin + width,
-                    color, outer, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                    color, outer, dNear, dFar, trackH, fade, simple, horizontal, reversed);
                 DrawRainSolidRect(vh, outer.xMin + radius, outer.xMax - radius, outer.yMax - width, outer.yMax,
-                    color, outer, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                    color, outer, dNear, dFar, trackH, fade, simple, horizontal, reversed);
             }
             if (drawLeftRight)
             {
                 DrawRainSolidRect(vh, outer.xMin, outer.xMin + width, outer.yMin + radius, outer.yMax - radius,
-                    color, outer, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                    color, outer, dNear, dFar, trackH, fade, simple, horizontal, reversed);
                 DrawRainSolidRect(vh, outer.xMax - width, outer.xMax, outer.yMin + radius, outer.yMax - radius,
-                    color, outer, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                    color, outer, dNear, dFar, trackH, fade, simple, horizontal, reversed);
             }
             // ALL FOUR corner arcs, in every side mode. The two axis flags gate only the straight
             // strips, and both single-axis modes keep bars whose ends are the top AND the bottom
@@ -1021,17 +1021,17 @@ namespace JipperKeyViewer.KeyViewer.Rendering
             // 两组角，于是沿用同一组开关门控弧会让对侧那对弧不发，在描边环上挖出两个
             // radius x radius 的透明缺口（sides == 2 缺顶部、sides == 1 缺底部）。
             AddRainArc(vh, outer.xMax - radius, outer.yMax - radius, radius, inner, 0f, Mathf.PI * 0.5f,
-                color, outer, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                color, outer, dNear, dFar, trackH, fade, simple, horizontal, reversed);
             AddRainArc(vh, outer.xMin + radius, outer.yMax - radius, radius, inner, Mathf.PI * 0.5f, Mathf.PI,
-                color, outer, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                color, outer, dNear, dFar, trackH, fade, simple, horizontal, reversed);
             AddRainArc(vh, outer.xMin + radius, outer.yMin + radius, radius, inner, Mathf.PI, Mathf.PI * 1.5f,
-                color, outer, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                color, outer, dNear, dFar, trackH, fade, simple, horizontal, reversed);
             AddRainArc(vh, outer.xMax - radius, outer.yMin + radius, radius, inner, Mathf.PI * 1.5f, Mathf.PI * 2f,
-                color, outer, dNear, dFar, trackH, fade, span, simple, horizontal, reversed);
+                color, outer, dNear, dFar, trackH, fade, simple, horizontal, reversed);
         }
 
         private static void DrawRainSolidRect(VertexHelper vh, float xL, float xR, float yB, float yT, Color color,
-            Rect outer, float dNear, float dFar, float trackH, float fade, float span, bool simple,
+            Rect outer, float dNear, float dFar, float trackH, float fade, bool simple,
             bool horizontal = false, bool reversed = false)
         {
             if (xR <= xL || yT <= yB) return;
@@ -1067,7 +1067,7 @@ namespace JipperKeyViewer.KeyViewer.Rendering
 
         private static void AddRainArc(VertexHelper vh, float cx, float cy, float outerRadius, float innerRadius,
             float a0, float a1, Color color, Rect outer, float dNear, float dFar, float trackH, float fade,
-            float span, bool simple, bool horizontal = false, bool reversed = false)
+            bool simple, bool horizontal = false, bool reversed = false)
         {
             int steps = Mathf.Clamp(Mathf.CeilToInt(outerRadius * 0.5f), 3, 12);
             float previousCos = Mathf.Cos(a0);

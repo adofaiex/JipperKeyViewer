@@ -184,7 +184,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
                 float keyScale = Layer != null ? Layer.GetKeyScale(ki) : 1f;
                 if (keyScale > 1f) keyScale = Mathf.Min(keyScale, RainPressScaleCeiling(key.CustomNode));
                 for (int j = key.rainList.Count - 1; j >= 0; j--)
-                    UpdateSingleRainDrop(key.rainList[j], key, ki, keyPos, j, row, keyScale, now, dtSec);
+                    UpdateSingleRainDrop(key.rainList[j], key, keyPos, j, row, keyScale, now, dtSec);
             }
 
             // One mesh rebuild per frame while anything is active / 只要有活跃雨滴，每帧重建一次 mesh
@@ -313,7 +313,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
             cachedGhostStartY3 = settings.Data.GhostRainStartYRow3;
         }
 
-        private void UpdateSingleRainDrop(RawRain rain, Key key, int keyIndex, Vector2 keyPos, int j, int row, float keyScale, float now, float dtSec)
+        private void UpdateSingleRainDrop(RawRain rain, Key key, Vector2 keyPos, int j, int row, float keyScale, float now, float dtSec)
         {
             if (rain.removed) return;
 
@@ -324,7 +324,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
             }
 
             // A drop removed by fade-out must not be written to after it returns to the pool.
-            UpdateRectAndTrail(rain, key, keyIndex, keyPos, height, keyScale);
+            UpdateRectAndTrail(rain, key, keyPos, height, keyScale);
             UpdateFade(rain, dtSec, key, j);
         }
 
@@ -413,7 +413,7 @@ namespace JipperKeyViewer.KeyViewer.Rain
         }
 
 
-        private void UpdateRectAndTrail(RawRain rain, Key key, int keyIndex, Vector2 keyPos, float height, float keyScale)
+        private void UpdateRectAndTrail(RawRain rain, Key key, Vector2 keyPos, float height, float keyScale)
         {
             // Take both distances from the same clipped motion state as the emitted rectangle.
             // A ghost can start part-way along the normal track; its own entrance is still distance zero.

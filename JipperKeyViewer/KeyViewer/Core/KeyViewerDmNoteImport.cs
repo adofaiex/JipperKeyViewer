@@ -1120,7 +1120,7 @@ namespace JipperKeyViewer.KeyViewer
                 JToken glowToken = ReadDmNoteToken(raw, position, "noteGlowColor");
                 var gradient = TryReadGradientStops(ReadDmNoteToken(raw, position, "noteGlowGradient") as JObject,
                     "noteGlowGradient", false, warnings) ?? TryReadGradientStops(glowToken as JObject, "noteGlowColor", false, warnings);
-                Color low = Color.white, high = Color.white;
+                Color low, high;
                 if (gradient == null && glowToken == null && rainGradient != null)
                     gradient = rainGradient.ColorOnly("noteGlowColor");
                 if (gradient != null)

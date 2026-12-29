@@ -11,10 +11,10 @@ namespace JipperKeyViewer.KeyViewer
     public partial class KeyViewer : MonoBehaviour
     {
         // ===== Per-row rain shadow/outline foldout state ===== / 各行的雨影/描边折叠状态
-        bool[] rainShadowColorExpanded = new bool[3];
-        bool[] rainOutlineColorExpanded = new bool[3];
-        bool[] ghostShadowColorExpanded = new bool[3];
-        bool[] ghostOutlineColorExpanded = new bool[3];
+        bool[] rainShadowColorExpanded = { true, false, false };
+        bool[] rainOutlineColorExpanded = { true, false, false };
+        bool[] ghostShadowColorExpanded = { true, false, false };
+        bool[] ghostOutlineColorExpanded = { true, false, false };
 
         /// <summary>
         /// Resolve (ghost, outline, row) to the row's enable / color / two floats. / 解析 (鬼键?,描边?,行) 为该行的启用 / 颜色 / 两个数值。
@@ -134,7 +134,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawRainRowEffectSection(bool ghost, bool isOutline)
         {
             string title = (ghost ? I18n.Tr("ghost_rain") + " " : "") + I18n.Tr(isOutline ? "rain_outline" : "rain_shadow");
-            GUILayout.Label(title);
+            KeyViewerUiTheme.Label(title, KeyViewerUiTheme.RowTitle);
             for (int r = 0; r < 3; r++)
             {
                 if (r == 2 && !HasThirdRow) break;
@@ -142,7 +142,7 @@ namespace JipperKeyViewer.KeyViewer
 
                 GetRowEffect(ghost, isOutline, r, out bool en, out Color curCol, out float v1, out float v2);
 
-                bool newEn = GUILayout.Toggle(en, rowLabel);
+                bool newEn = KeyViewerUiTheme.Switch(en, rowLabel);
                 if (newEn != en)
                 {
                     SetRowEffect(ghost, isOutline, r, newEn, null, null, null);
@@ -153,7 +153,7 @@ namespace JipperKeyViewer.KeyViewer
                 // testing the pre-toggle value). / 开关即时生效(原实现检查切换前的值,下一帧才跟随),此处直接采用新值。
                 if (!newEn) continue;
 
-                GUILayout.BeginVertical("box");
+                GUILayout.BeginVertical(KeyViewerUiTheme.EditorPanelStyle);
 
                 bool expanded;
                 if (isOutline)
@@ -169,7 +169,9 @@ namespace JipperKeyViewer.KeyViewer
                     if (ghost) ghostShadowColorExpanded[r] = expanded; else rainShadowColorExpanded[r] = expanded;
                 }
 
-                if (expanded)
+                int picker = (ghost ? 6 : 0) + (isOutline ? 3 : 0) + r;
+                using (var body = new KeyViewerUiTheme.FoldoutBody(nameof(rainOutlineColorExpanded), expanded, picker))
+                if (body.Visible)
                 {
                     Color newCol = DrawColorPicker("", curCol, isOutline ? RainOutlineColorDefault : RainShadowColorDefault);
                     if (newCol != curCol)
@@ -217,10 +219,8 @@ namespace JipperKeyViewer.KeyViewer
 
         private void DrawRainSection()
         {
-            RainExpanded = DrawFoldoutButton(I18n.Tr("rain_effect"), RainExpanded);
-            if (!RainExpanded) return;
-
-            bool newRainEffect = GUILayout.Toggle(Settings.Data.EnableRainEffect, I18n.Tr("rain_effect"));
+            BeginRainSectionCard("rain_rows");
+            bool newRainEffect = KeyViewerUiTheme.SwitchWithTip(Settings.Data.EnableRainEffect, I18n.Tr("rain_master"), I18n.Tr("rain_master_tip"));
             if (newRainEffect != Settings.Data.EnableRainEffect)
             {
                 Settings.Data.EnableRainEffect = newRainEffect;
@@ -229,20 +229,17 @@ namespace JipperKeyViewer.KeyViewer
                 SaveSettingsFromGui();
             }
 
-            if (!Settings.Data.EnableRainEffect) return;
-
-            GUILayout.Label(I18n.Tr("rain_rows") + ":");
             GUILayout.BeginHorizontal();
             // Turning a row off also clears that row's in-flight drops, so the toggle takes effect
             // immediately / 关闭某排时同时清掉该排飞行中的雨滴，开关立即生效
-            bool newRow1 = GUILayout.Toggle(Settings.Data.EnableRainForRow1, I18n.Tr("rain_row1"));
+            bool newRow1 = KeyViewerUiTheme.Switch(Settings.Data.EnableRainForRow1, I18n.Tr("rain_row1"));
             if (newRow1 != Settings.Data.EnableRainForRow1)
             {
                 Settings.Data.EnableRainForRow1 = newRow1;
                 if (!newRow1 && rainSystem != null) rainSystem.ClearRowDrops(Keys, 0);
                 SaveSettingsFromGui();
             }
-            bool newRow2 = GUILayout.Toggle(Settings.Data.EnableRainForRow2, I18n.Tr("rain_row2"));
+            bool newRow2 = KeyViewerUiTheme.Switch(Settings.Data.EnableRainForRow2, I18n.Tr("rain_row2"));
             if (newRow2 != Settings.Data.EnableRainForRow2)
             {
                 Settings.Data.EnableRainForRow2 = newRow2;
@@ -251,7 +248,7 @@ namespace JipperKeyViewer.KeyViewer
             }
             if (HasThirdRow)
             {
-                bool newRow3 = GUILayout.Toggle(Settings.Data.EnableRainForRow3, I18n.Tr("rain_row3"));
+                bool newRow3 = KeyViewerUiTheme.Switch(Settings.Data.EnableRainForRow3, I18n.Tr("rain_row3"));
                 if (newRow3 != Settings.Data.EnableRainForRow3)
                 {
                     Settings.Data.EnableRainForRow3 = newRow3;
@@ -260,8 +257,10 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
             GUILayout.EndHorizontal();
+            EndRainSectionCard();
 
-            GUILayout.Label(I18n.Tr("rain_height") + ":");
+            BeginRainSectionCard("rain_geometry");
+            KeyViewerUiTheme.Label(I18n.Tr("rain_height") + ":");
             // Height/speed/width used to be assigned without saving — the values only persisted
             // when some OTHER change triggered a save, so a game crash right after adjusting them
             // silently reverted all three groups. Now they save through the debounced GUI path
@@ -278,7 +277,7 @@ namespace JipperKeyViewer.KeyViewer
                 if (!Mathf.Approximately(newH3, Settings.Data.RainHeightRow3)) { Settings.Data.RainHeightRow3 = newH3; SaveSettingsFromGui(); }
             }
 
-            GUILayout.Label(I18n.Tr("rain_speed") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("rain_speed") + ":");
             float newS1 = FloatSliderField(I18n.Tr("rain_row1"), Settings.Data.RainSpeedRow1, 50f, 2000f, "F0");
             if (!Mathf.Approximately(newS1, Settings.Data.RainSpeedRow1)) { Settings.Data.RainSpeedRow1 = newS1; SaveSettingsFromGui(); }
             float newS2 = FloatSliderField(I18n.Tr("rain_row2"), Settings.Data.RainSpeedRow2, 50f, 2000f, "F0");
@@ -289,7 +288,7 @@ namespace JipperKeyViewer.KeyViewer
                 if (!Mathf.Approximately(newS3, Settings.Data.RainSpeedRow3)) { Settings.Data.RainSpeedRow3 = newS3; SaveSettingsFromGui(); }
             }
 
-            GUILayout.Label(I18n.Tr("rain_width") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("rain_width") + ":");
             float newW1 = FloatSliderField(I18n.Tr("rain_width_row1"), Settings.Data.RainWidthRow1, 10f, 200f, "F0");
             // NodeWidth is baked into each live RawRain at spawn and UpdateLocation reuses it every
             // frame, so without a rebuild here a width slider looks dead until the drops happen
@@ -319,7 +318,9 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
 
-            bool newRoundedOutline = GUILayout.Toggle(Settings.Data.EnableRainRoundedOutline, I18n.Tr("rain_rounded_outline"));
+            EndRainSectionCard();
+            BeginRainSectionCard("rain_appearance");
+            bool newRoundedOutline = KeyViewerUiTheme.Switch(Settings.Data.EnableRainRoundedOutline, I18n.Tr("rain_rounded_outline"));
             if (newRoundedOutline != Settings.Data.EnableRainRoundedOutline)
             {
                 Settings.Data.EnableRainRoundedOutline = newRoundedOutline;
@@ -336,7 +337,7 @@ namespace JipperKeyViewer.KeyViewer
                     SaveSettingsFromGui();
                 }
             }
-            GUILayout.Label(I18n.Tr("rain_outline_sides") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("rain_outline_sides") + ":");
             // Scratch, refilled per event: the labels are language-dependent so they cannot simply
             // be hoisted, but reallocating a 3-element array on every event of the rain page — the
             // page people leave open while tuning — is pure waste.
@@ -346,7 +347,7 @@ namespace JipperKeyViewer.KeyViewer
             rainOutlineSideNames[1] = I18n.Tr("rain_side_vertical");
             rainOutlineSideNames[2] = I18n.Tr("rain_side_horizontal");
             string[] outlineSides = rainOutlineSideNames;
-            int newSides = GUILayout.SelectionGrid(Mathf.Clamp(Settings.Data.RainOutlineSides, 0, 2), outlineSides, 3);
+            int newSides = KeyViewerUiTheme.SelectionGrid(Mathf.Clamp(Settings.Data.RainOutlineSides, 0, 2), outlineSides, 3);
             if (newSides != Settings.Data.RainOutlineSides)
             {
                 Settings.Data.RainOutlineSides = newSides;
@@ -354,7 +355,7 @@ namespace JipperKeyViewer.KeyViewer
                 SaveSettingsFromGui();
             }
 
-            bool newDottedRain = GUILayout.Toggle(Settings.Data.EnableRainDotted, I18n.Tr("rain_dotted"));
+            bool newDottedRain = KeyViewerUiTheme.Switch(Settings.Data.EnableRainDotted, I18n.Tr("rain_dotted"));
             if (newDottedRain != Settings.Data.EnableRainDotted)
             {
                 Settings.Data.EnableRainDotted = newDottedRain;
@@ -379,7 +380,7 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
 
-            bool newRainGlow = GUILayout.Toggle(Settings.Data.EnableRainGlow, I18n.Tr("rain_glow"));
+            bool newRainGlow = KeyViewerUiTheme.Switch(Settings.Data.EnableRainGlow, I18n.Tr("rain_glow"));
             if (newRainGlow != Settings.Data.EnableRainGlow)
             {
                 Settings.Data.EnableRainGlow = newRainGlow;
@@ -388,7 +389,7 @@ namespace JipperKeyViewer.KeyViewer
             }
             if (Settings.Data.EnableRainGlow)
             {
-                bool newGlowFollow = GUILayout.Toggle(Settings.Data.RainGlowFollowBody, I18n.Tr("rain_glow_follow"));
+                bool newGlowFollow = KeyViewerUiTheme.Switch(Settings.Data.RainGlowFollowBody, I18n.Tr("rain_glow_follow"));
                 if (newGlowFollow != Settings.Data.RainGlowFollowBody)
                 {
                     Settings.Data.RainGlowFollowBody = newGlowFollow;
@@ -421,7 +422,9 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
 
-            GUILayout.Label(I18n.Tr("rain_start_y") + ":");
+            EndRainSectionCard();
+            BeginRainSectionCard("rain_motion");
+            KeyViewerUiTheme.Label(I18n.Tr("rain_start_y") + ":");
             // Start-Y is read live at render time — sliders apply to existing drops directly. It
             // still persists through the debounced save like every other slider on this page: the
             // old save-on-next-write behaviour meant a crash right after adjusting reverted the
@@ -439,7 +442,7 @@ namespace JipperKeyViewer.KeyViewer
             }
 
             GUILayout.Space(5);
-            bool newRainFade = GUILayout.Toggle(Settings.Data.EnableRainFade, I18n.Tr("rain_fade"));
+            bool newRainFade = KeyViewerUiTheme.Switch(Settings.Data.EnableRainFade, I18n.Tr("rain_fade"));
             if (newRainFade != Settings.Data.EnableRainFade)
             {
                 Settings.Data.EnableRainFade = newRainFade;
@@ -464,7 +467,7 @@ namespace JipperKeyViewer.KeyViewer
                 Settings.Data.RainEntryFadePx = entryFade;
                 SaveSettingsFromGui();
             }
-            bool newGradient = GUILayout.Toggle(Settings.Data.EnableRainGradient, I18n.Tr("rain_gradient"));
+            bool newGradient = KeyViewerUiTheme.Switch(Settings.Data.EnableRainGradient, I18n.Tr("rain_gradient"));
             if (newGradient != Settings.Data.EnableRainGradient)
             {
                 Settings.Data.EnableRainGradient = newGradient;
@@ -480,8 +483,10 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
 
+            EndRainSectionCard();
+            BeginRainSectionCard("ghost_rain");
             GUILayout.Space(5);
-            bool newGhostRain = GUILayout.Toggle(Settings.Data.EnableGhostRain, I18n.Tr("ghost_rain"));
+            bool newGhostRain = KeyViewerUiTheme.Switch(Settings.Data.EnableGhostRain, I18n.Tr("ghost_rain"));
             if (newGhostRain != Settings.Data.EnableGhostRain)
             {
                 Settings.Data.EnableGhostRain = newGhostRain;
@@ -495,7 +500,7 @@ namespace JipperKeyViewer.KeyViewer
                 DrawRainRowEffectSection(true, false);
                 DrawRainRowEffectSection(true, true);
 
-                GUILayout.Label(I18n.Tr("ghost_rain") + " " + I18n.Tr("rain_start_y") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("ghost_rain") + " " + I18n.Tr("rain_start_y") + ":");
                 // Ghost start-Y offsets are read live at render time / 鬼雨起始 Y 渲染时实时读取
                 float newGY1 = FloatSliderField(I18n.Tr("rain_row1"), Settings.Data.GhostRainStartYRow1, -2000f, 1000f, "F0");
                 if (!Mathf.Approximately(newGY1, Settings.Data.GhostRainStartYRow1)) { Settings.Data.GhostRainStartYRow1 = newGY1; SaveSettingsFromGui(); }
@@ -507,7 +512,7 @@ namespace JipperKeyViewer.KeyViewer
                     if (!Mathf.Approximately(newGY3, Settings.Data.GhostRainStartYRow3)) { Settings.Data.GhostRainStartYRow3 = newGY3; SaveSettingsFromGui(); }
                 }
 
-                GUILayout.Label(I18n.Tr("ghost_rain_height") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("ghost_rain_height") + ":");
                 float newGH1 = FloatSliderField(I18n.Tr("rain_row1"), Settings.Data.GhostRainHeightRow1, 1f, 2000f);
                 if (!Mathf.Approximately(newGH1, Settings.Data.GhostRainHeightRow1)) { Settings.Data.GhostRainHeightRow1 = newGH1; SaveSettingsFromGui(); }
                 float newGH2 = FloatSliderField(I18n.Tr("rain_row2"), Settings.Data.GhostRainHeightRow2, 1f, 2000f);
@@ -518,7 +523,7 @@ namespace JipperKeyViewer.KeyViewer
                     if (!Mathf.Approximately(newGH3, Settings.Data.GhostRainHeightRow3)) { Settings.Data.GhostRainHeightRow3 = newGH3; SaveSettingsFromGui(); }
                 }
 
-                GUILayout.Label(I18n.Tr("ghost_rain_speed") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("ghost_rain_speed") + ":");
                 float newGS1 = FloatSliderField(I18n.Tr("rain_row1"), Settings.Data.GhostRainSpeedRow1, 50f, 2000f, "F0");
                 if (!Mathf.Approximately(newGS1, Settings.Data.GhostRainSpeedRow1)) { Settings.Data.GhostRainSpeedRow1 = newGS1; SaveSettingsFromGui(); }
                 float newGS2 = FloatSliderField(I18n.Tr("rain_row2"), Settings.Data.GhostRainSpeedRow2, 50f, 2000f, "F0");
@@ -529,7 +534,7 @@ namespace JipperKeyViewer.KeyViewer
                     if (!Mathf.Approximately(newGS3, Settings.Data.GhostRainSpeedRow3)) { Settings.Data.GhostRainSpeedRow3 = newGS3; SaveSettingsFromGui(); }
                 }
 
-                GUILayout.Label(I18n.Tr("ghost_rain_width") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("ghost_rain_width") + ":");
                 // Width labels used the row names ("Row 1/2/3") — a copy-paste from the start-Y
                 // block; they now use the width labels like the normal-rain block above.
                 // 宽度标签此前误用排名("第 N 排")——从起始 Y 区块复制而来;现与上方普通雨
@@ -560,12 +565,25 @@ namespace JipperKeyViewer.KeyViewer
                 }
             }
 
-            GUILayout.Space(8);
+            EndRainSectionCard();
+            BeginRainSectionCard("rain_shadows");
             // Normal rain row shadow / outline sections / 普通雨线行 阴影 / 描边 段
             DrawRainRowEffectSection(false, false);
             DrawRainRowEffectSection(false, true);
+            EndRainSectionCard();
+        }
 
-            GUILayout.Space(5);
+        private static void BeginRainSectionCard(string titleKey)
+        {
+            GUILayout.BeginVertical(GUILayout.ExpandWidth(true));
+            KeyViewerUiTheme.Label(I18n.Tr(titleKey), KeyViewerUiTheme.RowTitle);
+            GUILayout.Space(4f);
+        }
+
+        private static void EndRainSectionCard()
+        {
+            GUILayout.EndVertical();
+            GUILayout.Space(8f);
         }
     }
 }

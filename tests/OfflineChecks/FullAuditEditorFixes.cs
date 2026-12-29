@@ -25,7 +25,7 @@ internal static partial class Program
         var viewer = (KeyViewer)RuntimeHelpers.GetUninitializedObject(type);
         // Initialize the managed fields reached by the actual commands without constructing a Unity component.
         foreach (string name in new[] { "editorSelection", "editorHistory", "groupTotals", "customGroupPresses",
-                     "fmDragStart", "editorSelectionAtPress", "fmHitBuffer", "fmAlignLines", "fmResizeOrig",
+                     "fmDragStart", "fmHitBuffer", "fmAlignLines", "fmResizeOrig",
                      "fmSiblingW", "fmSiblingH", "statKeyBuffer" })
         {
             FieldInfo field = type.GetField(name, Hidden)!;

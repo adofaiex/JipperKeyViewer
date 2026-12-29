@@ -13,9 +13,34 @@ internal static partial class Program
     private static void FullAuditStorageFixes()
     {
         using var work = new StorageAuditWorkspace();
+        ImageClipRefusals(work.CreateCase("image-clips"));
         ExportResourceBoundaries(work.CreateCase("export"));
         LegacyPackageRecovery(work.CreateCase("legacy-package"));
         PanelMigrationInterruption(work.CreateCase("migration"));
+    }
+
+    private static void ImageClipRefusals(string work)
+    {
+        var loader = typeof(KeyViewer).Assembly.GetType("JipperKeyViewer.KeyViewer.Util.KvImageLoader", true)!;
+        var clips = (System.Collections.IDictionary)loader.GetField("clips", Hidden)!.GetValue(null)!;
+        var load = Method(loader, "LoadClip");
+        var prune = Method(loader, "PruneImageClips");
+        var folder = Directory.CreateDirectory(Path.Combine(work, "CustomImages"));
+        var path = Path.Combine(folder.FullName, "button.svg");
+        File.WriteAllText(path, "");
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Check(load.Invoke(null, new object[] { path }) == null && !clips.Contains(path),
+                "a file lock allows a retry without changing the image timestamp or length");
+        }
+        load.Invoke(null, new object[] { path });
+        Check(clips.Contains(path), "an empty clip is examined again after unlock and cached as invalid");
+        var nodes = new List<FmNode> { new() { NodeType = 3, KeyBind = "A", ImagePathRelease = "button.svg" } };
+        prune.Invoke(null, new object[] { nodes });
+        Check(clips.Contains(path), "a release-only animation retains its cache entry across an editor rebuild");
+        nodes.Clear();
+        prune.Invoke(null, new object[] { nodes });
+        Check(!clips.Contains(path), "deleting the last referencing key releases the cached refusal");
     }
 
     private sealed class StorageAuditWorkspace : IDisposable
@@ -73,6 +98,8 @@ internal static partial class Program
         string nested = Directory.CreateDirectory(Path.Combine(images, "art")).FullName;
         string fonts = Directory.CreateDirectory(Path.Combine(work, "CustomFont")).FullName;
         File.WriteAllText(Path.Combine(nested, "button.png"), "approved image bytes");
+        File.WriteAllText(Path.Combine(nested, "press.gif"), "press frames");
+        File.WriteAllText(Path.Combine(nested, "release.svg"), "release frames");
         File.WriteAllText(Path.Combine(fonts, "Example.otf"), "approved font bytes");
         File.WriteAllText(Path.Combine(work, "cwd-only.png"), "working-directory fixture");
         string archivePath = Path.Combine(work, "Packages", "Portable.jkv");
@@ -90,7 +117,8 @@ internal static partial class Program
         }
 
         var settings = new ProfileData { DataVersion = 6, FontName = "Custom: Example", OutlineImagePath = "missing.png" };
-        settings.CustomNodes.Add(new FmNode { Id = 1, ImagePath = "art/button.png", ImagePathPressed = "cwd-only.png" });
+        settings.CustomNodes.Add(new FmNode { Id = 1, NodeType = 3, ImagePath = "art/button.png", ImagePathPressed = "cwd-only.png",
+            ImagePathPress = "art/press.gif", ImagePathRelease = "art/release.svg" });
         string previousWorkingDirectory = Environment.CurrentDirectory;
         try
         {
@@ -104,12 +132,37 @@ internal static partial class Program
             JsonConvert.PopulateObject(ReadStorageAuditEntry(archive, "settings.json"), exported, serializer);
             exported.SyncArraysFromLists();
             FmNode node = exported.CustomNodes.Single();
+            Check(node.ImagePathPress == "press.gif" && node.ImagePathRelease == "release.svg"
+                && ReadStorageAuditEntry(archive, "assets/press.gif") == "press frames"
+                && ReadStorageAuditEntry(archive, "assets/release.svg") == "release frames",
+                "image key transitions survive the full export and profile reload");
             Check(node.ImagePath == "button.png" && ReadStorageAuditEntry(archive, "assets/button.png") == "approved image bytes"
                 && ReadStorageAuditEntry(archive, "fonts/Example.otf") == "approved font bytes",
                 "export bundles legitimate nested images and CustomFont files");
             Check(node.ImagePathPressed == "" && exported.OutlineImagePath == "" && archive.GetEntry("assets/cwd-only.png") == null,
                 "export omits missing references and ignores the runtime's working-directory fallback");
         }
+
+        string target = Directory.CreateDirectory(Path.Combine(work, "receiver")).FullName;
+        using (var prepared = (IDisposable)Method(type, "PreparePackageImport").Invoke(null,
+            new object[] { archivePath, target, CancellationToken.None })!)
+        {
+            var profile = (ProfileData)prepared.GetType().GetField("Data")!.GetValue(prepared)!;
+            var transaction = prepared.GetType().GetField("Transaction")!.GetValue(prepared)!;
+            transaction.GetType().GetMethod("CommitFiles")!.Invoke(transaction, null);
+            var image = profile.CustomNodes.Single();
+            Check(File.ReadAllText(Path.Combine(target, "CustomImages", image.ImagePathPress)) == "press frames"
+                && File.ReadAllText(Path.Combine(target, "CustomImages", image.ImagePathRelease)) == "release frames",
+                "package import installs both animation files at the paths used by the imported key");
+        }
+
+        var import = Method(type, "ImportStateImage").CreateDelegate<Func<string, string>>();
+        string other = Path.Combine(work, "press.gif");
+        File.WriteAllText(other, "different state");
+        Check(import(Path.Combine(nested, "press.gif")) == "press.gif" && import(other) == "press-2.gif"
+            && import(other) == "press-2.gif" && File.ReadAllText(Path.Combine(images, "press.gif")) == "press frames"
+            && File.ReadAllText(Path.Combine(images, "press-2.gif")) == "different state",
+            "image import keeps different same-name states separate and reuses identical copies on retry");
 
         var safePath = Method(type, "GetSafePackageTargetPath").CreateDelegate<Func<string, string, string>>();
         bool outsideRejected = false;
@@ -132,6 +185,8 @@ internal static partial class Program
         settings.FontName = "Custom: Linked";
         settings.CustomNodes.Single().ImagePath = "linked-art/button.png";
         settings.CustomNodes.Single().ImagePathPressed = "";
+        settings.CustomNodes.Single().ImagePathPress = "";
+        settings.CustomNodes.Single().ImagePathRelease = "";
         Export(settings);
         using (var archive = ZipFile.OpenRead(archivePath))
         {
