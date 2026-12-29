@@ -9,22 +9,33 @@ namespace JipperKeyViewer.KeyViewer
     {
         internal static readonly Color Canvas = new Color(0.063f, 0.066f, 0.078f, 1f);
         internal static readonly Color Window = new Color(0.055f, 0.058f, 0.069f, 0.985f);
-        internal static readonly Color Panel = new Color(0.086f, 0.090f, 0.105f, 1f);
-        internal static readonly Color Control = new Color(0.129f, 0.141f, 0.161f, 1f);
+        internal static readonly Color Panel = new Color(0.118f, 0.129f, 0.153f, 1f);
+        internal static readonly Color Control = new Color32(44, 49, 59, 255);
         internal static readonly Color Text = new Color(0.949f, 0.961f, 0.980f, 1f);
-        internal static readonly Color Muted = new Color(0.639f, 0.659f, 0.722f, 1f);
-        internal static readonly Color Accent = new Color(0.929f, 0.949f, 0.980f, 1f);
-        internal static readonly Color Selection = new Color(0.200f, 0.212f, 0.251f, 1f);
+        internal static readonly Color Muted = new Color32(176, 185, 202, 255);
+        internal static readonly Color Accent = new Color32(155, 212, 255, 255);
+        internal static readonly Color Selection = new Color32(51, 57, 66, 255);
+        internal static readonly Color SelectionHover = new Color32(61, 68, 77, 255);
+        internal static readonly Color SelectionAccent = new Color32(140, 165, 184, 255);
+        internal static readonly Color SelectionText = new Color32(204, 215, 225, 255);
+        internal static readonly Color PrimaryAction = new Color32(82, 101, 116, 255);
+        internal static readonly Color PrimaryActionHover = new Color32(92, 110, 124, 255);
+        internal static readonly Color PrimaryActionPressed = new Color32(70, 85, 98, 255);
         internal static readonly Color Danger = new Color(0.710f, 0.239f, 0.267f, 1f);
-        private static readonly Color Highlight = Accent;
+        private static readonly Color Highlight = SelectionAccent;
         internal const int WindowRadius = 18;
         private static readonly PanelShadow FloatingShadow = new PanelShadow(WindowRadius, 34, 9, 0.54f);
-        private static readonly PanelShadow BodyShadow = new PanelShadow(WindowRadius, 17, 5, 0.54f);
-        private static readonly PanelShadow SectionShadow = new PanelShadow(12, 5, 2, 0.48f);
+        private static readonly PanelShadow BodyShadow = new PanelShadow(WindowRadius, 12, 3, 0.28f);
+        private static readonly PanelShadow CanvasShadow = new PanelShadow(WindowRadius, 17, 5, 0.54f);
+        private static readonly PanelShadow SectionShadow = new PanelShadow(12, 7, 3, 0.34f);
 
         private static GUISkin cachedSkin;
         private static GUISkin sourceSkin;
         private static GUISkin themedSkin;
+        private static readonly Dictionary<GUIStyle, GUIStyle> headingShadows = new Dictionary<GUIStyle, GUIStyle>();
+        private static readonly Dictionary<GUIStyle, GUIStyle> textOnlyStyles = new Dictionary<GUIStyle, GUIStyle>();
+        private static readonly GUIContent shadowContent = new GUIContent();
+        private static readonly GUIContent scratchLabelContent = new GUIContent();
         private static Font cachedFont;
         private static GUIStyle profileStyle;
         private static GUIStyle pageTitleStyle;
@@ -39,6 +50,7 @@ namespace JipperKeyViewer.KeyViewer
         private static GUIStyle editorCanvasStyle;
         private static GUIStyle editorToolButtonStyle;
         private static GUIStyle contentCardStyle;
+        private static GUIStyle canvasCardStyle;
         private static GUIStyle sliderStyle;
         private static GUIStyle sliderThumbStyle;
         private static GUIStyle toggleLayoutStyle;
@@ -67,6 +79,7 @@ namespace JipperKeyViewer.KeyViewer
         private static Texture2D toggleOnHoverTexture;
         private static Texture2D fieldTexture;
         private static Texture2D fieldHoverTexture;
+        private static Texture2D fieldFocusedTexture;
         private static Texture2D editorPanelTexture;
         private static Texture2D editorCanvasTexture;
         private static Texture2D windowShadowTexture;
@@ -99,6 +112,121 @@ namespace JipperKeyViewer.KeyViewer
             get { EnsureStyles(); return settingsTitleStyle; }
         }
 
+        internal static void ShadowLabel(Rect rect, string text, GUIStyle style)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            GUIContent content = ScratchLabelContent(text);
+            DrawStyledContent(rect, content, style);
+        }
+
+        internal static void DrawTextShadow(Rect rect, GUIContent content, GUIStyle style,
+            bool hover = false, bool active = false, bool on = false)
+        {
+            if (Event.current.type != EventType.Repaint || content == null || string.IsNullOrEmpty(content.text)) return;
+            style ??= GUI.skin.label;
+            if (!headingShadows.TryGetValue(style, out GUIStyle shadow))
+            {
+                shadow = new GUIStyle(style);
+                Color shade = new Color(0f, 0f, 0f, 0.32f);
+                shadow.normal.background = shadow.hover.background = shadow.active.background = shadow.focused.background = null;
+                shadow.onNormal.background = shadow.onHover.background = shadow.onActive.background = shadow.onFocused.background = null;
+                shadow.normal.textColor = shadow.hover.textColor = shadow.active.textColor = shadow.focused.textColor = shade;
+                shadow.onNormal.textColor = shadow.onHover.textColor = shadow.onActive.textColor = shadow.onFocused.textColor = shade;
+                headingShadows.Add(style, shadow);
+            }
+            shadow.fontSize = style.fontSize;
+            shadow.fontStyle = style.fontStyle;
+            Rect offset = new Rect(rect.x + 1f, rect.y + 1f, rect.width, rect.height);
+            shadowContent.text = content.text;
+            shadowContent.image = null;
+            shadowContent.tooltip = null;
+            shadow.Draw(offset, shadowContent, hover, active, on, false);
+        }
+
+        internal static void DrawStyledContent(Rect rect, GUIContent content, GUIStyle style,
+            bool hover = false, bool active = false, bool on = false, bool focused = false)
+        {
+            if (Event.current.type != EventType.Repaint || content == null) return;
+            style ??= GUI.skin.label;
+            style.Draw(rect, GUIContent.none, hover, active, on, focused);
+            DrawTextShadow(rect, content, style, hover, active, on);
+            TextOnlyStyle(style).Draw(rect, content, hover, active, on, focused);
+        }
+
+        private static GUIStyle TextOnlyStyle(GUIStyle style)
+        {
+            if (!textOnlyStyles.TryGetValue(style, out GUIStyle textOnly))
+            {
+                textOnly = new GUIStyle(style);
+                textOnly.normal.background = textOnly.hover.background = textOnly.active.background = textOnly.focused.background = null;
+                textOnly.onNormal.background = textOnly.onHover.background = textOnly.onActive.background = textOnly.onFocused.background = null;
+                textOnlyStyles.Add(style, textOnly);
+            }
+            textOnly.fontSize = style.fontSize;
+            textOnly.fontStyle = style.fontStyle;
+            textOnly.normal.textColor = style.normal.textColor;
+            textOnly.hover.textColor = style.hover.textColor;
+            textOnly.active.textColor = style.active.textColor;
+            textOnly.focused.textColor = style.focused.textColor;
+            textOnly.onNormal.textColor = style.onNormal.textColor;
+            textOnly.onHover.textColor = style.onHover.textColor;
+            textOnly.onActive.textColor = style.onActive.textColor;
+            textOnly.onFocused.textColor = style.onFocused.textColor;
+            return textOnly;
+        }
+
+        internal static void Label(string text, params GUILayoutOption[] options)
+            => LabelLayout(text, GUI.skin.label, options);
+
+        internal static void Label(string text, GUIStyle style, params GUILayoutOption[] options)
+            => LabelLayout(text, style, options);
+
+        private static void LabelLayout(string text, GUIStyle style, GUILayoutOption[] options)
+        {
+            text ??= string.Empty;
+            style ??= GUI.skin.label;
+            GUIContent content = ScratchLabelContent(text);
+            Rect rect = GUILayoutUtility.GetRect(content, style, options);
+            DrawStyledContent(rect, content, style);
+            GUI.Label(rect, text, TextOnlyStyle(style));
+        }
+
+        internal static void Label(GUIContent content, params GUILayoutOption[] options)
+            => Label(content, GUI.skin.label, options);
+
+        internal static void Label(GUIContent content, GUIStyle style, params GUILayoutOption[] options)
+        {
+            content ??= GUIContent.none;
+            style ??= GUI.skin.label;
+            Rect rect = GUILayoutUtility.GetRect(content, style, options);
+            DrawStyledContent(rect, content, style);
+            GUI.Label(rect, content, TextOnlyStyle(style));
+        }
+
+        internal static void Label(Rect rect, string text, GUIStyle style = null)
+        {
+            text ??= string.Empty;
+            style ??= GUI.skin.label;
+            DrawStyledContent(rect, ScratchLabelContent(text), style);
+            GUI.Label(rect, text, TextOnlyStyle(style));
+        }
+
+        private static GUIContent ScratchLabelContent(string text)
+        {
+            scratchLabelContent.text = text ?? string.Empty;
+            scratchLabelContent.image = null;
+            scratchLabelContent.tooltip = null;
+            return scratchLabelContent;
+        }
+
+        internal static void Label(Rect rect, GUIContent content, GUIStyle style = null)
+        {
+            content ??= GUIContent.none;
+            style ??= GUI.skin.label;
+            DrawStyledContent(rect, content, style);
+            GUI.Label(rect, content, TextOnlyStyle(style));
+        }
+
         internal static GUIStyle NavTextStyle { get { EnsureStyles(); return navTextStyle; } }
         internal static GUIStyle NavSelectedTextStyle { get { EnsureStyles(); return navSelectedTextStyle; } }
 
@@ -125,6 +253,7 @@ namespace JipperKeyViewer.KeyViewer
         internal static GUIStyle EditorCanvasStyle { get { EnsureStyles(); return editorCanvasStyle; } }
         internal static GUIStyle EditorToolButtonStyle { get { EnsureStyles(); return editorToolButtonStyle; } }
         internal static GUIStyle ContentCardStyle { get { EnsureStyles(); return contentCardStyle; } }
+        internal static GUIStyle CanvasCardStyle { get { EnsureStyles(); return canvasCardStyle; } }
 
         internal static void DrawWindowShadow(Rect rect)
         {
@@ -201,18 +330,18 @@ namespace JipperKeyViewer.KeyViewer
                     toggleLabelStyle.fontSize = 10;
                     toggleLabelStyle.alignment = TextAnchor.MiddleCenter;
                     toggleLabelStyle.normal.textColor = Color.Lerp(Muted, Text, Mathf.Max(motion.On, motion.Hot));
-                    GUI.Label(text, label ?? string.Empty, toggleLabelStyle);
+                    Label(text, label ?? string.Empty, toggleLabelStyle);
                     float indicatorAlpha = Mathf.Max(motion.On, motion.Hot * 0.55f);
                     if (indicatorAlpha > 0.001f)
                         DrawTintedTexture(new Rect(row.x + 10f, row.yMax - 2f, Mathf.Max(0f, row.width - 20f), 2f),
-                            Texture2D.whiteTexture, new Color(Accent.r, Accent.g, Accent.b, indicatorAlpha));
+                            Texture2D.whiteTexture, new Color(SelectionAccent.r, SelectionAccent.g, SelectionAccent.b, indicatorAlpha));
                 }
                 else
                 {
                     DrawHighlight(row, motion.Hot);
                     toggleLabelStyle.alignment = TextAnchor.MiddleLeft;
                     toggleLabelStyle.normal.textColor = Text;
-                    GUI.Label(text, label ?? string.Empty, toggleLabelStyle);
+                    Label(text, label ?? string.Empty, toggleLabelStyle);
 
                     DrawSwitchTrack(track, motion);
                 }
@@ -374,15 +503,15 @@ namespace JipperKeyViewer.KeyViewer
                 Rect marker = AnimateMarker(previous, target);
                 segmentSelectionProgress[controlId] = marker;
                 marker.position += area.position;
-                DrawAccent(marker);
+                DrawSelectionAccent(marker);
             }
             return next;
         }
 
         private static void DrawSegmentFace(Rect cell, GUIContent content, Motion motion)
         {
-            if (motion.On < 1f) DrawButtonFace(cell, content, segmentIdleStyle, motion.Hot, false, 1f);
-            if (motion.On > 0f) DrawButtonFace(cell, content, segmentIdleStyle, 0f, true, motion.On);
+            if (motion.On < 1f) DrawButtonFace(cell, content, segmentIdleStyle, motion.Hot, false, motion.Down > 0f, 1f);
+            if (motion.On > 0f) DrawButtonFace(cell, content, segmentIdleStyle, motion.Hot, true, motion.Down > 0f, motion.On);
         }
 
         private const float SegmentHeight = 28f, SegmentGap = 4f;
@@ -456,11 +585,11 @@ namespace JipperKeyViewer.KeyViewer
             GUIStyle button = themedSkin.button;
             button.normal.background = buttonTexture ?? (buttonTexture = CreateRoundedTexture(32, 32, 9f, Control));
             button.hover.background = buttonHoverTexture ?? (buttonHoverTexture = CreateRoundedTexture(32, 32, 9f,
-                new Color(0.180f, 0.188f, 0.212f, 1f)));
+                new Color32(60, 69, 83, 255)));
             button.active.background = buttonActiveTexture ?? (buttonActiveTexture = CreateRoundedTexture(32, 32, 9f,
-                new Color(0.150f, 0.160f, 0.184f, 1f)));
+                new Color32(50, 60, 74, 255)));
             buttonSelectedTexture ??= CreateSelectionTexture(Selection, Highlight);
-            buttonSelectedHoverTexture ??= CreateSelectionTexture(new Color(0.23f, 0.24f, 0.28f, 1f), Highlight);
+            buttonSelectedHoverTexture ??= CreateSelectionTexture(SelectionHover, Highlight);
             button.focused.background = button.hover.background;
             button.normal.textColor = button.hover.textColor = button.active.textColor = Text;
             button.focused.textColor = Text;
@@ -478,8 +607,10 @@ namespace JipperKeyViewer.KeyViewer
                 new Color32(34, 37, 45, 255)));
             field.hover.background = fieldHoverTexture ?? (fieldHoverTexture = CreateRoundedTexture(32, 32, 6f,
                 new Color32(48, 51, 63, 255)));
-            field.focused.background = field.hover.background;
-            field.normal.textColor = field.hover.textColor = field.focused.textColor = Text;
+            field.focused.background = fieldFocusedTexture ?? (fieldFocusedTexture = CreateRoundedTexture(32, 32, 6f,
+                new Color32(36, 51, 68, 255), Accent));
+            field.active.background = field.focused.background;
+            field.normal.textColor = field.hover.textColor = field.active.textColor = field.focused.textColor = Text;
             field.padding = new RectOffset(9, 9, 5, 5);
             field.border = new RectOffset(7, 7, 7, 7);
             ConfigureScrollbars(themedSkin);
@@ -597,6 +728,8 @@ namespace JipperKeyViewer.KeyViewer
 
             cachedSkin = GUI.skin;
             cachedFont = GUI.skin.font;
+            headingShadows.Clear();
+            textOnlyStyles.Clear();
 
             if (editorPanelTexture == null)
                 editorPanelTexture = SectionShadow.CreateTexture("JKV UI section", Panel);
@@ -608,7 +741,7 @@ namespace JipperKeyViewer.KeyViewer
             if (segmentHoverTexture == null)
                 segmentHoverTexture = CreateRoundedTexture(64, 32, 8f, new Color(0.17f, 0.18f, 0.20f, 1f));
             if (segmentSelectedTexture == null)
-                segmentSelectedTexture = CreateRoundedTexture(64, 32, 8f, new Color(0.20f, 0.21f, 0.24f, 1f));
+                segmentSelectedTexture = CreateRoundedTexture(64, 32, 8f, Selection);
             if (switchTrackShape == null) switchTrackShape = CreateRoundedTexture(48, 24, 12f, Color.white);
             if (switchThumbShape == null) switchThumbShape = CreateRoundedTexture(16, 16, 8f, Color.white);
             if (sliderCircleShape == null) sliderCircleShape = CreateRoundedTexture(32, 32, 16f, Color.white);
@@ -730,6 +863,8 @@ namespace JipperKeyViewer.KeyViewer
             editorCanvasStyle.normal.background = editorCanvasTexture;
             editorCanvasStyle.hover.background = editorCanvasTexture;
             editorCanvasStyle.active.background = editorCanvasTexture;
+            SectionShadow.ApplyTo(editorPanelStyle, editorPanelTexture);
+            SectionShadow.ApplyTo(editorCanvasStyle, editorCanvasTexture);
 
             editorToolButtonStyle = new GUIStyle(GUI.skin.button)
             {
@@ -766,7 +901,7 @@ namespace JipperKeyViewer.KeyViewer
             sliderThumbStyle.focused.background = sliderThumbHover;
         }
 
-        private static Texture2D CreateRoundedTexture(int width, int height, float radius, Color color)
+        private static Texture2D CreateRoundedTexture(int width, int height, float radius, Color color, Color? outline = null)
         {
             var texture = new Texture2D(width, height, TextureFormat.RGBA32, false)
             {
@@ -783,7 +918,15 @@ namespace JipperKeyViewer.KeyViewer
                 float dy = Mathf.Max(Mathf.Max(radius - y - 0.5f, 0f), y + 0.5f - (height - radius));
                 float distance = Mathf.Sqrt(dx * dx + dy * dy);
                 float alpha = distance <= radius ? 1f : Mathf.Clamp01((radius + edge - distance) / edge);
-                pixels[y * width + x] = new Color(color.r, color.g, color.b, color.a * alpha);
+                Color pixel = color;
+                if (outline.HasValue)
+                {
+                    const float outlineWidth = 1.5f;
+                    float coverage = Mathf.Clamp01(distance - (radius - outlineWidth) + 0.5f);
+                    pixel = Color.Lerp(color, outline.Value, coverage);
+                }
+                pixel.a *= alpha;
+                pixels[y * width + x] = pixel;
             }
             texture.SetPixels32(pixels);
             texture.Apply(false, true);

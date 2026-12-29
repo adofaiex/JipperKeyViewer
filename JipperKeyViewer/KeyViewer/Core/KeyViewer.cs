@@ -2349,6 +2349,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private bool SwitchProfile(string newName)
         {
+            pendingClear = ClearAction.None;
             if (metadataLoadError != null) return false;
             if (newName == Settings.CurrentProfile && profileLoadError == null) return true;
             string oldName = Settings.CurrentProfile;

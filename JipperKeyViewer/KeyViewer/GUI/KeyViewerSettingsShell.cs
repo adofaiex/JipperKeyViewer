@@ -12,6 +12,7 @@ namespace JipperKeyViewer.KeyViewer
         private bool revealSelection;
         private bool followMenuReveal;
         private int requestedCategory = -1, requestedPage = -1;
+        private GUIStyle navigationSource, navigationLabel;
 
         // Settings and FreeMake share the same title, card and footer baselines.
         internal static Rect WorkspaceBounds(Vector2 size, bool floating)
@@ -29,7 +30,7 @@ namespace JipperKeyViewer.KeyViewer
             bool close;
             if (floating)
             {
-                GUI.Label(new Rect(24f, 10f, title.xMax - 24f, 28f), caption, KeyViewerUiTheme.Caption);
+                KeyViewerUiTheme.ShadowLabel(new Rect(24f, 10f, title.xMax - 24f, 28f), caption, KeyViewerUiTheme.Caption);
                 close = KeyViewerUiTheme.ButtonAt(new Rect(area.width - 48f, 8f, 36f, 32f), new GUIContent("×", I18n.Tr("settings_close")));
             }
             else
@@ -45,7 +46,7 @@ namespace JipperKeyViewer.KeyViewer
             var content = new GUIContent(name);
             var style = KeyViewerUiTheme.SettingsTitleStyle;
             if (title.width < 180f || style.CalcSize(content).x > title.width) style = KeyViewerUiTheme.SmallTitle;
-            GUI.Label(title, content, style);
+            KeyViewerUiTheme.ShadowLabel(title, name, style);
             return false;
         }
 
@@ -67,6 +68,10 @@ namespace JipperKeyViewer.KeyViewer
             Rect area = new Rect(Vector2.zero, settingsRect.size);
             Rect bounds = WorkspaceBounds(area.size, floating);
             float left = Mathf.Clamp(area.width * 0.32f - 60f, 180f, 440f);
+            Rect actions = new Rect(left, floating ? 6f : bounds.y - 52f,
+                (floating ? area.width - 56f : bounds.xMax) - left, 36f);
+            CancelClearConfirmationOutsidePointer(Event.current,
+                new Rect(actions.xMax - SettingsActionsWidth, actions.y + 1f, SettingsActionsWidth, actions.height - 2f));
             if (floating) HandleSettingsGesture(area, area.width - 56f - SettingsActionsWidth);
             var title = new Rect(bounds.x, bounds.y, left - bounds.x - 16f, 56f);
             if (DrawWorkspaceHeader(area, title, I18n.Tr("settings_title"), "Jipper Key Viewer")) return;
@@ -120,15 +125,15 @@ namespace JipperKeyViewer.KeyViewer
                     changeState = 0;
                 }
             }
-            DrawSettingsActions(new Rect(left, floating ? 6f : bounds.y - 52f,
-                (floating ? area.width - 56f : right.xMax) - left, 36f));
-            if (!floating) GUI.Label(WorkspaceFooter(right),
+            DrawSettingsActions(actions);
+            if (!floating) KeyViewerUiTheme.Label(WorkspaceFooter(right),
                 "Esc   ·   " + I18n.Tr("settings_back"), KeyViewerUiTheme.Caption);
             KeyViewerUiTheme.DrawTooltip(Event.current.mousePosition, area.size);
         }
 
         private void ResetSettingsPage()
         {
+            pendingClear = ClearAction.None;
             settingsEditingText = false;
             settingsContentScroll = Vector2.zero;
             revealSelection = true;
@@ -142,13 +147,53 @@ namespace JipperKeyViewer.KeyViewer
 
         private const float SettingsActionsWidth = 328f;
 
+        private enum ClearAction { None, Counts, Canvas }
+        private ClearAction pendingClear;
+
+        private void RequestClear(ClearAction action)
+        {
+            pendingClear = action;
+            GUI.FocusControl(null);
+            GUIUtility.keyboardControl = 0;
+            SelectedKey = -1;
+            changeState = 0;
+            CancelEditorNodeCapture();
+        }
+
+        // Put Cancel under the original pointer, so a double-click cannot confirm a reset.
+        private bool DrawClearConfirmation(Rect area, float cancelWidth, ClearAction action)
+        {
+            if (pendingClear != action) return false;
+            Rect cancel = new Rect(area.xMax - cancelWidth, area.y, cancelWidth, area.height);
+            Rect confirm = new Rect(area.x, area.y, area.width - cancelWidth - 8f, area.height);
+            string label = action == ClearAction.Counts ? I18n.Tr("confirm_reset_counts")
+                : string.Format(I18n.Tr("fm_confirm_wipe"), Settings.Data.CustomNodes.Count);
+            if (KeyViewerUiTheme.ButtonAt(confirm, label, KeyViewerUiTheme.DangerButton))
+            {
+                pendingClear = ClearAction.None;
+                if (action == ClearAction.Counts) ExecuteCountReset();
+                else EditorWipeCanvas();
+            }
+            if (KeyViewerUiTheme.ButtonAt(cancel, I18n.Tr("pkg_cancel"))) pendingClear = ClearAction.None;
+            return true;
+        }
+
+        private void CancelClearConfirmationOutsidePointer(Event e, Rect confirmationArea)
+        {
+            if (pendingClear != ClearAction.None && e.rawType == EventType.MouseDown
+                && !confirmationArea.Contains(e.mousePosition))
+                pendingClear = ClearAction.None;
+        }
+
         private void DrawSettingsActions(Rect area)
         {
             float start = area.xMax - SettingsActionsWidth;
-            GUI.Label(new Rect(area.x, area.y, start - area.x - 12f, area.height),
+            KeyViewerUiTheme.Label(new Rect(area.x, area.y, start - area.x - 12f, area.height),
                 Settings.CurrentProfile ?? string.Empty, KeyViewerUiTheme.Caption);
+            if (DrawClearConfirmation(new Rect(start, area.y + 1f, SettingsActionsWidth, area.height - 2f),
+                158f, ClearAction.Counts)) return;
             Rect toggle = new Rect(start, area.y, 170f, area.height);
-            GUI.Label(new Rect(start, area.y, toggle.width - 62f, area.height),
+            KeyViewerUiTheme.Label(new Rect(start, area.y, toggle.width - 62f, area.height),
                 I18n.Tr("key_display"), KeyViewerUiTheme.Caption);
             bool enabled = KeyViewerUiTheme.SwitchAt(toggle, Settings.Data.Enabled);
             if (enabled != Settings.Data.Enabled)
@@ -157,7 +202,8 @@ namespace JipperKeyViewer.KeyViewer
                 SaveSettingsFromGui();
             }
             Rect reset = new Rect(toggle.xMax, area.y + 1f, area.xMax - toggle.xMax, area.height - 2f);
-            if (KeyViewerUiTheme.ButtonAt(reset, I18n.Tr("reset_counts"), KeyViewerUiTheme.DangerButton)) ExecuteCountReset();
+            if (KeyViewerUiTheme.ButtonAt(reset, I18n.Tr("reset_counts"), KeyViewerUiTheme.DangerButton))
+                RequestClear(ClearAction.Counts);
         }
 
         private void DrawSettingsNavigationRail(Rect rail)
@@ -168,7 +214,7 @@ namespace JipperKeyViewer.KeyViewer
                 settingsNavigationProgress[settingsGuiTab] = 1f;
                 settingsNavigationInitialized = revealSelection = true;
             }
-            if (!floating) GUI.Label(new Rect(rail.x + 2f, rail.y + 56f, rail.width, 24f), "Jipper Key Viewer", KeyViewerUiTheme.Caption);
+            if (!floating) KeyViewerUiTheme.ShadowLabel(new Rect(rail.x + 2f, rail.y + 56f, rail.width, 24f), "Jipper Key Viewer", KeyViewerUiTheme.Caption);
             rail.yMin += floating ? 64f : 96f;
             float width = rail.width - 18f;
             float total = 0f, selectedTop = 0f, selectedBottom = 0f;
@@ -195,7 +241,8 @@ namespace JipperKeyViewer.KeyViewer
                 revealSelection = !horizontalTabs && settingsNavigationExpanded[settingsGuiTab]
                     && settingsNavigationProgress[settingsGuiTab] < 1f;
             }
-            settingsNavScroll.y = Mathf.Clamp(settingsNavScroll.y, 0f, Mathf.Max(0, total - rail.height));
+            float maxScroll = Mathf.Max(0f, total - rail.height);
+            settingsNavScroll.y = Mathf.Clamp(settingsNavScroll.y, 0f, maxScroll);
             settingsNavScroll = GUI.BeginScrollView(rail, settingsNavScroll, new Rect(0, 0, width, total), false, false,
                 GUIStyle.none, GUI.skin.verticalScrollbar);
             float y = 0f;
@@ -207,6 +254,8 @@ namespace JipperKeyViewer.KeyViewer
                     DrawNavigationRow(i, sub, width, ref y);
             }
             GUI.EndScrollView();
+            KeyViewerUiTheme.ScrollEdgeFade(new Rect(rail.x, rail.y, width, rail.height),
+                28f, settingsNavScroll.y > 0.5f, settingsNavScroll.y < maxScroll - 0.5f);
         }
 
         private float MenuReveal(int tab, int sub)
@@ -222,16 +271,35 @@ namespace JipperKeyViewer.KeyViewer
             float reveal = MenuReveal(tab, sub);
             if (reveal <= 0f) return 0f;
             bool root = sub < 0;
-            var style = root ? KeyViewerUiTheme.NavSelectedTextStyle : KeyViewerUiTheme.SubNavSelectedStyle;
+            var style = NavigationLabelStyle(root, true, width);
             string label = root ? cachedSettingsNavLabels[tab] : cachedSettingsAllSubNavLabels[tab][sub];
-            float textHeight = style.CalcHeight(new GUIContent(label), width - NavigationInset(root, width) - 2f);
+            float textHeight = style.CalcHeight(new GUIContent(label), Mathf.Max(1f, width - NavigationInset(root, width) - NavigationEndInset(root)));
             return Mathf.Max(root ? 42f : 34f, textHeight + 8f) * reveal;
         }
 
         private float NavigationInset(bool root, float width)
         {
-            if (!root) return 30f;
-            return horizontalTabs || width < 140f ? 28f : 48f;
+            if (!root) return width < 140f ? 24f : 40f;
+            return width < 140f ? 30f : 40f;
+        }
+
+        private float NavigationEndInset(bool root) => root && !horizontalTabs ? 22f : 6f;
+
+        internal static int NavigationFontSize(bool root, float width)
+            => width < 120f ? 11 : width < 140f ? (root ? 14 : 12) : root ? 18 : 15;
+
+        private GUIStyle NavigationLabelStyle(bool root, bool selected, float width)
+        {
+            var source = KeyViewerUiTheme.NavTextStyle;
+            if (!ReferenceEquals(source, navigationSource))
+            {
+                navigationSource = source;
+                navigationLabel = new GUIStyle(source);
+            }
+            navigationLabel.fontSize = NavigationFontSize(root, width);
+            navigationLabel.fontStyle = selected ? FontStyle.Bold : FontStyle.Normal;
+            navigationLabel.normal.textColor = selected ? (root ? KeyViewerUiTheme.Text : KeyViewerUiTheme.SelectionAccent) : KeyViewerUiTheme.Muted;
+            return navigationLabel;
         }
 
         private void DrawNavigationRow(int tab, int sub, float width, ref float y)
@@ -245,17 +313,18 @@ namespace JipperKeyViewer.KeyViewer
             float reveal = MenuReveal(tab, sub);
             bool interactive = root || (reveal > KeyViewerUiTheme.InputRevealThreshold && tab == settingsGuiTab);
             bool hover = interactive && rect.Contains(Event.current.mousePosition);
-            var style = root ? (active ? KeyViewerUiTheme.NavSelectedTextStyle : KeyViewerUiTheme.NavTextStyle)
-                : (active ? KeyViewerUiTheme.SubNavSelectedStyle : KeyViewerUiTheme.SubNavStyle);
+            var style = NavigationLabelStyle(root, active, width);
             Color before = GUI.color;
             GUI.color *= new Color(1f, 1f, 1f, reveal);
             KeyViewerUiTheme.DrawNavFeedback(tab, sub, rect, hover, active);
             if (root)
             {
-                if (!horizontalTabs) KeyViewerUiTheme.DrawChevron(new Vector2(14f, rect.center.y),
+                bool narrow = width < 140f;
+                if (!horizontalTabs) KeyViewerUiTheme.DrawChevron(new Vector2(width - 12f, rect.center.y),
                     Mathf.SmoothStep(0f, 1f, settingsNavigationProgress[tab]));
-                if (horizontalTabs || width >= 140f)
-                    KeyViewerUiTheme.DrawMenuIcon(tab, new Rect(horizontalTabs ? 6f : 23f, rect.center.y - 10f, 20f, 20f), active || hover);
+                float size = narrow ? 14f : 20f;
+                float iconX = narrow ? 10f : 12f;
+                KeyViewerUiTheme.DrawMenuIcon(tab, new Rect(iconX, rect.center.y - size * 0.5f, size, size), active || hover);
             }
             if (active && Event.current.type == EventType.Repaint)
             {
@@ -263,10 +332,10 @@ namespace JipperKeyViewer.KeyViewer
                 float target = rect.center.y - 8f;
                 float dt = Mathf.Min(Time.unscaledDeltaTime, 0.05f);
                 marker = marker < 0 ? target : Mathf.Lerp(marker, target, 1f - Mathf.Exp(-18f * dt));
-                KeyViewerUiTheme.DrawAccent(new Rect(root ? 2f : 18f, marker, 2f, 16f));
+                KeyViewerUiTheme.DrawSelectionAccent(new Rect(root ? 2f : width < 140f ? 8f : 18f, marker, 2f, 16f));
             }
             float inset = NavigationInset(root, width);
-            GUI.Label(new Rect(inset, rect.y + 8f * (1f - reveal), width - inset - 2f, height),
+            KeyViewerUiTheme.ShadowLabel(new Rect(inset, rect.y + 8f * (1f - reveal), Mathf.Max(1f, width - inset - NavigationEndInset(root)), height),
                 root ? cachedSettingsNavLabels[tab] : cachedSettingsAllSubNavLabels[tab][sub], style);
             GUI.color = before;
             if (GUI.Button(rect, GUIContent.none, GUIStyle.none) && interactive)
@@ -280,7 +349,7 @@ namespace JipperKeyViewer.KeyViewer
         {
             if (!horizontalTabs)
             {
-                GUI.Label(new Rect(area.x, area.y + slide, area.width, 40f), cachedSettingsSubNavLabels[settingsGuiSubTab], KeyViewerUiTheme.PageTitleStyle);
+                KeyViewerUiTheme.ShadowLabel(new Rect(area.x, area.y + slide, area.width, 40f), cachedSettingsSubNavLabels[settingsGuiSubTab], KeyViewerUiTheme.PageTitleStyle);
                 return area.y + 48f;
             }
             float x = area.x, y = area.y;
@@ -297,7 +366,7 @@ namespace JipperKeyViewer.KeyViewer
                 {
                     var target = new Rect(tab.x + 8f, tab.yMax - 3f, width - 16f, 2f);
                     tabMarker = KeyViewerUiTheme.AnimateMarker(tabMarker, target);
-                    KeyViewerUiTheme.DrawAccent(tabMarker);
+                    KeyViewerUiTheme.DrawSelectionAccent(tabMarker);
                 }
                 x += width;
             }
@@ -307,7 +376,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawEditorLink(string key)
         {
             GUILayout.BeginVertical(KeyViewerUiTheme.Row);
-            GUILayout.Label(I18n.Tr(key), KeyViewerUiTheme.Description, GUILayout.MinHeight(32f));
+            KeyViewerUiTheme.Label(I18n.Tr(key), KeyViewerUiTheme.Description, GUILayout.MinHeight(32f));
             if (KeyViewerUiTheme.Button(I18n.Tr("fm_open_editor"), KeyViewerUiTheme.PrimaryButton, GUILayout.Height(38f)))
                 OpenFreeMakeEditor();
             GUILayout.EndVertical();

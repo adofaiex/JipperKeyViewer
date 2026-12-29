@@ -29,7 +29,7 @@ internal static partial class Program
                 == new Vector2(8f, 6f),
             "node movement includes pointer travel accumulated before the drag threshold");
         Check(resolveDragDelta(new Vector2(0f, 0f), new Vector2(5f, 0f), 0f)
-                == new Vector2(100f, 0f),
+                == new Vector2(500f, 0f),
             "node movement delta remains finite at the minimum supported zoom");
 
         MethodInfo handleSizeMethod = Method(viewer, "EditorResizeHandleSize");

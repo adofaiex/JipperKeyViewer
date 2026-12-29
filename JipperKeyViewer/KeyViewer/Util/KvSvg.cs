@@ -53,6 +53,41 @@ namespace JipperKeyViewer.KeyViewer.Util
             return Mathf.Clamp(Mathf.RoundToInt(n), 1, 4096);
         }
 
+        internal static (int Duration, int LoopStart) TimelineBounds(KvSvgAnimation[] tracks)
+        {
+            // After all finite tracks finish and all indefinite tracks start, only
+            // the indefinite tracks change. Frozen finite tracks stay in the scene.
+            int prefix = 0;
+            foreach (var track in tracks)
+                prefix = Math.Max(prefix, track.Indefinite ? track.Start : track.End);
+
+            int period = 1;
+            bool repeats = false;
+            foreach (var track in tracks)
+            {
+                if (!track.Indefinite) continue;
+                repeats = true;
+                long common = (long)(period / GreatestCommonDivisor(period, track.Period)) * track.Period;
+                if (common > int.MaxValue - prefix)
+                    throw new InvalidDataException("SVG animation's combined period exceeds the timeline limit");
+                period = (int)common;
+            }
+
+            if (!repeats) return (prefix == 0 ? 100 : prefix, 0);
+            return (prefix + period, prefix);
+        }
+
+        private static int GreatestCommonDivisor(int a, int b)
+        {
+            while (b != 0)
+            {
+                int remainder = a % b;
+                a = b;
+                b = remainder;
+            }
+            return a;
+        }
+
         internal static KvImageClip Decode(Stream stream, long available)
         {
             var xml = new XmlDocument { XmlResolver = null };
@@ -74,7 +109,6 @@ namespace JipperKeyViewer.KeyViewer.Util
             if (root?.LocalName != "svg") throw new InvalidDataException("Expected an SVG document");
             var tracks = new List<KvSvgAnimation>();
             var tags = new List<XmlElement>();
-            int duration = 0;
             foreach (XmlElement tag in xml.GetElementsByTagName("*"))
             {
                 if (tag.LocalName is "image" or "use" or "script" or "foreignObject" or "pattern" or "filter" or "mask" or "clipPath"
@@ -85,28 +119,26 @@ namespace JipperKeyViewer.KeyViewer.Util
                 if (tag.LocalName is "animate" or "animateTransform")
                 {
                     if (tracks.Count >= 32) throw new InvalidDataException("Too many SVG animation tracks");
-                    var track = new KvSvgAnimation(tag);
-                    duration = Math.Max(duration, track.End);
-                    tracks.Add(track);
+                    tracks.Add(new KvSvgAnimation(tag));
                     tags.Add(tag);
                 }
             }
             foreach (XmlElement tag in tags) tag.ParentNode.RemoveChild(tag);
             var timeline = tracks.OrderBy(track => track.Start).ToArray();
+            var (duration, loopStart) = TimelineBounds(timeline);
             string[] box = root.GetAttribute("viewBox").Split(new[] { ' ', ',', (char)9, (char)13, (char)10 }, StringSplitOptions.RemoveEmptyEntries);
             int w = Dimension(root.GetAttribute("width"), box.Length == 4 ? KvSvgAnimation.Number(box[2]) : 128f);
             int h = Dimension(root.GetAttribute("height"), box.Length == 4 ? KvSvgAnimation.Number(box[3]) : 128f);
             root.SetAttribute("width", w.ToString(CultureInfo.InvariantCulture));
             root.SetAttribute("height", h.ToString(CultureInfo.InvariantCulture));
-            int count = duration == 0 ? 1 : Math.Min(duration, Mathf.Clamp(Mathf.CeilToInt(duration * .03f), 2, 120));
-            // Fit a full cycle in the per-clip budget, reducing resolution for long animations.
+            var framePlan = new KvSvgFramePlan(timeline, duration, loopStart);
+            int count = framePlan.SampleTimes.Length;
+            // Fit the compact timeline in the per-clip texture budget.
             int maxSide = Math.Min(512, (int)Math.Sqrt(KvImageClip.MaxBytes / (4 * count)));
             float scale = Mathf.Clamp(Math.Max(w, h), 128, maxSide) / (float)Math.Max(w, h);
             int width = Math.Max(1, Mathf.RoundToInt(w * scale));
             int height = Math.Max(1, Mathf.RoundToInt(h * scale));
-            if (duration == 0) duration = 100;
-            var ends = new int[count];
-            var clip = new KvImageClip(ends, width, height, available);
+            var clip = new KvImageClip(framePlan, width, height, available);
             var mesh = new Mesh();
             Material material = null;
             RenderTexture surface = null;
@@ -117,8 +149,7 @@ namespace JipperKeyViewer.KeyViewer.Util
                 surface = RenderTexture.GetTemporary(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default, 4);
                 for (int i = 0; i < count; i++)
                 {
-                    ends[i] = (int)((i + 1L) * duration / count);
-                    KvSvgAnimation.ApplyFrame(timeline, i == 0 ? 0 : ends[i - 1]);
+                    KvSvgAnimation.ApplyFrame(timeline, framePlan.SampleTimes[i]);
                     VectorApi.Build(mesh, root.OuterXml, w, h);
                     RenderTexture.active = surface;
                     GL.Clear(true, true, Color.clear);

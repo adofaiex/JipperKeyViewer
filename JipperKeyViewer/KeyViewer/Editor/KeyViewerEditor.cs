@@ -41,6 +41,7 @@ namespace JipperKeyViewer.KeyViewer
         private bool editorNeedsCentre = true;
         private Vector2 fmLayerScroll;
         private Vector2 fmScroll = Vector2.zero; // pan offset in screen px / 平移偏移（屏幕像素）
+        private const float MinEditorZoom = 0.01f;
         private float fmZoom = 1f;
         private bool fmHasKeyFocus;
         private bool fmEditingText;
@@ -160,6 +161,8 @@ namespace JipperKeyViewer.KeyViewer
         internal void OpenFreeMakeEditor()
         {
             if (editorOpen) return;
+            pendingClear = ClearAction.None;
+            fmSectionMenuOpen = false;
             SelectedKey = -1;
             changeState = 0;
             EndSettingsGesture();
@@ -180,6 +183,8 @@ namespace JipperKeyViewer.KeyViewer
 
         private void CloseFreeMakeEditor()
         {
+            pendingClear = ClearAction.None;
+            fmSectionMenuOpen = false;
             FinishEditorCanvasPointer();
             EndSettingsGesture();
             editorOpen = false;
@@ -249,9 +254,9 @@ namespace JipperKeyViewer.KeyViewer
                 GUI.enabled = enabled;
                 GUILayout.EndHorizontal();
                 GUILayout.BeginHorizontal();
-                GUILayout.Label(I18n.Tr("fm_array_count"), GUILayout.Width(40f));
+                KeyViewerUiTheme.Label(I18n.Tr("fm_array_count"), GUILayout.Width(40f));
                 fmArrayCountText = TextInputField("fme_arr_n", fmArrayCountText, GUILayout.Width(34f));
-                GUILayout.Label(I18n.Tr("fm_array_spacing"), GUILayout.Width(40f));
+                KeyViewerUiTheme.Label(I18n.Tr("fm_array_spacing"), GUILayout.Width(40f));
                 fmArraySpacingText = TextInputField("fme_arr_s", fmArraySpacingText, GUILayout.Width(44f));
                 float arrayGap = 0f;
                 bool arrayOk = int.TryParse(fmArrayCountText.Trim(), out int arrayN) && arrayN >= 1 && arrayN <= 200
@@ -1166,6 +1171,11 @@ namespace JipperKeyViewer.KeyViewer
         /// 首次编辑仍可撤销。</summary>
         internal void ResetEditorHistoryForProfileSwitch()
         {
+            pendingClear = ClearAction.None;
+            fmSectionMenuOpen = false;
+            fmRequestedSection = fmJumpedSection = null;
+            fmRevealLayerId = -1;
+            fmInspectorSections?.Clear();
             imagePreviews?.Clear();
             editorHistory.Clear();
             editorBaselineSeeded = false;
@@ -1546,7 +1556,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private Vector2 EditorCanvasOf(Rect rect, Vector2 screen)
         {
-            return (screen - EditorOrigin(rect)) / Mathf.Max(0.05f, fmZoom);
+            return (screen - EditorOrigin(rect)) / Mathf.Max(MinEditorZoom, fmZoom);
         }
 
         private Vector2 EditorScreenOf(Rect rect, Vector2 canvasPos)
@@ -1557,7 +1567,7 @@ namespace JipperKeyViewer.KeyViewer
         private void EditorZoomAt(Rect rect, Vector2 screen, float step)
         {
             float from = fmZoom;
-            float to = Mathf.Clamp(from + step, 0.2f, 3f);
+            float to = Mathf.Clamp(from + step, MinEditorZoom, 3f);
             if (Mathf.Approximately(from, to)) return;
             Vector2 anchor = EditorCanvasOf(rect, screen);
             fmZoom = to;
@@ -1577,11 +1587,25 @@ namespace JipperKeyViewer.KeyViewer
 
         private void CentreEditorView(Rect rect)
         {
-            float zoom = Mathf.Clamp(Mathf.Min(
-                rect.width / (CanvasWidth + 80f),
-                rect.height / (1080f + 80f)), 0.2f, 1.5f);
+            float zoom = EditorFitZoom(rect.size, new Vector2(CanvasWidth, 1080f));
             fmZoom = zoom;
             fmScroll = -new Vector2(CanvasWidth * 0.5f, 540f) * zoom;
+        }
+
+        internal static float EditorFitZoom(Vector2 viewport, Vector2 extent)
+            => Mathf.Clamp(Mathf.Min(Mathf.Max(1f, viewport.x - 32f) / Mathf.Max(1f, extent.x),
+                Mathf.Max(1f, viewport.y - 32f) / Mathf.Max(1f, extent.y)), MinEditorZoom, 1.5f);
+
+        private void FocusEditorSelection()
+        {
+            if (editorSelection.Count == 0 || fmLastCanvasRect.width <= 1f) return;
+            FinishEditorCanvasPointer();
+            Rect bounds = EditorSelectionBounds();
+            fmZoom = EditorFitZoom(fmLastCanvasRect.size, bounds.size);
+            fmScroll = -bounds.center * fmZoom;
+            GUI.FocusControl(null);
+            GUIUtility.keyboardControl = 0;
+            fmHasKeyFocus = true;
         }
 
         private void HandleEditorCanvas(Rect rect, Event e)
@@ -1604,15 +1628,16 @@ namespace JipperKeyViewer.KeyViewer
 
             if (e.type == EventType.Repaint)
             {
-                // Clip drawing only. Picking and pointer capture stay in window coordinates.
-                GUI.BeginGroup(rect);
+                // BeginGroup allocates a control ID. A repaint-only ID would change the
+                // following inspector fields' IDs and hide their focus from the hotkey guard.
+                GUI.BeginClip(rect);
                 try
                 {
                     Rect surface = new Rect(Vector2.zero, rect.size);
                     DrawEditorCanvas(surface);
                     DrawEditorMinimap(surface);
                 }
-                finally { GUI.EndGroup(); }
+                finally { GUI.EndClip(); }
             }
 
             if (fmCanvasPointer != FmCanvasPointer.None)
@@ -1803,6 +1828,7 @@ namespace JipperKeyViewer.KeyViewer
         private void OnApplicationFocus(bool focused)
         {
             if (focused) return;
+            pendingClear = ClearAction.None;
             settingsEscapeHeld = false;
             fmEditingText = false;
             EndSettingsGesture();
@@ -1869,7 +1895,7 @@ namespace JipperKeyViewer.KeyViewer
         }
 
         internal static Vector2 EditorDragDelta(Vector2 press, Vector2 current, float zoom)
-            => (current - press) / Mathf.Max(0.05f, zoom);
+            => (current - press) / Mathf.Max(MinEditorZoom, zoom);
 
         private static bool EditorKeyEndsPointerGesture(Event e)
             => EditorKeyEndsPointerGesture(e.keyCode);
@@ -2345,14 +2371,14 @@ namespace JipperKeyViewer.KeyViewer
 
         private void DrawEditorGroupManager()
         {
-            if (KeyViewerUiTheme.Disclosure(I18n.Tr("fm_groups"), fmGroupsExpanded,
-                KeyViewerUiTheme.DisclosureTitle, GUILayout.Height(38f), GUILayout.ExpandWidth(true)))
+            if (KeyViewerUiTheme.QuietDisclosure(I18n.Tr("fm_groups"), fmGroupsExpanded,
+                GUILayout.Height(34f), GUILayout.ExpandWidth(true)))
                 fmGroupsExpanded = !fmGroupsExpanded;
             using var groupBody = new KeyViewerUiTheme.FoldoutBody(nameof(fmGroupsExpanded), fmGroupsExpanded);
             if (!groupBody.Visible) return;
             List<FmLayerGroup> groups = Settings.Data.LayerGroups;
             if (groups == null) return;
-            if (groups.Count > 0) GUILayout.Label(I18n.Tr("fm_groups_hint"), KeyViewerUiTheme.Description);
+            if (groups.Count > 0) KeyViewerUiTheme.Label(I18n.Tr("fm_groups_hint"), KeyViewerUiTheme.Description);
             for (int i = 0; i < groups.Count; i++)
             {
                 FmLayerGroup g = groups[i];
@@ -2515,7 +2541,7 @@ namespace JipperKeyViewer.KeyViewer
         {
             corrX = 0f;
             corrY = 0f;
-            float snapLimit = 5f / Mathf.Max(0.05f, fmZoom);
+            float snapLimit = 5f / Mathf.Max(MinEditorZoom, fmZoom);
             List<FmNode> refs = fmSnapRefs;
             refs.Clear();
             foreach (FmNode node in Settings.Data.CustomNodes)
@@ -2717,6 +2743,7 @@ namespace JipperKeyViewer.KeyViewer
 
         private void EditorApplyCanvasSelection(FmNode target, bool doubleClick, bool ctrl)
         {
+            if (target != null) fmRevealLayerId = target.Id;
             // Clicking empty canvas deselects (unless Ctrl is held) — the old early-return made
             // it impossible to clear the selection by clicking away. /
             // 点击空白处取消选中（按住 Ctrl 除外）——旧的提前返回导致无法通过点空白取消选中。
@@ -2951,7 +2978,7 @@ namespace JipperKeyViewer.KeyViewer
                 Color gradientBottom = node.UseBackgroundGradient ? NodeColor(node.BackgroundGradientBottom, bg) : bg;
                 Color outlineGradientTop = node.UseOutlineGradient ? NodeColor(node.OutlineGradientTop, ol) : ol;
                 Color outlineGradientBottom = node.UseOutlineGradient ? NodeColor(node.OutlineGradientBottom, ol) : ol;
-                // The enclosing canvas group clips the original node and its texture together.
+                // The canvas clip preserves the original node and texture coordinates.
                 float border = node.BorderThickness > 0f ? node.BorderThickness * fmZoom : 1.5f;
                 float radius = node.CornerRadius * fmZoom;
                 DrawEditorBox(sr, gradientTop, gradientBottom, dim, radius, 0f);
@@ -3263,11 +3290,15 @@ namespace JipperKeyViewer.KeyViewer
             return n.RainSprites[index] ??= new RainSpriteConfig();
         }
 
-        private static void BeginEditorCard(string titleKey)
+        private void BeginEditorCard(string titleKey)
         {
             GUILayout.BeginVertical(KeyViewerUiTheme.Row);
             if (titleKey != null)
-                GUILayout.Label(I18n.Tr(titleKey), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(32f));
+            {
+                KeyViewerUiTheme.Label(I18n.Tr(titleKey), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(32f));
+                if (Event.current.type == EventType.Repaint)
+                    fmInspectorSections.Add((titleKey, Mathf.Max(0f, GUILayoutUtility.GetLastRect().y - KeyViewerUiTheme.Row.padding.top)));
+            }
         }
 
         private void DrawEditorProperties()
@@ -3276,7 +3307,7 @@ namespace JipperKeyViewer.KeyViewer
             {
                 CancelEditorNodeCapture();
                 BeginEditorCard(null);
-                GUILayout.Label(I18n.Tr("fm_no_selection_hint"), KeyViewerUiTheme.Description);
+                KeyViewerUiTheme.Label(I18n.Tr("fm_no_selection_hint"), KeyViewerUiTheme.Description);
                 GUILayout.EndVertical();
                 return;
             }
@@ -3286,6 +3317,8 @@ namespace JipperKeyViewer.KeyViewer
             if (fmActiveNode == null || !editorSelection.Contains(fmActiveNode)) fmActiveNode = editorSelection[0];
             FmNode first = fmActiveNode;
             bool single = editorSelection.Count == 1;
+            if (Event.current.type == EventType.Repaint)
+                fmInspectorSections.Add((single ? "fm_node_type" : "fm_selected_count", 0f));
 
             // The capture rows below are the ONLY UI that consumes an armed capture's KeyDown, and
             // they are drawn only for the single active node. Every selection change that makes
@@ -3311,15 +3344,18 @@ namespace JipperKeyViewer.KeyViewer
 
             BeginEditorCard(null);
             if (!single)
-                GUILayout.Label(string.Format(I18n.Tr("fm_shown_node"), EditorNodeDisplayName(first)), KeyViewerUiTheme.Description);
+                KeyViewerUiTheme.Label(string.Format(I18n.Tr("fm_shown_node"), EditorNodeDisplayName(first)), KeyViewerUiTheme.Description);
 
             if (single)
             {
                 DrawEditorNodeTypeCombo(first);
-                GUILayout.Space(6f);
+                KeyViewerUiTheme.SectionRule(10f, 8f);
                 DrawEditorKeyBindCapture(first);
                 if (first.NodeType == 0 || first.NodeType == 3)
+                {
+                    KeyViewerUiTheme.SectionRule(8f, 6f);
                     DrawEditorGhostBindCapture(first);
+                }
             }
             GUILayout.EndVertical();
 
@@ -3375,7 +3411,7 @@ namespace JipperKeyViewer.KeyViewer
                     EditorPropertyChanged();
                 }, "fm_help_border_thickness");
                 GUILayout.Space(6f);
-                GUILayout.Label(I18n.Tr("fm_rotation"), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(30f));
+                KeyViewerUiTheme.Label(I18n.Tr("fm_rotation"), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(30f));
                 DrawEditorFloatField("X", "fme_rot_x_" + first.Id, n => n.RotationX, v =>
                 {
                     foreach (FmNode n in editorSelection) n.RotationX = Mathf.Clamp(v, -180f, 180f);
@@ -3484,7 +3520,7 @@ namespace JipperKeyViewer.KeyViewer
 
             int depth = first.Depth;
             GUILayout.BeginHorizontal();
-            GUILayout.Label(I18n.Tr("fm_depth"), EditorFieldLabelWidth);
+            KeyViewerUiTheme.Label(I18n.Tr("fm_depth"), EditorFieldLabelWidth);
             DrawEditorHelpMarker("fm_help_depth");
             int newDepth = Mathf.RoundToInt(KeyViewerUiTheme.HorizontalSlider(depth, 0, 60));
             // Mixed depths show "—" (never parses → no accidental mass-apply); a deliberate
@@ -3605,7 +3641,7 @@ namespace JipperKeyViewer.KeyViewer
                         foreach (FmNode n in editorSelection) n.VideoLoop = v;
                         EditorPropertyChanged();
                     }, "fm_help_video_loop");
-                    GUILayout.Label(I18n.Tr("fm_video_press_hint"));
+                    KeyViewerUiTheme.Label(I18n.Tr("fm_video_press_hint"));
                 }
                 GUILayout.BeginHorizontal();
                 if (KeyViewerUiTheme.Button(I18n.Tr("fm_import"), GUILayout.MinWidth(90f))) EditorImportImages();
@@ -3633,7 +3669,7 @@ namespace JipperKeyViewer.KeyViewer
                     DrawEditorColorField(I18n.Tr("fm_image_corner_br"), first.ImageGradientBottomRight, Color.white, arr => { foreach (FmNode n in editorSelection) n.ImageGradientBottomRight = arr; });
                 }
                 if (!single)
-                    GUILayout.Label(I18n.Tr("fm_bind_image_hint"));
+                    KeyViewerUiTheme.Label(I18n.Tr("fm_bind_image_hint"));
             }
             // Stat nodes: centered/stacked toggles sit DIRECTLY on the panel (like the Display
             // tab) — clicking one takes over from the current global state automatically; no
@@ -3692,7 +3728,7 @@ namespace JipperKeyViewer.KeyViewer
                 }
                 else
                 {
-                    GUILayout.Label(I18n.Tr("fm_stat_following_global"), KeyViewerUiTheme.Description);
+                    KeyViewerUiTheme.Label(I18n.Tr("fm_stat_following_global"), KeyViewerUiTheme.Description);
                 }
             }
             GUILayout.EndVertical();
@@ -3702,7 +3738,7 @@ namespace JipperKeyViewer.KeyViewer
             if (rainCapable)
             {
                 BeginEditorCard("tab_rain");
-                GUILayout.Label(I18n.Tr("fm_rain_row"), KeyViewerUiTheme.Description);
+                KeyViewerUiTheme.Label(I18n.Tr("fm_rain_row"), KeyViewerUiTheme.Description);
                 GUILayout.BeginHorizontal();
                 // Refill the scratch rather than allocating a literal per event. The labels are
             // language-dependent, so they cannot be hoisted outright; a 3-element array reallocated
@@ -3715,7 +3751,7 @@ namespace JipperKeyViewer.KeyViewer
                 DrawEditorHelpMarker("fm_help_rain_row");
                 GUILayout.EndHorizontal();
                 DrawEditorHelpBox("fm_help_rain_row");
-                GUILayout.Label(I18n.Tr("fm_rain_alignment"));
+                KeyViewerUiTheme.Label(I18n.Tr("fm_rain_alignment"));
                 editorRainAlignNames[0] = I18n.Tr("fm_rain_align_left"); editorRainAlignNames[1] = I18n.Tr("fm_rain_align_center"); editorRainAlignNames[2] = I18n.Tr("fm_rain_align_right");
             string[] rainAlignments = editorRainAlignNames;
                 int rainAlignment = KeyViewerUiTheme.SelectionGrid(Mathf.Clamp(first.RainAlignment, 0, 2), rainAlignments, 3);
@@ -3743,7 +3779,7 @@ namespace JipperKeyViewer.KeyViewer
                 // 并跨重建缓存，故拖动本滑条不会重新解码贴图。清空在场雨滴让改动立刻可见，而不是等
                 // 当前这批自然结束。
                 GUILayout.BeginHorizontal();
-                GUILayout.Label(I18n.Tr("fm_rain_blur_level"), EditorFieldLabelWidth);
+                KeyViewerUiTheme.Label(I18n.Tr("fm_rain_blur_level"), EditorFieldLabelWidth);
                 DrawEditorHelpMarker("fm_help_rain_blur_level");
                 int blurLevel = first.RainBlurLevel;
                 int newBlur = Mathf.RoundToInt(
@@ -3767,7 +3803,7 @@ namespace JipperKeyViewer.KeyViewer
                 if (first.UseRainSpriteList)
                 {
                     GUILayout.BeginHorizontal();
-                    GUILayout.Label(I18n.Tr("fm_rain_sprite_count"), EditorFieldLabelWidth);
+                    KeyViewerUiTheme.Label(I18n.Tr("fm_rain_sprite_count"), EditorFieldLabelWidth);
                     int spriteCount = first.RainSprites?.Count ?? 0;
                     string spriteCountText = TextInputField("fme_rsn_" + first.Id, spriteCount.ToString(), EditorFieldEditWidth);
                     int newSpriteCount = spriteCount;
@@ -3791,7 +3827,7 @@ namespace JipperKeyViewer.KeyViewer
                             if (sprite == null) first.RainSprites[spriteIndex] = sprite = new RainSpriteConfig();
                             string itemCtrl = "fme_rsp_" + first.Id + "_" + spriteIndex;
                             GUILayout.BeginHorizontal();
-                            GUILayout.Label($"{I18n.Tr("fm_rain_sprite")} {spriteIndex + 1}", EditorFieldLabelWidth);
+                            KeyViewerUiTheme.Label($"{I18n.Tr("fm_rain_sprite")} {spriteIndex + 1}", EditorFieldLabelWidth);
                             string newPath = TextInputField(itemCtrl, sprite.Path ?? "", GUILayout.MinWidth(120f));
                             GUILayout.EndHorizontal();
                             if (!string.Equals(newPath, sprite.Path ?? "", StringComparison.Ordinal))
@@ -3802,7 +3838,7 @@ namespace JipperKeyViewer.KeyViewer
                                 EditorPropertyChanged();
                             }
                             GUILayout.BeginHorizontal();
-                            GUILayout.Label(I18n.Tr("fm_rain_sprite_repeat"), EditorFieldLabelWidth);
+                            KeyViewerUiTheme.Label(I18n.Tr("fm_rain_sprite_repeat"), EditorFieldLabelWidth);
                             string repeatText = TextInputField(itemCtrl + "_n", sprite.Count.ToString(), EditorFieldEditWidth);
                             int newRepeat = sprite.Count;
                             if (int.TryParse(repeatText.Trim(), out int parsedRepeat))
@@ -3816,7 +3852,7 @@ namespace JipperKeyViewer.KeyViewer
                                 EditorPropertyChanged();
                             }
                             GUILayout.BeginHorizontal();
-                            GUILayout.Label(I18n.Tr("fm_rain_sprite_corner"), EditorFieldLabelWidth);
+                            KeyViewerUiTheme.Label(I18n.Tr("fm_rain_sprite_corner"), EditorFieldLabelWidth);
                             string cornerText = TextInputField(itemCtrl + "_c", FormatFloatForDisplayCached(itemCtrl + "_c", sprite.CornerRadius), EditorFieldEditWidth);
                             float newCorner = sprite.CornerRadius;
                             if (float.TryParse(cornerText.Replace("—", "").Trim(), out float parsedCorner) && IsFiniteFloat(parsedCorner))
@@ -3908,7 +3944,7 @@ namespace JipperKeyViewer.KeyViewer
                         EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
                 }
-                GUILayout.Label(I18n.Tr("fm_rain_direction"));
+                KeyViewerUiTheme.Label(I18n.Tr("fm_rain_direction"));
                 editorRainDirectionNames[0] = I18n.Tr("fm_rain_dir_up"); editorRainDirectionNames[1] = I18n.Tr("fm_rain_dir_down"); editorRainDirectionNames[2] = I18n.Tr("fm_rain_dir_left"); editorRainDirectionNames[3] = I18n.Tr("fm_rain_dir_right");
                 string[] rainDirections = editorRainDirectionNames;
                 int rainDirection = KeyViewerUiTheme.SelectionGrid(Mathf.Clamp(first.RainDirection, 0, 3), rainDirections, 4);
@@ -3970,7 +4006,7 @@ namespace JipperKeyViewer.KeyViewer
                     // / 逐参数、逐方向的缓动（DOTween 式）。宽度/高度/速度各自以自己的按压曲线从
                     // 常态值过渡到按下值，松开时以自己的松开曲线返回。缓动名为空 / 时长为 0 = 旧版
                     // 即时切换，故现有节点行为不变。
-                    GUILayout.Label("<i>" + I18n.Tr("rain_width") + "</i>");
+                    KeyViewerUiTheme.Label("<i>" + I18n.Tr("rain_width") + "</i>");
                     DrawEditorEasingSelector("fme_ease_rwp_" + first.Id, first.RainWidthEasePress, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainWidthEasePress = v;
@@ -3989,7 +4025,7 @@ namespace JipperKeyViewer.KeyViewer
                         foreach (FmNode n in editorSelection) n.RainWidthDurRelease = Mathf.Clamp(v, 0f, 2000f);
                         EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
-                    GUILayout.Label("<i>" + I18n.Tr("rain_height") + "</i>");
+                    KeyViewerUiTheme.Label("<i>" + I18n.Tr("rain_height") + "</i>");
                     DrawEditorEasingSelector("fme_ease_rhp_" + first.Id, first.RainHeightEasePress, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainHeightEasePress = v;
@@ -4008,7 +4044,7 @@ namespace JipperKeyViewer.KeyViewer
                         foreach (FmNode n in editorSelection) n.RainHeightDurRelease = Mathf.Clamp(v, 0f, 2000f);
                         EditorRainPropertyChanged();
                     }, "fm_help_rain_ease");
-                    GUILayout.Label("<i>" + I18n.Tr("rain_speed") + "</i>");
+                    KeyViewerUiTheme.Label("<i>" + I18n.Tr("rain_speed") + "</i>");
                     DrawEditorEasingSelector("fme_ease_rsp_" + first.Id, first.RainSpeedEasePress, v =>
                     {
                         foreach (FmNode n in editorSelection) n.RainSpeedEasePress = v;
@@ -4203,7 +4239,7 @@ namespace JipperKeyViewer.KeyViewer
                 }, "fm_help_rain_border_sides");
                 if (first.UseCustomRainBorderSides)
                 {
-                    GUILayout.Label(I18n.Tr("rain_outline_sides"));
+                    KeyViewerUiTheme.Label(I18n.Tr("rain_outline_sides"));
                     editorBorderSideNames[0] = I18n.Tr("rain_side_all"); editorBorderSideNames[1] = I18n.Tr("rain_side_vertical"); editorBorderSideNames[2] = I18n.Tr("rain_side_horizontal");
             string[] sides = editorBorderSideNames;
                     int selectedSides = KeyViewerUiTheme.SelectionGrid(Mathf.Clamp(first.RainBorderSides, 0, 2), sides, 3);
@@ -4385,7 +4421,7 @@ namespace JipperKeyViewer.KeyViewer
                     }, "fm_help_ghost_rain_border_sides");
                     if (first.UseCustomGhostRainBorderSides)
                     {
-                        GUILayout.Label(I18n.Tr("rain_outline_sides"));
+                        KeyViewerUiTheme.Label(I18n.Tr("rain_outline_sides"));
                         editorGhostSideNames[0] = I18n.Tr("rain_side_all"); editorGhostSideNames[1] = I18n.Tr("rain_side_vertical"); editorGhostSideNames[2] = I18n.Tr("rain_side_horizontal");
             string[] ghostSides = editorGhostSideNames;
                         int ghostSelected = KeyViewerUiTheme.SelectionGrid(Mathf.Clamp(first.GhostRainBorderSides, 0, 2), ghostSides, 3);
@@ -4565,7 +4601,7 @@ namespace JipperKeyViewer.KeyViewer
             if (!string.IsNullOrEmpty(first.GroupId))
             {
                 FmLayerGroup grp = Settings.Data.LayerGroups.FirstOrDefault(g => g != null && g.Id == first.GroupId);
-                GUILayout.Label(I18n.Tr("fm_group") + ": " + (grp != null ? grp.Name : first.GroupId));
+                KeyViewerUiTheme.Label(I18n.Tr("fm_group") + ": " + (grp != null ? grp.Name : first.GroupId));
                 if (KeyViewerUiTheme.Button(I18n.Tr("fm_group_ungroup"), GUILayout.MinWidth(140f)))
                 {
                     AssignSelectionToGroup("");
@@ -5019,7 +5055,7 @@ namespace JipperKeyViewer.KeyViewer
                     else if (n.Count != seedCount) countMixed = true;
                 }
                 GUILayout.BeginHorizontal();
-                GUILayout.Label(I18n.Tr("fm_count_value"), KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
+                KeyViewerUiTheme.Label(I18n.Tr("fm_count_value"), KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
                 DrawEditorHelpMarker("fm_help_count_value");
                 if (TryEditCountField("fme_cnt_" + first.Id, countMixed ? "—" : seedCount.ToString(), EditorFieldEditWidth, out int typedCount)
                     && (countMixed || typedCount != seedCount))
@@ -5044,7 +5080,7 @@ namespace JipperKeyViewer.KeyViewer
             editorNodeTypeNames[2] = I18n.Tr("fm_add_total"); editorNodeTypeNames[3] = I18n.Tr("fm_add_image");
             string[] names = editorNodeTypeNames;
             GUILayout.BeginHorizontal();
-            GUILayout.Label(I18n.Tr("fm_node_type"), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(32f));
+            KeyViewerUiTheme.Label(I18n.Tr("fm_node_type"), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(32f));
             DrawEditorHelpMarker("fm_help_node_type");
             GUILayout.EndHorizontal();
             int type = node.NodeType;
@@ -5129,7 +5165,7 @@ namespace JipperKeyViewer.KeyViewer
             DrawEditorHelpBox("fm_help_ghost_key");
             if (capturing)
             {
-                GUILayout.Label(I18n.Tr("fm_press_hint"));
+                KeyViewerUiTheme.Label(I18n.Tr("fm_press_hint"));
                 Event e = Event.current;
                 if (GUI.enabled && e != null && e.type == EventType.KeyDown)
                 {
@@ -5185,16 +5221,28 @@ namespace JipperKeyViewer.KeyViewer
             fmCaptureJoin = join;
         }
 
+        private GUIStyle editorBindingLabelSource, editorBindingLabelStyle;
+
         private void BeginEditorBindingRow(string key, string binding, bool waiting)
         {
             string bound = string.IsNullOrWhiteSpace(binding) ? I18n.Tr("fm_unbound") : binding;
             GUIContent label = new GUIContent(I18n.Tr(key) + ": " + bound);
-            GUIStyle style = KeyViewerUiTheme.EditorFieldLabel;
+            var source = KeyViewerUiTheme.EditorFieldLabel;
+            if (!ReferenceEquals(editorBindingLabelSource, source))
+            {
+                editorBindingLabelSource = source;
+                editorBindingLabelStyle = new GUIStyle(source)
+                {
+                    fontSize = 14,
+                    fontStyle = FontStyle.Bold
+                };
+            }
+            GUIStyle style = editorBindingLabelStyle;
             float buttons = (waiting ? 112f : 64f) + 58f + 20f + 16f;
             bool stacked = style.CalcSize(label).x + buttons > fmInspectorContentWidth;
-            if (stacked) GUILayout.Label(label, style, editorLabelStretch);
+            if (stacked) KeyViewerUiTheme.Label(label, style, editorLabelStretch);
             GUILayout.BeginHorizontal();
-            if (!stacked) GUILayout.Label(label, style, editorLabelStretch);
+            if (!stacked) KeyViewerUiTheme.Label(label, style, editorLabelStretch);
         }
 
         private void DrawEditorKeyBindCapture(FmNode node)
@@ -5225,7 +5273,7 @@ namespace JipperKeyViewer.KeyViewer
             DrawEditorHelpBox("fm_help_keybind");
             if (capturing)
             {
-                GUILayout.Label(I18n.Tr("fm_press_hint"));
+                KeyViewerUiTheme.Label(I18n.Tr("fm_press_hint"));
                 Event e = Event.current;
                 if (GUI.enabled && e != null && e.type == EventType.KeyDown)
                 {
@@ -5266,7 +5314,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawEditorFontSize(FmNode first)
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label(I18n.Tr("key_font_size"), KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
+            KeyViewerUiTheme.Label(I18n.Tr("key_font_size"), KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
             DrawEditorHelpMarker("fm_help_font_size");
             GUILayout.EndHorizontal();
             GUILayout.BeginHorizontal();
@@ -5279,7 +5327,7 @@ namespace JipperKeyViewer.KeyViewer
                 if (!Mathf.Approximately(editorSelection[i].FontSize, first.FontSize)) { mixed = true; break; }
             string text = TextInputField("fme_fs_" + first.Id, mixed ? "—" : size.ToString(), GUILayout.Width(56f));
             if (int.TryParse(text.Replace("—", "").Trim(), out int parsed)) size = Mathf.Clamp(parsed, 0, 72);
-            GUILayout.Label(size <= 0 ? I18n.Tr("fm_font_global") : size + "px", GUILayout.Width(48f));
+            KeyViewerUiTheme.Label(size <= 0 ? I18n.Tr("fm_font_global") : size + "px", GUILayout.Width(48f));
             GUILayout.EndHorizontal();
             DrawEditorHelpBox("fm_help_font_size");
             // Same as depth: a slider drag applies on its own; untouched mixed selections keep the
@@ -5307,7 +5355,7 @@ namespace JipperKeyViewer.KeyViewer
         {
             GUILayout.Space(8f);
             GUILayout.BeginHorizontal();
-            GUILayout.Label(I18n.Tr("fm_count_text"), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(32f));
+            KeyViewerUiTheme.Label(I18n.Tr("fm_count_text"), KeyViewerUiTheme.RowTitle, GUILayout.MinHeight(32f));
             DrawEditorHelpMarker("fm_help_count_text");
             GUILayout.EndHorizontal();
             DrawEditorHelpBox("fm_help_count_text");
@@ -5401,9 +5449,9 @@ namespace JipperKeyViewer.KeyViewer
                 if (editorSelection[i].FontStyleFlags != flags) { mixed = true; break; }
 
             GUILayout.BeginHorizontal();
-            GUILayout.Label(I18n.Tr("fm_font_style"), KeyViewerUiTheme.RowTitle);
+            KeyViewerUiTheme.Label(I18n.Tr("fm_font_style"), KeyViewerUiTheme.RowTitle);
             GUILayout.FlexibleSpace();
-            if (mixed) GUILayout.Label("—", KeyViewerUiTheme.Description, GUILayout.Width(20f));
+            if (mixed) KeyViewerUiTheme.Label("—", KeyViewerUiTheme.Description, GUILayout.Width(20f));
             GUILayout.EndHorizontal();
 
             bool bold = (flags & 1) != 0;
@@ -5420,7 +5468,7 @@ namespace JipperKeyViewer.KeyViewer
             int mask = (newBold ? 1 : 0) | (newItalic ? 2 : 0) | (newUnderline ? 4 : 0) | (newStrike ? 64 : 0);
             GUILayout.EndHorizontal();
 
-            GUILayout.Label(I18n.Tr("fm_font_transform"), KeyViewerUiTheme.RowTitle);
+            KeyViewerUiTheme.Label(I18n.Tr("fm_font_transform"), KeyViewerUiTheme.RowTitle);
             GUILayout.BeginHorizontal();
             bool lower = (flags & 8) != 0;
             bool upper = (flags & 16) != 0;
@@ -5454,9 +5502,9 @@ namespace JipperKeyViewer.KeyViewer
                 if (editorSelection[i].CountFontStyleFlags != flags) { mixed = true; break; }
 
             GUILayout.BeginHorizontal();
-            GUILayout.Label(I18n.Tr("fm_count_font_style"), KeyViewerUiTheme.RowTitle);
+            KeyViewerUiTheme.Label(I18n.Tr("fm_count_font_style"), KeyViewerUiTheme.RowTitle);
             GUILayout.FlexibleSpace();
-            if (mixed) GUILayout.Label("—", KeyViewerUiTheme.Description, GUILayout.Width(20f));
+            if (mixed) KeyViewerUiTheme.Label("—", KeyViewerUiTheme.Description, GUILayout.Width(20f));
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
@@ -5469,7 +5517,7 @@ namespace JipperKeyViewer.KeyViewer
             int mask = (newBold ? 1 : 0) | (newItalic ? 2 : 0) | (newUnderline ? 4 : 0) | (newStrike ? 64 : 0);
             GUILayout.EndHorizontal();
 
-            GUILayout.Label(I18n.Tr("fm_font_transform"), KeyViewerUiTheme.RowTitle);
+            KeyViewerUiTheme.Label(I18n.Tr("fm_font_transform"), KeyViewerUiTheme.RowTitle);
             GUILayout.BeginHorizontal();
             bool newLower = KeyViewerUiTheme.CompactSwitch((flags & 8) != 0, I18n.Tr("fm_font_lowercase"));
             bool newUpper = KeyViewerUiTheme.CompactSwitch((flags & 16) != 0, I18n.Tr("fm_font_uppercase"));
@@ -5553,7 +5601,7 @@ namespace JipperKeyViewer.KeyViewer
             if (string.IsNullOrEmpty(helpKey)) return;
             using var body = new KeyViewerUiTheme.FoldoutBody(helpKey, fmOpenHelpKeys.Contains(helpKey));
             if (!body.Visible) return;
-            GUILayout.Label(I18n.Tr(helpKey), KeyViewerUiTheme.Description);
+            KeyViewerUiTheme.Label(I18n.Tr(helpKey), KeyViewerUiTheme.Description);
             GUILayout.Space(6f);
         }
 
@@ -5574,7 +5622,7 @@ namespace JipperKeyViewer.KeyViewer
         {
             GUILayout.BeginHorizontal();
             GUILayout.BeginHorizontal();
-            GUILayout.Label(label, KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
+            KeyViewerUiTheme.Label(label, KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
             GUILayout.Space(50f);
             GUILayout.EndHorizontal();
             bool newValue = KeyViewerUiTheme.SwitchAt(GUILayoutUtility.GetLastRect(), value, 4f);
@@ -5596,7 +5644,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawEditorTextField(string label, string ctrl, string value, Action<string> apply, string helpKey = null)
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label(label, KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
+            KeyViewerUiTheme.Label(label, KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
             DrawEditorHelpMarker(helpKey);
             string text = TextInputField(ctrl, value ?? "", EditorFieldEditWidth);
             GUILayout.EndHorizontal();
@@ -5629,7 +5677,7 @@ namespace JipperKeyViewer.KeyViewer
             string helpKey = null, FmNode basis = null)
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label(label, KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
+            KeyViewerUiTheme.Label(label, KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
             DrawEditorHelpMarker(helpKey);
             // The display basis must match whatever the apply callback uses as its reference —
             // see the X/Y fields, which apply a delta from the ACTIVE node. / 显示基准必须与
@@ -5787,7 +5835,7 @@ namespace JipperKeyViewer.KeyViewer
             Action<float> applyNormalized, string helpKey = null)
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label(label, KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
+            KeyViewerUiTheme.Label(label, KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
             DrawEditorHelpMarker(helpKey);
             float value = getNormalized(editorSelection[0]);
             if (float.IsNaN(value) || float.IsInfinity(value)) value = 0f;
@@ -5867,12 +5915,12 @@ namespace JipperKeyViewer.KeyViewer
             }
             if (!first.UseCustomTextStyle)
             {
-                GUILayout.Label(I18n.Tr("fm_text_style_following_global"), KeyViewerUiTheme.Description);
+                KeyViewerUiTheme.Label(I18n.Tr("fm_text_style_following_global"), KeyViewerUiTheme.Description);
                 return;
             }
 
             // Label text / 标签文字
-            GUILayout.Label(I18n.Tr("fm_key_text_style"));
+            KeyViewerUiTheme.Label(I18n.Tr("fm_key_text_style"));
             DrawEditorToggle(I18n.Tr("fm_text_outline"), first.KeyTextOutlineEnabled, v =>
             {
                 foreach (FmNode n in editorSelection) n.KeyTextOutlineEnabled = v;
@@ -5925,7 +5973,7 @@ namespace JipperKeyViewer.KeyViewer
             }
 
             // Count text / 计数文字
-            GUILayout.Label(I18n.Tr("fm_count_text_style"));
+            KeyViewerUiTheme.Label(I18n.Tr("fm_count_text_style"));
             DrawEditorToggle(I18n.Tr("fm_text_outline"), first.CountTextOutlineEnabled, v =>
             {
                 foreach (FmNode n in editorSelection) n.CountTextOutlineEnabled = v;
@@ -5992,7 +6040,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawEditorEasingSelector(string ctrl, string current, Action<string> apply, string labelKey = "press_anim_easing")
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label(I18n.Tr(labelKey), KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
+            KeyViewerUiTheme.Label(I18n.Tr(labelKey), KeyViewerUiTheme.EditorFieldLabel, editorLabelStretch);
             string shown = Util.KvEasing.Normalize(current);
             if (KeyViewerUiTheme.Disclosure(shown, fmEasingPicker == ctrl, KeyViewerUiTheme.Dropdown, GUILayout.Width(128f)))
                 fmEasingPicker = fmEasingPicker == ctrl ? null : ctrl;

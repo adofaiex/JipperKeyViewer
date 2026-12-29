@@ -134,7 +134,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawRainRowEffectSection(bool ghost, bool isOutline)
         {
             string title = (ghost ? I18n.Tr("ghost_rain") + " " : "") + I18n.Tr(isOutline ? "rain_outline" : "rain_shadow");
-            GUILayout.Label(title, KeyViewerUiTheme.RowTitle);
+            KeyViewerUiTheme.Label(title, KeyViewerUiTheme.RowTitle);
             for (int r = 0; r < 3; r++)
             {
                 if (r == 2 && !HasThirdRow) break;
@@ -260,7 +260,7 @@ namespace JipperKeyViewer.KeyViewer
             EndRainSectionCard();
 
             BeginRainSectionCard("rain_geometry");
-            GUILayout.Label(I18n.Tr("rain_height") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("rain_height") + ":");
             // Height/speed/width used to be assigned without saving — the values only persisted
             // when some OTHER change triggered a save, so a game crash right after adjusting them
             // silently reverted all three groups. Now they save through the debounced GUI path
@@ -277,7 +277,7 @@ namespace JipperKeyViewer.KeyViewer
                 if (!Mathf.Approximately(newH3, Settings.Data.RainHeightRow3)) { Settings.Data.RainHeightRow3 = newH3; SaveSettingsFromGui(); }
             }
 
-            GUILayout.Label(I18n.Tr("rain_speed") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("rain_speed") + ":");
             float newS1 = FloatSliderField(I18n.Tr("rain_row1"), Settings.Data.RainSpeedRow1, 50f, 2000f, "F0");
             if (!Mathf.Approximately(newS1, Settings.Data.RainSpeedRow1)) { Settings.Data.RainSpeedRow1 = newS1; SaveSettingsFromGui(); }
             float newS2 = FloatSliderField(I18n.Tr("rain_row2"), Settings.Data.RainSpeedRow2, 50f, 2000f, "F0");
@@ -288,7 +288,7 @@ namespace JipperKeyViewer.KeyViewer
                 if (!Mathf.Approximately(newS3, Settings.Data.RainSpeedRow3)) { Settings.Data.RainSpeedRow3 = newS3; SaveSettingsFromGui(); }
             }
 
-            GUILayout.Label(I18n.Tr("rain_width") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("rain_width") + ":");
             float newW1 = FloatSliderField(I18n.Tr("rain_width_row1"), Settings.Data.RainWidthRow1, 10f, 200f, "F0");
             // NodeWidth is baked into each live RawRain at spawn and UpdateLocation reuses it every
             // frame, so without a rebuild here a width slider looks dead until the drops happen
@@ -337,7 +337,7 @@ namespace JipperKeyViewer.KeyViewer
                     SaveSettingsFromGui();
                 }
             }
-            GUILayout.Label(I18n.Tr("rain_outline_sides") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("rain_outline_sides") + ":");
             // Scratch, refilled per event: the labels are language-dependent so they cannot simply
             // be hoisted, but reallocating a 3-element array on every event of the rain page — the
             // page people leave open while tuning — is pure waste.
@@ -424,7 +424,7 @@ namespace JipperKeyViewer.KeyViewer
 
             EndRainSectionCard();
             BeginRainSectionCard("rain_motion");
-            GUILayout.Label(I18n.Tr("rain_start_y") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("rain_start_y") + ":");
             // Start-Y is read live at render time — sliders apply to existing drops directly. It
             // still persists through the debounced save like every other slider on this page: the
             // old save-on-next-write behaviour meant a crash right after adjusting reverted the
@@ -500,7 +500,7 @@ namespace JipperKeyViewer.KeyViewer
                 DrawRainRowEffectSection(true, false);
                 DrawRainRowEffectSection(true, true);
 
-                GUILayout.Label(I18n.Tr("ghost_rain") + " " + I18n.Tr("rain_start_y") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("ghost_rain") + " " + I18n.Tr("rain_start_y") + ":");
                 // Ghost start-Y offsets are read live at render time / 鬼雨起始 Y 渲染时实时读取
                 float newGY1 = FloatSliderField(I18n.Tr("rain_row1"), Settings.Data.GhostRainStartYRow1, -2000f, 1000f, "F0");
                 if (!Mathf.Approximately(newGY1, Settings.Data.GhostRainStartYRow1)) { Settings.Data.GhostRainStartYRow1 = newGY1; SaveSettingsFromGui(); }
@@ -512,7 +512,7 @@ namespace JipperKeyViewer.KeyViewer
                     if (!Mathf.Approximately(newGY3, Settings.Data.GhostRainStartYRow3)) { Settings.Data.GhostRainStartYRow3 = newGY3; SaveSettingsFromGui(); }
                 }
 
-                GUILayout.Label(I18n.Tr("ghost_rain_height") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("ghost_rain_height") + ":");
                 float newGH1 = FloatSliderField(I18n.Tr("rain_row1"), Settings.Data.GhostRainHeightRow1, 1f, 2000f);
                 if (!Mathf.Approximately(newGH1, Settings.Data.GhostRainHeightRow1)) { Settings.Data.GhostRainHeightRow1 = newGH1; SaveSettingsFromGui(); }
                 float newGH2 = FloatSliderField(I18n.Tr("rain_row2"), Settings.Data.GhostRainHeightRow2, 1f, 2000f);
@@ -523,7 +523,7 @@ namespace JipperKeyViewer.KeyViewer
                     if (!Mathf.Approximately(newGH3, Settings.Data.GhostRainHeightRow3)) { Settings.Data.GhostRainHeightRow3 = newGH3; SaveSettingsFromGui(); }
                 }
 
-                GUILayout.Label(I18n.Tr("ghost_rain_speed") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("ghost_rain_speed") + ":");
                 float newGS1 = FloatSliderField(I18n.Tr("rain_row1"), Settings.Data.GhostRainSpeedRow1, 50f, 2000f, "F0");
                 if (!Mathf.Approximately(newGS1, Settings.Data.GhostRainSpeedRow1)) { Settings.Data.GhostRainSpeedRow1 = newGS1; SaveSettingsFromGui(); }
                 float newGS2 = FloatSliderField(I18n.Tr("rain_row2"), Settings.Data.GhostRainSpeedRow2, 50f, 2000f, "F0");
@@ -534,7 +534,7 @@ namespace JipperKeyViewer.KeyViewer
                     if (!Mathf.Approximately(newGS3, Settings.Data.GhostRainSpeedRow3)) { Settings.Data.GhostRainSpeedRow3 = newGS3; SaveSettingsFromGui(); }
                 }
 
-                GUILayout.Label(I18n.Tr("ghost_rain_width") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("ghost_rain_width") + ":");
                 // Width labels used the row names ("Row 1/2/3") — a copy-paste from the start-Y
                 // block; they now use the width labels like the normal-rain block above.
                 // 宽度标签此前误用排名("第 N 排")——从起始 Y 区块复制而来;现与上方普通雨
@@ -576,7 +576,7 @@ namespace JipperKeyViewer.KeyViewer
         private static void BeginRainSectionCard(string titleKey)
         {
             GUILayout.BeginVertical(GUILayout.ExpandWidth(true));
-            GUILayout.Label(I18n.Tr(titleKey), KeyViewerUiTheme.RowTitle);
+            KeyViewerUiTheme.Label(I18n.Tr(titleKey), KeyViewerUiTheme.RowTitle);
             GUILayout.Space(4f);
         }
 

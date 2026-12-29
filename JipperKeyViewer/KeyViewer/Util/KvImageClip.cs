@@ -12,8 +12,9 @@ namespace JipperKeyViewer.KeyViewer.Util
         internal const long MaxBytes = 64L * 1024 * 1024;
         internal readonly Texture2D[] Frames;
         private readonly int[] ends;
+        private readonly KvSvgFramePlan svgPlan;
         internal readonly long Bytes;
-        internal int Duration => ends[ends.Length - 1];
+        internal int Duration => svgPlan?.Duration ?? ends[ends.Length - 1];
 
         // The PNG remains owned by the existing image cache.
         internal KvImageClip(Texture2D still)
@@ -23,17 +24,30 @@ namespace JipperKeyViewer.KeyViewer.Util
         }
 
         internal KvImageClip(int[] frameEnds, int width, int height, long available)
+            : this(frameEnds.Length, width, height, available)
         {
             ends = frameEnds;
-            Bytes = (long)width * height * ends.Length * 4;
+        }
+
+        internal KvImageClip(KvSvgFramePlan plan, int width, int height, long available)
+            : this(plan.SampleTimes.Length, width, height, available)
+        {
+            svgPlan = plan;
+        }
+
+        private KvImageClip(int count, int width, int height, long available)
+        {
+            Bytes = (long)width * height * count * 4;
             if (Bytes <= 0 || Bytes > available || Bytes > MaxBytes)
                 throw new InvalidDataException("Image animation exceeds the texture budget");
-            Frames = new Texture2D[ends.Length];
+            Frames = new Texture2D[count];
         }
 
         internal int FrameIndex(long elapsedMs)
         {
-            int t = (int)(Math.Max(0, elapsedMs) % Duration);
+            elapsedMs = Math.Max(0, elapsedMs);
+            if (svgPlan != null) return svgPlan.FrameIndex(elapsedMs);
+            int t = (int)(elapsedMs % Duration);
             int index = Array.BinarySearch(ends, t);
             return index < 0 ? ~index : index + 1;
         }

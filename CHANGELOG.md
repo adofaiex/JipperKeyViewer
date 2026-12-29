@@ -1,5 +1,12 @@
 ## Unreleased
 
+- The Save As and Open FreeMake primary actions use a muted slate fill. Selected rows use a neutral graphite surface with a subdued steel-blue marker.
+- Profile selections and the FreeMake inspector section picker have shadowed panel surfaces. The layer column and Inspector reserve enough space for card shadows, including at scroll edges.
+- FreeMake can fit the canvas, center the selection and jump to a section of the inspector. Double-click a layer to focus its node. The layer list scrolls to reveal the active node. Use the zoom buttons in the footer or click the percentage to return to 100%.
+- Resetting all counts and clearing the canvas now require a second click on a separate confirmation button. The original button becomes Cancel, and Escape dismisses the prompt. Ctrl+Z restores a cleared canvas.
+- Settings and FreeMake surfaces separate workspace, control groups, selection and actions with stepped graphite shades, spacing and restrained rules.
+- Settings navigation uses width-aware labels, indents and icons, with scroll-edge fades when more items are available. Settings and FreeMake share shadowed shell headings, a distinct focused text field and the six-dot floating-window resize grip.
+- Long SVG repeats retain motion within the frame budget. Typing in the FreeMake inspector is protected from the Melon settings hotkey while the canvas is clipped.
 - FreeMake releases unused GIF and SVG frames when keys are removed or images change. Imported copies share decoded frames with matching originals. A temporarily locked file loads again after it becomes readable. SVG animations now respect discrete steps, consecutive tracks and finite repeats.
 - FreeMake draws continuous rounded key borders and crops images at the canvas edge without stretching them. Focusing a settings text field cancels an active key rebind and protects typed letters from the Melon hotkey. Escape cancels Melon hotkey capture and keeps settings open.
 - FreeMake image keys now have four image slots. Idle and Hold loop, while Press and Release play once and can be interrupted by the next key action. Existing normal and pressed images map to Idle and Hold. The canvas previews bound keys, and unbound decorations loop their idle animation. Import copies all four files into CustomImages and keeps different files with the same name separate. Profile packages include the transition images.

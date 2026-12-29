@@ -43,7 +43,7 @@ namespace JipperKeyViewer.KeyViewer
                 saveErrorStyle = new GUIStyle(GUI.skin.box) { normal = { textColor = new Color(1f, 0.45f, 0.45f) } };
             string label = profileLoadError != null && metadataLoadError == null
                 ? "profile_load_blocked" : "save_failed";
-            GUILayout.Label(I18n.Tr(label) + " " + error, saveErrorStyle);
+            KeyViewerUiTheme.Label(I18n.Tr(label) + " " + error, saveErrorStyle);
         }
 
         private static readonly string[] TabKeys = { "general", "layout", "display", "rain", "keys", "colors" };

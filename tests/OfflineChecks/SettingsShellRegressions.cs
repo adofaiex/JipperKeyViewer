@@ -11,16 +11,17 @@ internal static partial class Program
         var styles = EditorReviewInstructions(Method(theme, "ConfigureModernStyles"));
         var panelType = theme.GetNestedType("PanelShadow", System.Reflection.BindingFlags.NonPublic)!;
         Check(styles.Any(i => i.member?.Name == "BodyShadow") && styles.Any(i => i.member?.Name == "SectionShadow")
-            && styles.Count(i => i.member?.Name == "ApplyTo" && i.member.DeclaringType == panelType) >= 2
+            && styles.Count(i => i.member?.Name == "ApplyTo" && i.member.DeclaringType == panelType) >= 3
+            && styles.Any(i => i.member is System.Reflection.FieldInfo field && field.Name == "ProfileListItem")
             && EditorReviewInstructions(Method(panelType, "ApplyTo")).Any(i => i.member?.Name == "set_overflow"),
-            "workspace and section styles draw the baked shadow outside their layout rectangles");
+            "workspace, section and active profile-card styles draw their baked shadow outside their layout rectangles");
         Check(EditorReviewInstructions(Method(panelType, "CreateTexture")).Any(i => i.member?.Name == "Sample")
             && EditorReviewInstructions(Method(theme, "DrawWindowShadow")).Any(i => i.member?.Name == "SliceBorder"),
             "panel textures use the production shadow sampler and the floating shadow keeps its slice borders");
 
         var sample = Method(panelType, "Sample");
         var face = new Color(0.04f, 0.05f, 0.06f, 0.61f);
-        foreach (string name in new[] { "FloatingShadow", "BodyShadow", "SectionShadow" })
+        foreach (string name in new[] { "FloatingShadow", "CanvasShadow", "BodyShadow", "SectionShadow" })
         {
             object layer = theme.GetField(name, Hidden)!.GetValue(null)!;
             Color? fill = name == "FloatingShadow" ? null : face;
@@ -28,11 +29,12 @@ internal static partial class Program
             int pad = (int)Method(panelType, "get_Padding").Invoke(layer, null)!;
             int radius = (int)panelType.GetField("radius", Hidden)!.GetValue(layer)!;
             int offset = (int)panelType.GetField("offsetY", Hidden)!.GetValue(layer)!;
+            float opacity = (float)panelType.GetField("opacity", Hidden)!.GetValue(layer)!;
             float edge = radius + offset + 4f;
             float near = Pixel(0, -edge - 0.5f).a;
             float middle = Pixel(0, -edge - pad * 0.5f).a;
             float far = Pixel(0, -edge - pad + 0.5f).a;
-            Check(near > 0.25f && near > middle && middle > 0.025f && far == 0f,
+            Check(near > opacity * 0.4f && near > middle && middle > opacity * 0.03f && far == 0f,
                 name + " casts a visible shadow below the face and fades to transparent before the texture ends");
             float side = Pixel(edge + 0.5f, 0).a;
             Check(near > side && side > Pixel(0, edge + 0.5f).a && Pixel(-edge - 0.5f, 0).a == side
@@ -40,6 +42,45 @@ internal static partial class Program
                 name + " follows the rounded contour with symmetric sides and a downward offset");
             if (fill.HasValue) Check(Pixel(0, 0).Equals(face), name + " preserves the translucent face color");
         }
+        float Strength(string name) => (float)panelType.GetField("opacity", Hidden)!
+            .GetValue(theme.GetField(name, Hidden)!.GetValue(null))!;
+        Check(Strength("CanvasShadow") > Strength("BodyShadow") && Strength("CanvasShadow") > Strength("SectionShadow")
+            && styles.Any(i => i.member?.Name == "canvasCardStyle")
+            && styles.Any(i => i.member?.Name == "contentCardStyle"),
+            "the deep canvas well and lighter content surface keep distinct depth and styling");
+        Color selection = (Color)theme.GetField("Selection", Hidden)!.GetValue(null)!;
+        float spread = Mathf.Max(selection.r, Mathf.Max(selection.g, selection.b))
+            - Mathf.Min(selection.r, Mathf.Min(selection.g, selection.b));
+        Check(spread < 0.06f && theme.GetField("SelectionAccent", Hidden) != null,
+            "selected surfaces use a neutral graphite fill with a separate muted steel-blue marker");
+        Color primary = (Color)theme.GetField("PrimaryAction", Hidden)!.GetValue(null)!;
+        Color primaryHover = (Color)theme.GetField("PrimaryActionHover", Hidden)!.GetValue(null)!;
+        Check(primary.r > 0.3f && primary.r < 0.5f && primary.g < 0.55f && primary.b < 0.62f
+            && primaryHover.r > primary.r && primaryHover.g > primary.g && primaryHover.b > primary.b,
+            "primary actions use a restrained slate fill with a brighter hover state instead of pale cyan");
+        static float Contrast(Color a, Color b)
+        {
+            static float Channel(float value)
+            {
+                value = Mathf.Clamp01(value);
+                return value <= 0.04045f ? value / 12.92f : Mathf.Pow((value + 0.055f) / 1.055f, 2.4f);
+            }
+            float first = 0.2126f * Channel(a.r) + 0.7152f * Channel(a.g) + 0.0722f * Channel(a.b);
+            float second = 0.2126f * Channel(b.r) + 0.7152f * Channel(b.g) + 0.0722f * Channel(b.b);
+            return (Mathf.Max(first, second) + 0.05f) / (Mathf.Min(first, second) + 0.05f);
+        }
+        Color primaryText = (Color)theme.GetField("Text", Hidden)!.GetValue(null)!;
+        Check(Contrast(primary, primaryText) >= 4.5f && Contrast(primaryHover, primaryText) >= 4.5f,
+            "primary action text remains readable in normal and hover states");
+        var buttonFace = EditorReviewInstructions(Method(theme, "DrawButtonFace"));
+        Check(buttonFace.Any(i => i.opcode == System.Reflection.Emit.OpCodes.Ldc_I4_1)
+            && buttonFace.Any(i => i.member?.Name == "DrawStyledContent"),
+            "pressed buttons draw the active palette state without changing the control sequence");
+
+        var sectionMenu = EditorReviewInstructions(Method(typeof(KeyViewer), "DrawEditorSectionMenu"));
+        Check(sectionMenu.Any(i => i.member?.DeclaringType == typeof(GUI) && i.member.Name == "Box")
+            && sectionMenu.Any(i => i.member?.Name == "get_EditorPanelStyle"),
+            "the FreeMake section picker has a shadowed card surface behind its buttons");
     }
 
     private static void WorkspaceMotionRegressions(Type theme, Type viewerType, KeyViewer viewer)
@@ -89,6 +130,39 @@ internal static partial class Program
     private static void SettingsShellRegressions()
     {
         Type type = typeof(KeyViewer);
+        Type uiTheme = type.Assembly.GetType("JipperKeyViewer.KeyViewer.KeyViewerUiTheme", true)!;
+        var edgeRect = Method(uiTheme, "ScrollEdgeRect");
+        var top = (Rect)edgeRect.Invoke(null, new object[] { new Rect(8, 10, 132, 120), 28f, false })!;
+        var bottom = (Rect)edgeRect.Invoke(null, new object[] { new Rect(8, 10, 132, 120), 28f, true })!;
+        Check(top == new Rect(8, 10, 132, 28) && bottom == new Rect(8, 102, 132, 28)
+            && (Rect)edgeRect.Invoke(null, new object[] { new Rect(8, 10, 132, 24), 28f, false })! == new Rect(8, 10, 132, 12),
+            "navigation edge fades stay within the rail and never cover the scrollbar region");
+        var fontSize = Method(type, "NavigationFontSize").CreateDelegate<Func<bool, float, int>>();
+        Check(fontSize(false, 118) < fontSize(false, 128) && fontSize(true, 128) < fontSize(true, 180)
+            && fontSize(false, 128) < fontSize(false, 180),
+            "navigation labels scale down together when the floating window becomes narrow");
+        var measureRow = EditorReviewInstructions(Method(type, "NavigationHeight"));
+        var drawRow = EditorReviewInstructions(Method(type, "DrawNavigationRow"));
+        Check(measureRow.Any(i => i.member?.Name == "NavigationLabelStyle")
+            && measureRow.Any(i => i.member?.Name == "NavigationInset")
+            && drawRow.Any(i => i.member?.Name == "NavigationLabelStyle")
+            && drawRow.Any(i => i.member?.Name == "NavigationInset"),
+            "narrow navigation measurement and drawing use the same font and inset rules");
+        var railInstructions = EditorReviewInstructions(Method(type, "DrawSettingsNavigationRail"));
+        var endScroll = railInstructions.FindIndex(i => i.member?.Name == "EndScrollView");
+        var edgeFade = railInstructions.FindIndex(i => i.member?.Name == "ScrollEdgeFade");
+        Check(endScroll >= 0 && edgeFade > endScroll
+            && !EditorReviewInstructions(Method(uiTheme, "ScrollEdgeFade")).Any(i => i.member?.Name == "GetControlID"),
+            "navigation overflow fades draw after the rail scroll view without adding controls");
+        var themedSkin = EditorReviewInstructions(Method(uiTheme, "EnsureThemedSkin"));
+        Check(themedSkin.Any(i => i.member?.Name == "fieldFocusedTexture")
+            && themedSkin.Any(i => i.member?.Name == "get_focused")
+            && themedSkin.Any(i => i.member?.Name == "set_background"),
+            "native text fields receive a dedicated rounded focused background");
+        Check(EditorReviewInstructions(Method(type, "DrawProfileSection")).Any(i => i.member?.Name == "SectionRule")
+            && EditorReviewInstructions(Method(type, "DrawProfileFoldout")).Any(i => i.member?.Name == "QuietDisclosure")
+            && EditorReviewInstructions(Method(type, "DrawProfileList")).Any(i => i.member?.Name == "ProfileChoice"),
+            "profile headings, selected items and actions use distinct surfaces");
         var viewer = (KeyViewer)RuntimeHelpers.GetUninitializedObject(type);
         var selectedTab = type.GetField("settingsGuiTab", Hidden)!;
         var selectedSubTab = type.GetField("settingsGuiSubTab", Hidden)!;
@@ -141,6 +215,27 @@ internal static partial class Program
             && type.GetField("fmPropsScroll", Hidden) != null,
             "FreeMake keeps layer and inspector scrolling independent");
 
+        var fitZoom = Method(type, "EditorFitZoom").CreateDelegate<Func<Vector2, Vector2, float>>();
+        float smallestFit = fitZoom(new Vector2(164f, 204f), new Vector2(1920f, 1080f));
+        Vector2 fittedExtent = new Vector2(1920f, 1080f) * smallestFit;
+        Check(Mathf.Approximately(smallestFit, 132f / 1920f)
+            && Mathf.Approximately(fittedExtent.x, 132f) && fittedExtent.y <= 172f,
+            "Fit canvas accounts for the usable width in a minimum-size FreeMake view");
+        float wideFit = fitZoom(new Vector2(164f, 204f), new Vector2(3840f, 1080f));
+        var dragDelta = Method(type, "EditorDragDelta").CreateDelegate<Func<Vector2, Vector2, float, Vector2>>();
+        Check(wideFit * 3840f <= 164f && Mathf.Approximately(
+                dragDelta(Vector2.zero, new Vector2(12f, 0f), wideFit).x * wideFit, 12f),
+            "a 32:9 canvas fits in a narrow editor and dragging follows the pointer at that zoom");
+
+        var settingsShell = EditorReviewInstructions(Method(type, "DrawSettingsWindowContents"));
+        var editorShell = EditorReviewInstructions(Method(type, "DrawFreeMakeWindow"));
+        var confirmationCancel = EditorReviewInstructions(Method(type, "CancelClearConfirmationOutsidePointer"));
+        Check(settingsShell.Any(i => i.member?.Name == "CancelClearConfirmationOutsidePointer")
+            && editorShell.Any(i => i.member?.Name == "CancelClearConfirmationOutsidePointer")
+            && confirmationCancel.Any(i => i.member?.Name == "get_rawType")
+            && confirmationCancel.Any(i => i.member?.Name == "pendingClear"),
+            "reset confirmations cancel from the original pointer event in both workspaces");
+
         var windowHost = EditorReviewInstructions(Method(type, "OnGUI"));
         Check(windowHost.Any(i => i.member?.Name == "DrawSettingsWindow")
             && windowHost.Any(i => i.member?.Name == "editorOpen")
@@ -166,7 +261,7 @@ internal static partial class Program
         Check(editorContents.Any(i => i.member?.Name == "DrawEditorLayerSidebar")
             && editorContents.Any(i => i.member?.Name == "HandleEditorCanvas")
             && editorContents.Any(i => i.member?.Name == "DrawEditorInspectorPane")
-            && editorContents.Any(i => i.member?.Name == "get_ContentCardStyle"),
+            && editorContents.Any(i => i.member?.Name == "get_CanvasCardStyle"),
             "the editor keeps its three work areas inside the settings theme");
         var settingsContents = EditorReviewInstructions(Method(type, "DrawSettingsWindowContents"));
         Check(new[] { "WorkspaceBounds", "DrawWorkspaceHeader", "WorkspaceFooter" }.All(shared =>
@@ -175,7 +270,7 @@ internal static partial class Program
         Check(settingsContents.Any(i => i.member?.Name == "DrawSettingsNavigationRail")
             && settingsContents.Any(i => i.member?.Name == "DrawSettingsPageContent")
             && settingsContents.Any(i => i.member?.Name == "get_ContentCardStyle"),
-            "settings retain category navigation, page dispatch and a raised content card");
+            "settings retain category navigation, page dispatch and a separate content surface");
         var effects = EditorReviewInstructions(Method(type, "DrawDisplaySection"));
         Check(effects.Any(i => i.member?.Name == "DrawEditorLink")
             && effects.Any(i => i.member?.Name == "DrawVisualEffectsSettings"),
@@ -227,6 +322,11 @@ internal static partial class Program
 
         var editorOpen = type.GetField("editorOpen", Hidden)!;
         var editingText = type.GetField("fmEditingText", Hidden)!;
+        var canvasCalls = EditorReviewInstructions(Method(type, "HandleEditorCanvas"));
+        Check(canvasCalls.Any(i => i.member?.DeclaringType == typeof(GUI) && i.member.Name == "BeginClip")
+            && canvasCalls.Any(i => i.member?.DeclaringType == typeof(GUI) && i.member.Name == "EndClip")
+            && !canvasCalls.Any(i => i.member?.DeclaringType == typeof(GUI) && i.member.Name == "BeginGroup"),
+            "repaint-only canvas clipping preserves the following inspector controls' IDs and text focus");
         editorOpen.SetValue(viewer, true);
         Check(!viewer.CanToggleSettingsWithKey(KeyCode.Z, true) && !viewer.CanToggleSettingsWithKey(KeyCode.Delete, false)
             && viewer.CanToggleSettingsWithKey(KeyCode.Z, false), "editor shortcuts take priority over the Melon hotkey");
@@ -249,6 +349,18 @@ internal static partial class Program
         open.SetValue(viewer, false);
 
         Type theme = type.Assembly.GetType("JipperKeyViewer.KeyViewer.KeyViewerUiTheme", true)!;
+        var labelDrawing = EditorReviewInstructions(Method(theme, "LabelLayout"));
+        var styledDrawing = EditorReviewInstructions(Method(theme, "DrawStyledContent"));
+        Check(labelDrawing.Any(i => i.member?.Name == "GetRect")
+            && labelDrawing.Count(i => i.member?.DeclaringType == typeof(GUI) && i.member.Name == "Label") == 1
+            && !labelDrawing.Any(i => i.member?.Name == "GetControlID")
+            && styledDrawing.Any(i => i.member?.Name == "DrawTextShadow")
+            && styledDrawing.Any(i => i.member?.DeclaringType == typeof(GUIStyle) && i.member.Name == "Draw")
+            && !styledDrawing.Any(i => i.member?.Name == "GetControlID"),
+            "shadowed labels retain one layout and control draw while decorative text remains ID-free");
+        Check(EditorReviewInstructions(Method(type, "DrawSettingsNavigationRail")).Any(i => i.member?.Name == "ScrollEdgeFade")
+            && !EditorReviewInstructions(Method(theme, "ScrollEdgeFade")).Any(i => i.member?.Name == "GetControlID"),
+            "navigation overflow feedback is drawn independently from interactive controls");
         PanelShadowRegressions(theme);
         WorkspaceMotionRegressions(theme, type, viewer);
         Check(settingsContents.Any(i => i.member?.Name == "ApplyWorkspaceAppearance")

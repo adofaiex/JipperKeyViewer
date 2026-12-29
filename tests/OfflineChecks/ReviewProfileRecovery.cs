@@ -186,7 +186,7 @@ internal static partial class Program
         Check(selected == baseName && KeyViewer.Settings.ProfileNames.SequenceEqual(new[] { "Canvas", selected })
             && !ReferenceEquals(KeyViewer.Settings.Data, original) && !CanUndo() && clipboard.Count == 0
             && type.GetProperty("LastSaveError", Hidden)!.GetValue(viewer) == null,
-            "retry uses the original preset name and resets editor state only for the committed document");
+            $"retry uses original preset and resets editor state. selected={selected}; expected={baseName}; names={string.Join(",", KeyViewer.Settings.ProfileNames)}; same={ReferenceEquals(KeyViewer.Settings.Data, original)}; undo={CanUndo()}; clipboard={clipboard.Count}; error={type.GetProperty("LastSaveError", Hidden)!.GetValue(viewer)}");
         Check(JObject.Parse(File.ReadAllText(meta)).Value<string>("CurrentProfile") == selected
             && (string?)JObject.Parse(File.ReadAllText(active))["CustomNodes"]![0]!["CustomText"] == "latest outgoing"
             && (string?)current["CustomNodes"]![0]!["CustomText"] == "preset source"

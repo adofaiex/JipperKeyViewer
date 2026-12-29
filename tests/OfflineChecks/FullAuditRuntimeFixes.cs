@@ -110,28 +110,37 @@ internal static partial class Program
 
     private static void SvgImageTiming()
     {
-        var animation = typeof(KeyViewer).Assembly.GetType("JipperKeyViewer.KeyViewer.Util.KvSvgAnimation", true)!;
+        var assembly = typeof(KeyViewer).Assembly;
+        var animation = assembly.GetType("JipperKeyViewer.KeyViewer.Util.KvSvgAnimation", true)!;
+        var framePlan = assembly.GetType("JipperKeyViewer.KeyViewer.Util.KvSvgFramePlan", true)!;
+        var clipType = assembly.GetType("JipperKeyViewer.KeyViewer.Util.KvImageClip", true)!;
+        var svg = assembly.GetType("JipperKeyViewer.KeyViewer.Util.KvSvg", true)!;
+        Check(EditorReviewInstructions(Method(svg, "Decode")).Any(i => i.member is ConstructorInfo && i.member.DeclaringType == framePlan)
+            && AuditCalls(svg, "Decode", "get_SampleTimes"), "SVG decoding rasterizes the same frame plan used for playback");
         var apply = Method(animation, "ApplyFrame");
-        var end = animation.GetProperty("End", Hidden)!;
-        (int Duration, Func<int, string> Sample) Timeline(string content)
+        var timelineBounds = Method(svg, "TimelineBounds");
+        (int Duration, Func<int, string> Sample, int[] Samples, Func<long, int> Frame) Timeline(string content)
         {
             var doc = new XmlDocument();
-            doc.LoadXml("<rect x='2'>" + content + "</rect>");
+            doc.LoadXml("<rect x='2' y='3'>" + content + "</rect>");
             var rect = doc.DocumentElement!;
             var tracks = Array.CreateInstance(animation, rect.ChildNodes.Count);
-            int duration = 0;
             for (int i = 0; i < tracks.Length; i++)
             {
                 var track = Activator.CreateInstance(animation, Hidden, null, new object[] { rect.ChildNodes[i]! }, null)!;
                 tracks.SetValue(track, i);
-                duration = Math.Max(duration, (int)end.GetValue(track)!);
             }
             string Sample(int elapsed)
             {
                 apply.Invoke(null, new object[] { tracks, elapsed });
                 return rect.GetAttribute("x");
             }
-            return (duration, Sample);
+            var (duration, loopStart) = ((int, int))timelineBounds.Invoke(null, new object[] { tracks })!;
+            var plan = Activator.CreateInstance(framePlan, Hidden, null, new object[] { tracks, duration, loopStart }, null)!;
+            var clip = Activator.CreateInstance(clipType, Hidden, null, new object[] { plan, 64, 64, 2_000_000L }, null)!;
+            var samples = (int[])framePlan.GetProperty("SampleTimes", Hidden)!.GetValue(plan)!;
+            var frame = Method(clipType, "FrameIndex").CreateDelegate<Func<long, int>>(clip);
+            return ((int)clipType.GetProperty("Duration", Hidden)!.GetValue(clip)!, Sample, samples, frame);
         }
 
         var blink = Timeline("<animate attributeName='x' values='0;1' calcMode='discrete' dur='1s' repeatCount='indefinite'/>");
@@ -140,6 +149,48 @@ internal static partial class Program
         var steps = Timeline("<animate attributeName='x' values='0;4;9' calcMode='discrete' keyTimes='0;0.2;0.8' dur='1s'/>");
         Check(steps.Sample(200) == "4" && steps.Sample(800) == "9" && steps.Sample(1000) == "2",
             "a discrete track accepts a last key time below one and restores its base value");
+        var oddStep = Timeline("<animate attributeName='x' values='0;100' calcMode='discrete' dur='65ms' repeatCount='121'/>");
+        string OddAt(long time) => oddStep.Sample(oddStep.Samples[oddStep.Frame(time)]);
+        Check(oddStep.Duration == 7865 && oddStep.Samples.SequenceEqual(new[] { 0, 33 })
+            && OddAt(32) == "0" && OddAt(33) == "100" && OddAt(64) == "100" && OddAt(65) == "0"
+            && OddAt(7832) == "0" && OddAt(7833) == "100",
+            "a 65 ms repeated discrete SVG switches at the first whole millisecond in the new state");
+        var brief = Timeline("<animate attributeName='x' values='4;54;104' calcMode='discrete' keyTimes='0;0.2;0.21' dur='100ms' repeatCount='121'/>");
+        string BriefAt(long time) => brief.Sample(brief.Samples[brief.Frame(time)]);
+        Check(brief.Samples.SequenceEqual(new[] { 0, 20, 21 }) && brief.Sample(20) == "54"
+            && BriefAt(19) == "4" && BriefAt(20) == "54" && BriefAt(21) == "104" && BriefAt(12020) == "54",
+            "SVG rasterization and discrete sampling share exact integer times for a 1 ms state");
+        var fractionalBoundary = Timeline("<animate attributeName='x' values='0;1' calcMode='discrete' keyTimes='0;0.14' dur='100ms'/>");
+        Check(fractionalBoundary.Samples.SequenceEqual(new[] { 0, 14 })
+            && fractionalBoundary.Sample(13) == "0" && fractionalBoundary.Sample(14) == "1",
+            "decimal key times on integer boundaries do not round up by an extra millisecond");
+        var repeatedKeys = Timeline("<animate attributeName='x' values='"
+            + string.Join(";", Enumerable.Range(0, 121).Select(i => i == 1 ? "1" : "0"))
+            + "' calcMode='discrete' dur='121ms' repeatCount='121'/>");
+        Check(repeatedKeys.Samples.SequenceEqual(new[] { 0, 1, 2 })
+            && repeatedKeys.Sample(repeatedKeys.Samples[repeatedKeys.Frame(1)]) == "1"
+            && repeatedKeys.Sample(repeatedKeys.Samples[repeatedKeys.Frame(repeatedKeys.Duration - 120)]) == "1",
+            "repeated equal discrete keys share a rendered state and preserve a 1 ms pulse within the frame cap");
+        var alternating = Timeline("<animate attributeName='x' values='"
+            + string.Join(";", Enumerable.Range(0, 121).Select(i => i % 2))
+            + "' calcMode='discrete' dur='121ms' repeatCount='121'/>");
+        Check(alternating.Duration == 14641 && alternating.Samples.Length == 120
+            && alternating.Samples.Select(alternating.Sample).Distinct().Count() == 2
+            && alternating.Frame(0) != alternating.Frame(1) && alternating.Frame(1) == alternating.Frame(122),
+            "a discrete period just over the frame cap uses its budget and retains both alternating states");
+        var pulse = Timeline("<animate attributeName='x' values='0;1;0' calcMode='discrete' keyTimes='0;0.513;0.514' begin='10s' dur='1s'/>"
+            + "<animate attributeName='y' from='0' to='10' dur='60s'/>");
+        string PulseAt(long time) => pulse.Sample(pulse.Samples[pulse.Frame(time)]);
+        Check(pulse.Samples.Length == 120 && pulse.Samples.Contains(10513) && pulse.Samples.Contains(10514)
+            && PulseAt(10512) == "0" && PulseAt(10513) == "1" && PulseAt(10514) == "0" && PulseAt(11000) == "2",
+            "the frame cap preserves a 1 ms discrete change alongside a long continuous animation");
+        var coalesced = Timeline("<animate attributeName='x' values='0;1;2;3' calcMode='discrete' keyTimes='0;0.25;0.4;1' dur='2ms' fill='freeze'/>"
+            + "<animate attributeName='y' from='0' to='1' dur='3ms'/>");
+        Check(coalesced.Samples.SequenceEqual(new[] { 0, 1, 2 })
+            && coalesced.Sample(coalesced.Samples[coalesced.Frame(0)]) == "0"
+            && coalesced.Sample(coalesced.Samples[coalesced.Frame(1)]) == "2"
+            && coalesced.Sample(coalesced.Samples[coalesced.Frame(2)]) == "3",
+            "discrete steps sharing one millisecond coalesce and a frozen final key is sampled at the track end");
         var segments = Timeline("<animate attributeName='x' from='0' to='50' dur='1s'/>" +
             "<animate attributeName='x' from='50' to='100' begin='1s' dur='1s'/>");
         Check(segments.Sample(500) == "25" && segments.Sample(1500) == "75" && segments.Sample(2000) == "2",
@@ -147,6 +198,45 @@ internal static partial class Program
         var twice = Timeline("<animate attributeName='x' from='0' to='100' dur='600ms' repeatCount='2' fill='freeze'/>");
         Check(twice.Duration == 1200 && twice.Sample(600) == "0" && twice.Sample(900) == "50" && twice.Sample(1200) == "100",
             "finite SVG transitions retain all repeats and freeze at the last value");
+
+        var repeated = Timeline("<animate attributeName='x' from='0' to='100' dur='1s' repeatCount='120'/>");
+        Check(repeated.Duration == 120000 && repeated.Samples.Length == 30
+            && repeated.Samples.Select(repeated.Sample).Distinct().Count() == 30,
+            "a 120-repeat SVG keeps its real duration and rasterizes 30 distinct phases of the reused period");
+        Check(repeated.Frame(500) != repeated.Frame(0) && repeated.Frame(500) == repeated.Frame(119500)
+            && repeated.Frame(119999) == repeated.Frame(999) && repeated.Frame(120000) == 0,
+            "the image clip reuses the same SVG frames in every repeat and wraps at the full duration");
+        Check(repeated.Samples.Select((time, index) => repeated.Frame(time) == index).All(match => match),
+            "each baked SVG sample belongs to the playback frame interval it represents");
+
+        var still = Timeline("");
+        Check(still.Duration == 100 && still.Samples.SequenceEqual(new[] { 0 }) && still.Frame(900) == 0,
+            "unanimated SVG keeps its one-frame, 100 ms transition");
+
+        var mixed = Timeline("<animate attributeName='x' from='0' to='100' begin='100ms' dur='1s' repeatCount='120.5' fill='freeze'/>"
+            + "<animate attributeName='y' from='0' to='10' begin='1.1s' dur='500ms' repeatCount='indefinite'/>"
+            + "<animate attributeName='y' from='0' to='10' begin='1s' dur='1s' repeatCount='121'/>");
+        string MixedAt(long t) => mixed.Sample(mixed.Samples[mixed.Frame(t)]);
+        Check(mixed.Duration == 122500 && mixed.Samples.Length <= 120 && MixedAt(99) == "2" && MixedAt(100) == "0"
+            && MixedAt(120600) == "50" && MixedAt(121999) == "50" && MixedAt(122500) == "50",
+            "SVG frame lookup respects the delayed start and the frozen fractional end across overlapping tracks");
+
+        var loop = Timeline("<animate attributeName='x' values='0;1' calcMode='discrete' dur='1s' begin='100ms' repeatCount='indefinite'/>"
+            + "<animate attributeName='y' values='0;10' calcMode='discrete' dur='1.5s' repeatCount='indefinite'/>");
+        Check(loop.Duration == 3100 && loop.Frame(0) != loop.Frame(3100) && loop.Frame(100) == loop.Frame(3100)
+            && loop.Frame(1600) != loop.Frame(100) && loop.Frame(100) == loop.Frame(3000000100L),
+            "SVG playback preserves the one-off opening and the full shared cycle of two indefinite tracks");
+
+        var composite = Timeline("<animate attributeName='x' from='0' to='100' dur='1s' repeatCount='120'/>"
+            + "<animate attributeName='y' from='0' to='10' dur='1.5s' repeatCount='80'/>");
+        Check(composite.Duration == 120000 && composite.Samples.Length == 90 && composite.Frame(500) == composite.Frame(3500)
+            && composite.Frame(500) != composite.Frame(1500), "overlapping tracks reuse the full composite period");
+
+        var sparse = Timeline("<animate attributeName='x' from='0' to='100' dur='100ms' repeatCount='120'/>"
+            + "<animate attributeName='y' from='0' to='10' dur='12s'/>");
+        Check(sparse.Duration == 12000 && sparse.Samples.Length == 120
+            && sparse.Samples.Select(sparse.Sample).Distinct().Count() > 2,
+            "a mixed track that cannot fit a short cycle avoids locking to a single sampled phase");
     }
 
     private static void AuditRuntimeRendering()

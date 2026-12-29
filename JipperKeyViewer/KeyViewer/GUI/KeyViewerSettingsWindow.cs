@@ -64,6 +64,7 @@ namespace JipperKeyViewer.KeyViewer
 
         public void ToggleSettingsWindow()
         {
+            pendingClear = ClearAction.None;
             if (Settings == null) return;
             if (editorOpen)
             {
@@ -237,6 +238,8 @@ namespace JipperKeyViewer.KeyViewer
 
         private void ReleaseSettingsWindow()
         {
+            pendingClear = ClearAction.None;
+            fmSectionMenuOpen = false;
             if (restoreHost && ReferenceEquals(instance, this) && Loader.Instance is ISettingsHost parent)
                 parent.HostOpen = true;
             launchSettings = SettingsOpen = restoreHost = false;
@@ -328,6 +331,21 @@ namespace JipperKeyViewer.KeyViewer
             {
                 Event e = Event.current;
                 if (e.rawType == EventType.KeyUp && e.keyCode == KeyCode.Escape) settingsEscapeHeld = false;
+                if (e.type == EventType.KeyDown && e.keyCode == KeyCode.Escape && fmSectionMenuOpen)
+                {
+                    fmSectionMenuOpen = false;
+                    settingsEscapeHeld = true;
+                    e.Use();
+                }
+                if (e.type == EventType.KeyDown && pendingClear != ClearAction.None)
+                {
+                    pendingClear = ClearAction.None;
+                    if (e.keyCode == KeyCode.Escape)
+                    {
+                        settingsEscapeHeld = true;
+                        e.Use();
+                    }
+                }
                 // A moving GUI.Window changes the origin of GUIToScreenPoint under a scaled matrix.
                 // Sample in the outer coordinate space so releasing at the same point cannot move it again.
                 settingsPointer = e.mousePosition / settingsScale;

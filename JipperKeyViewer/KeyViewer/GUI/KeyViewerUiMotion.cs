@@ -176,30 +176,29 @@ namespace JipperKeyViewer.KeyViewer
             Rect face = Rect.MinMaxRect(area.x + inset, area.y + inset, area.xMax - inset, area.yMax - inset);
             style ??= GUI.skin.button;
             float on = disclosure ? 0f : motion.On;
-            if (on < 1f) DrawButtonFace(face, content, style, motion.Hot, false, 1f);
-            if (on > 0f) DrawButtonFace(face, content, style, motion.Hot, true, on);
+            if (on < 1f) DrawButtonFace(face, content, style, motion.Hot, false, motion.Down > 0f, 1f);
+            if (on > 0f) DrawButtonFace(face, content, style, motion.Hot, true, motion.Down > 0f, on);
             if (disclosure)
             {
-                DrawHighlight(face, motion.On * 0.75f + motion.Down * 0.25f);
+                if (style != QuietTitle) DrawHighlight(face, motion.On * 0.75f + motion.Down * 0.25f);
                 DrawChevron(new Vector2(face.x + 14f, face.center.y), motion.On);
             }
             return clicked;
         }
 
-        private static void DrawButtonFace(Rect area, GUIContent content, GUIStyle style, float hover, bool on, float opacity)
+        private static void DrawButtonFace(Rect area, GUIContent content, GUIStyle style, float hover, bool on,
+            bool active, float opacity)
         {
             Color before = GUI.color;
             GUI.color = before * new Color(1f, 1f, 1f, opacity);
-            if (style == PrimaryButton)
-            {
-                GUI.color *= Color.Lerp(Color.white, new Color(0.86f, 0.9f, 0.96f), hover);
-                hover = 0f;
-            }
-            if (hover < 1f) style.Draw(area, content, false, false, on, false);
-            if (hover > 0f)
+            if (active)
+                DrawStyledContent(area, content, style, active: true, on: on);
+            else if (hover < 1f)
+                DrawStyledContent(area, content, style, on: on);
+            if (!active && hover > 0f)
             {
                 GUI.color = before * new Color(1f, 1f, 1f, opacity * hover);
-                style.Draw(area, content, true, false, on, false);
+                DrawStyledContent(area, content, style, hover: true, on: on);
             }
             GUI.color = before;
         }
@@ -224,7 +223,13 @@ namespace JipperKeyViewer.KeyViewer
         {
             if (Event.current.type != EventType.Repaint) return 0f;
             Motion motion = Sample(id, GUI.enabled && hover, selected: selected, item: item);
-            DrawHighlight(row, Mathf.Max(motion.Hot, motion.On * 0.54f));
+            if (motion.On > 0f)
+            {
+                var face = new Rect(row.x, row.y + 1f, row.width, Mathf.Max(0f, row.height - 2f));
+                GUI.DrawTexture(face, Texture2D.whiteTexture, ScaleMode.StretchToFill, true, 0f,
+                    GUI.color * new Color(Selection.r, Selection.g, Selection.b, motion.On * 0.72f), 0f, 8f);
+            }
+            DrawHighlight(row, motion.Hot);
             return motion.On;
         }
 
@@ -272,7 +277,7 @@ namespace JipperKeyViewer.KeyViewer
             Color before = GUI.color;
             GUI.color *= new Color(1f, 1f, 1f, opacity);
             Row.Draw(new Rect(x, y, width, height), false, false, false, false);
-            Description.Draw(new Rect(x + 14f, y + 10f, width - 28f, height - 20f), content, false, false, false, false);
+            DrawStyledContent(new Rect(x + 14f, y + 10f, width - 28f, height - 20f), content, Description);
             GUI.color = before;
         }
     }

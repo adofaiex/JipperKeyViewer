@@ -7,9 +7,11 @@ namespace JipperKeyViewer.KeyViewer
         internal static GUIStyle Row, RowTitle, Description, Caption, PrimaryButton, DangerButton, TabOn, TabOff;
         private static readonly Texture2D[] menuIcons = new Texture2D[6];
         private static readonly Texture2D[] chevrons = new Texture2D[13];
-        private static Texture2D resizeGrip;
         internal static GUIStyle SmallTitle, EditorFieldLabel, LayerLabel, LayerLabelSelected, DisclosureTitle, Dropdown;
-        private static Texture2D bodyTexture, primaryTexture, dangerTexture, dangerHoverTexture, hoverRowTexture;
+        internal static GUIStyle QuietTitle, ProfileListItem;
+        private static Texture2D bodyTexture, canvasBodyTexture, primaryTexture, primaryHoverTexture, primaryPressedTexture;
+        private static Texture2D dangerTexture, dangerHoverTexture, hoverRowTexture;
+        private static Texture2D profileSelectedTexture, quietHoverTexture;
 
         private static GUIStyle LabelStyle(int size, Color color, bool bold = false, bool wrap = false)
         {
@@ -30,13 +32,19 @@ namespace JipperKeyViewer.KeyViewer
 
         private static void ConfigureModernStyles()
         {
-            if (bodyTexture == null) bodyTexture = BodyShadow.CreateTexture("JKV UI workspace", new Color32(9, 10, 12, 156));
-            if (primaryTexture == null) primaryTexture = CreateRoundedTexture(32, 32, 9f, Accent);
+            if (bodyTexture == null) bodyTexture = BodyShadow.CreateTexture("JKV UI content surface", new Color32(17, 20, 25, 112));
+            if (canvasBodyTexture == null) canvasBodyTexture = CanvasShadow.CreateTexture("JKV UI canvas well", new Color32(9, 10, 12, 156));
+            if (primaryTexture == null) primaryTexture = CreateRoundedTexture(32, 32, 9f, PrimaryAction);
             if (dangerTexture == null) dangerTexture = CreateRoundedTexture(32, 32, 9f, new Color32(73, 34, 40, 255));
             if (dangerHoverTexture == null) dangerHoverTexture = CreateRoundedTexture(32, 32, 9f, Danger);
-            if (hoverRowTexture == null) hoverRowTexture = SectionShadow.CreateTexture("JKV UI hovered section", new Color32(32, 34, 40, 255));
+            if (hoverRowTexture == null) hoverRowTexture = SectionShadow.CreateTexture("JKV UI hovered section", new Color32(35, 39, 47, 255));
+            if (profileSelectedTexture == null)
+                profileSelectedTexture = SectionShadow.CreateTexture("JKV UI selected profile", Selection);
+            if (quietHoverTexture == null) quietHoverTexture = CreateRoundedTexture(32, 32, 8f, new Color32(255, 255, 255, 12));
             contentCardStyle = new GUIStyle();
             BodyShadow.ApplyTo(contentCardStyle, bodyTexture);
+            canvasCardStyle = new GUIStyle();
+            CanvasShadow.ApplyTo(canvasCardStyle, canvasBodyTexture);
             Row = new GUIStyle
             {
                 padding = new RectOffset(14, 14, 8, 8),
@@ -45,6 +53,24 @@ namespace JipperKeyViewer.KeyViewer
             SectionShadow.ApplyTo(Row, editorPanelTexture, hoverRowTexture);
             RowTitle = LabelStyle(17, Text, true, true);
             DisclosureTitle = new GUIStyle(RowTitle) { padding = new RectOffset(28, 0, 0, 0) };
+            QuietTitle = new GUIStyle(DisclosureTitle) { border = new RectOffset(8, 8, 8, 8) };
+            QuietTitle.hover.background = quietHoverTexture;
+            ProfileListItem = new GUIStyle(GUI.skin.button)
+            {
+                alignment = TextAnchor.MiddleLeft,
+                padding = new RectOffset(12, 10, 5, 5),
+                margin = new RectOffset(4, 4, 3, 3)
+            };
+            SectionShadow.ApplyTo(ProfileListItem, profileSelectedTexture);
+            ProfileListItem.normal.background = null;
+            ProfileListItem.hover.background = quietHoverTexture;
+            ProfileListItem.active.background = quietHoverTexture;
+            ProfileListItem.focused.background = quietHoverTexture;
+            ProfileListItem.onNormal.background = ProfileListItem.onHover.background = profileSelectedTexture;
+            ProfileListItem.onActive.background = ProfileListItem.onFocused.background = profileSelectedTexture;
+            ProfileListItem.normal.textColor = ProfileListItem.hover.textColor = Text;
+            ProfileListItem.onNormal.textColor = ProfileListItem.onHover.textColor = SelectionText;
+            ProfileListItem.onActive.textColor = ProfileListItem.onFocused.textColor = SelectionText;
             Dropdown = new GUIStyle(GUI.skin.button)
             {
                 fontSize = 13, alignment = TextAnchor.MiddleLeft, padding = new RectOffset(26, 4, 5, 5)
@@ -66,9 +92,16 @@ namespace JipperKeyViewer.KeyViewer
             TabOff = LabelStyle(16, Muted);
             TabOn.alignment = TabOff.alignment = TextAnchor.MiddleCenter;
             PrimaryButton = new GUIStyle(GUI.skin.button) { fontStyle = FontStyle.Bold, fontSize = 15 };
-            PrimaryButton.normal.background = PrimaryButton.hover.background = PrimaryButton.focused.background = primaryTexture;
-            PrimaryButton.normal.textColor = PrimaryButton.hover.textColor = PrimaryButton.focused.textColor = Window;
+            PrimaryButton.normal.background = primaryTexture;
+            if (primaryHoverTexture == null) primaryHoverTexture = CreateRoundedTexture(32, 32, 9f, PrimaryActionHover);
+            if (primaryPressedTexture == null) primaryPressedTexture = CreateRoundedTexture(32, 32, 9f, PrimaryActionPressed);
+            PrimaryButton.hover.background = primaryHoverTexture;
+            PrimaryButton.active.background = primaryPressedTexture;
+            PrimaryButton.focused.background = primaryTexture;
+            PrimaryButton.normal.textColor = PrimaryButton.hover.textColor = PrimaryButton.active.textColor
+                = PrimaryButton.focused.textColor = Text;
             DangerButton = new GUIStyle(GUI.skin.button) { fontSize = 14 };
+            DangerButton.normal.textColor = new Color32(255, 183, 185, 255);
             DangerButton.normal.background = dangerTexture;
             DangerButton.hover.background = DangerButton.active.background = dangerHoverTexture;
         }
@@ -98,8 +131,8 @@ namespace JipperKeyViewer.KeyViewer
         {
             GUILayout.BeginHorizontal(Row);
             GUILayout.BeginVertical(GUILayout.ExpandWidth(true));
-            GUILayout.Label(label, RowTitle, GUILayout.MinHeight(32f), GUILayout.ExpandWidth(true));
-            if (!string.IsNullOrEmpty(tip)) GUILayout.Label(tip, Description);
+            KeyViewerUiTheme.Label(label, RowTitle, GUILayout.MinHeight(32f), GUILayout.ExpandWidth(true));
+            if (!string.IsNullOrEmpty(tip)) KeyViewerUiTheme.Label(tip, Description);
             GUILayout.EndVertical();
             GUILayout.Space(12f);
             GUILayout.Space(56f);
@@ -124,12 +157,12 @@ namespace JipperKeyViewer.KeyViewer
         private static void DrawSwitchTrack(Rect track, Motion motion)
         {
             float t = motion.On;
-            Color face = Color.Lerp(Control, Selection, t);
+            Color face = Color.Lerp(new Color32(58, 64, 76, 255), Accent, t);
             DrawTintedTexture(track, switchTrackShape, Color.Lerp(face, Color.white, 0.12f * motion.Hot));
             float size = 12f + 1.5f * motion.Hot;
             float x = Mathf.Lerp(track.x + 9f, track.xMax - 9f, t);
             var thumb = new Rect(x - size * 0.5f, track.center.y - size * 0.5f, size, size);
-            DrawTintedTexture(thumb, switchThumbShape, Color.Lerp(Muted, Accent, t));
+            DrawTintedTexture(thumb, switchThumbShape, Color.Lerp(Muted, Window, t));
         }
 
         internal static void DrawPreview(Rect area, Color fill)
@@ -154,14 +187,24 @@ namespace JipperKeyViewer.KeyViewer
         internal static void DrawResizeGrip(Rect hit, bool active)
         {
             if (Event.current.type != EventType.Repaint) return;
-            if (resizeGrip == null) resizeGrip = MakeIcon(-2);
             bool highlight = active || hit.Contains(Event.current.mousePosition);
-            Rect icon = new Rect(hit.xMax - 23f, hit.yMax - 23f, 20f, 20f);
             float hot = Sample(ResizeGrip, highlight).Hot;
-            DrawTintedTexture(icon, resizeGrip, Color.Lerp(Muted, Accent, hot));
+            Color color = GUI.color * Color.Lerp(Muted, Accent, hot);
+            const float dot = 2.5f, step = 5f;
+            // Keep the marks inside the rounded corner and the narrower FreeMake hit area.
+            float inset = Mathf.Min(WindowRadius * 0.5f + dot, Mathf.Min(hit.width, hit.height) - 2f * step);
+            for (int row = 0; row < 3; row++)
+            for (int column = 0; column < 3 - row; column++)
+            {
+                var mark = new Rect(hit.xMax - inset - column * step, hit.yMax - inset - row * step, dot, dot);
+                GUI.DrawTexture(mark, Texture2D.whiteTexture, ScaleMode.StretchToFill, true, 0f, color, 0f, dot * 0.5f);
+            }
         }
 
         internal static void DrawAccent(Rect rect) => DrawTintedTexture(rect, Texture2D.whiteTexture, Accent);
+
+        internal static void DrawSelectionAccent(Rect rect)
+            => DrawTintedTexture(rect, Texture2D.whiteTexture, SelectionAccent);
 
         internal static void DrawChevron(Vector2 center, float progress)
         {
@@ -206,10 +249,6 @@ namespace JipperKeyViewer.KeyViewer
             }
             switch (category)
             {
-                case -2:
-                    Line(5, 17, 17, 5, 1.15f);
-                    Line(12, 17, 17, 12, 1.15f);
-                    break;
                 case -1:
                     float cos = Mathf.Cos(angle), sin = Mathf.Sin(angle);
                     float tipX = 12f + 3.5f * cos, tipY = 12f + 3.5f * sin;

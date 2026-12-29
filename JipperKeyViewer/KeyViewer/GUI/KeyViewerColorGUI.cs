@@ -376,7 +376,7 @@ namespace JipperKeyViewer.KeyViewer
         private Color DrawColorPicker(string label, Color currentColor, Color defaultColor, string prefix = "cpi_")
         {
             GUILayout.BeginVertical();
-            GUILayout.Label(label);
+            KeyViewerUiTheme.Label(label);
 
             // Unique control names allocated up-front in draw order so focus tracking stays stable.
             // 先按绘制顺序分配唯一的控件名,保证焦点跟踪一致。
@@ -418,7 +418,7 @@ namespace JipperKeyViewer.KeyViewer
             void DrawChannel(string ctrl, string label, ref float channel)
             {
                 GUILayout.BeginHorizontal();
-                GUILayout.Label(label, ChannelLabelWidth);
+                KeyViewerUiTheme.Label(label, ChannelLabelWidth);
                 GUILayout.FlexibleSpace();
                 channel = KeyViewerUiTheme.HorizontalSlider(channel, 0f, 1f,
                     names == EditorColorPickerNames ? editorChannelSliderWidth : ChannelSliderWidth);
@@ -437,7 +437,7 @@ namespace JipperKeyViewer.KeyViewer
 
             // Direct #RRGGBB / #RRGGBBAA hex entry. / 直接输入 #RRGGBB 或 #RRGGBBAA
             GUILayout.BeginHorizontal();
-            GUILayout.Label("Hex:", ChannelLabelWidth);
+            KeyViewerUiTheme.Label("Hex:", ChannelLabelWidth);
             GUILayout.FlexibleSpace();
             string hex = TextInputField(ctrlHex, ColorToHexCached(currentColor), HexEditWidth);
             if (TryParseHex(hex, out Color parsed))
@@ -450,7 +450,7 @@ namespace JipperKeyViewer.KeyViewer
                 previewLabelLang = I18n.Lang;
                 previewLabel = I18n.Tr("preview") + ":";
             }
-            GUILayout.Label(previewLabel, PreviewLabelWidth);
+            KeyViewerUiTheme.Label(previewLabel, PreviewLabelWidth);
             GUILayout.FlexibleSpace();
             Rect previewRect = GUILayoutUtility.GetRect(100, 20);
             KeyViewerUiTheme.DrawPreview(previewRect, currentColor);
@@ -484,7 +484,7 @@ namespace JipperKeyViewer.KeyViewer
                 return;
             }
 
-            GUILayout.Label(I18n.Tr("row1_keys") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("row1_keys") + ":");
             GUILayout.BeginHorizontal();
             for (int i = 0; i < 8; i++) DrawPerKeyColorBtn(i, KeyToString(keyCodes[i]));
             GUILayout.EndHorizontal();
@@ -492,7 +492,7 @@ namespace JipperKeyViewer.KeyViewer
             byte[] backSequence = GetBackSequence();
             if (backSequence.Length > 0)
             {
-                GUILayout.Label(I18n.Tr("row2_keys") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("row2_keys") + ":");
                 GUILayout.BeginHorizontal();
                 for (int b = 0; b < backSequence.Length && b < 8; b++)
                     if (backSequence[b] < keyCodes.Length)
@@ -502,7 +502,7 @@ namespace JipperKeyViewer.KeyViewer
 
             if (backSequence.Length > 8)
             {
-                GUILayout.Label(I18n.Tr("row3_keys") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("row3_keys") + ":");
                 GUILayout.BeginHorizontal();
                 for (int b = 8; b < backSequence.Length; b++)
                 {
@@ -518,7 +518,7 @@ namespace JipperKeyViewer.KeyViewer
 
             if (footKeyCodes != null && footKeyCodes.Length > 0)
             {
-                GUILayout.Label(I18n.Tr("foot_keys") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("foot_keys") + ":");
                 int rows = footKeyCodes.Length <= 8 ? 1 : 2;
                 for (int r = 0; r < rows; r++)
                 {
@@ -606,7 +606,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawPerKeyColorEditor(int s)
         {
             GUILayout.Space(5);
-            GUILayout.Label("Key " + s + " (" + PerKeyLabel(s) + ")");
+            KeyViewerUiTheme.Label("Key " + s + " (" + PerKeyLabel(s) + ")");
             // Foot keys skip rain color types (6,7); PerKeyTypeOrder excludes them
             // 脚键不提供雨滴配色(6,7);PerKeyTypeOrder 已排除
             string rainKey = s < 8 ? "color_rain1" : s < 16 ? "color_rain2" : s < FootKeyBase ? "color_rain3" : "";
@@ -946,7 +946,7 @@ namespace JipperKeyViewer.KeyViewer
                 // Per-key colors are per node in the editor; global colors still apply to
                 // nodes without custom colors. / 每键颜色在编辑器里按节点配置；全局颜色仍
                 // 作用于未开自定义配色的节点。
-                GUILayout.Label(I18n.Tr("fm_color_hint"));
+                KeyViewerUiTheme.Label(I18n.Tr("fm_color_hint"));
                 DrawColorSettings();
                 return;
             }

@@ -37,7 +37,7 @@ namespace JipperKeyViewer.KeyViewer
             DrawFootKeyRows(I18n.Tr("foot_keys_list"), FootKeyBase,
                 (i, _) => StartKeyCapture(i, 0));
             if (SelectedKey != -1 && changeState == 0)
-                GUILayout.Label("<b>" + I18n.Tr("press_new_key") + "</b>");
+                KeyViewerUiTheme.Label("<b>" + I18n.Tr("press_new_key") + "</b>");
             GUILayout.EndVertical();
         }
 
@@ -45,7 +45,7 @@ namespace JipperKeyViewer.KeyViewer
             KeyCode[] keyCodes, Action<int, KeyCode> onKeyClick, Func<int, KeyCode, string> labelFunc = null)
         {
             labelFunc ??= (i, kc) => KeyToString(kc);
-            GUILayout.Label(row1Label + ":");
+            KeyViewerUiTheme.Label(row1Label + ":");
             GUILayout.BeginHorizontal();
             // Row-1 loop guards length like the back-row loops below — truncated arrays (hand-edited
             // profiles) used to throw here every GUI event. EnsureSettingsArrays now rebuilds them,
@@ -60,7 +60,7 @@ namespace JipperKeyViewer.KeyViewer
             byte[] backSequence = GetBackSequence();
             if (backSequence.Length > 0)
             {
-                GUILayout.Label(row2Label + ":");
+                KeyViewerUiTheme.Label(row2Label + ":");
                 GUILayout.BeginHorizontal();
                 for (int i = 0; i < backSequence.Length && i < 8; i++)
                 {
@@ -73,7 +73,7 @@ namespace JipperKeyViewer.KeyViewer
 
             if (backSequence.Length > 8)
             {
-                GUILayout.Label(row3Label + ":");
+                KeyViewerUiTheme.Label(row3Label + ":");
                 GUILayout.BeginHorizontal();
                 for (int i = 8; i < backSequence.Length; i++)
                 {
@@ -101,7 +101,7 @@ namespace JipperKeyViewer.KeyViewer
             labelFunc ??= (i, kc) => KeyToString(kc);
             KeyCode[] footKeyCodes = GetFootKeyCode();
             if (footKeyCodes == null || footKeyCodes.Length == 0) return;
-            GUILayout.Label(label + ":");
+            KeyViewerUiTheme.Label(label + ":");
             if (footKeyCodes.Length <= 8)
             {
                 GUILayout.BeginHorizontal();
@@ -149,7 +149,7 @@ namespace JipperKeyViewer.KeyViewer
             // 绑定鬼键槽位与 FreeMake 节点的 KeyBind，且双双落盘。与主键处的注释互为镜像。
             CancelEditorNodeCapture();
 
-            GUILayout.Label(I18n.Tr("row1_keys") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("row1_keys") + ":");
             GUILayout.BeginHorizontal();
             // Bounds guards mirror DrawMainKeyRows (row2/row3 below): EnsureSettingsArrays
             // rebuilds wrong-length arrays, but the drawing loops stay defensive anyway.
@@ -162,7 +162,7 @@ namespace JipperKeyViewer.KeyViewer
             byte[] backSequence = GetBackSequence();
             if (backSequence.Length > 0)
             {
-                GUILayout.Label(I18n.Tr("row2_keys") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("row2_keys") + ":");
                 GUILayout.BeginHorizontal();
                 for (int i = 0; i < backSequence.Length && i < 8; i++)
                 {
@@ -174,7 +174,7 @@ namespace JipperKeyViewer.KeyViewer
 
             if (backSequence.Length > 8)
             {
-                GUILayout.Label(I18n.Tr("row3_keys") + ":");
+                KeyViewerUiTheme.Label(I18n.Tr("row3_keys") + ":");
                 GUILayout.BeginHorizontal();
                 for (int i = 8; i < backSequence.Length; i++)
                 {
@@ -187,7 +187,7 @@ namespace JipperKeyViewer.KeyViewer
             }
 
             if (SelectedKey != -1 && changeState == 2)
-                GUILayout.Label("<b>" + I18n.Tr("press_new_key") + "</b>");
+                KeyViewerUiTheme.Label("<b>" + I18n.Tr("press_new_key") + "</b>");
             GUILayout.EndVertical();
         }
 
@@ -246,7 +246,7 @@ namespace JipperKeyViewer.KeyViewer
         private void DrawTextEditArea(string[] keyTexts, KeyCode[] keyCodes, string[] footKeyTexts, KeyCode[] footKeyCodes)
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label(I18n.Tr("input_text") + ":");
+            KeyViewerUiTheme.Label(I18n.Tr("input_text") + ":");
             if (SelectedKey < FootKeyBase)
                 DrawMainKeyTextField(keyTexts, keyCodes);
             else
@@ -351,7 +351,7 @@ namespace JipperKeyViewer.KeyViewer
                 if (body.Visible)
                     DrawKpsTotalTextSection();
                 GUILayout.Space(5);
-                GUILayout.Label("<i>" + I18n.Tr("full_kb_keys_na") + "</i>");
+                KeyViewerUiTheme.Label("<i>" + I18n.Tr("full_kb_keys_na") + "</i>");
                 return;
             }
             if (IsCustomLayout)
@@ -401,7 +401,7 @@ namespace JipperKeyViewer.KeyViewer
 
             // ---- KPS 标签 ----
             GUILayout.BeginHorizontal();
-            GUILayout.Label("KPS " + I18n.Tr("input_text") + ":");
+            KeyViewerUiTheme.Label("KPS " + I18n.Tr("input_text") + ":");
             GUI.SetNextControlName("kps_label");
             string newKpsLabel = GUILayout.TextField(Settings.Data.KpsLabel, GUILayout.Width(100));
             if (newKpsLabel != Settings.Data.KpsLabel)
@@ -420,7 +420,7 @@ namespace JipperKeyViewer.KeyViewer
 
             // ---- Total 标签 ----
             GUILayout.BeginHorizontal();
-            GUILayout.Label("Total " + I18n.Tr("input_text") + ":");
+            KeyViewerUiTheme.Label("Total " + I18n.Tr("input_text") + ":");
             GUI.SetNextControlName("total_label");
             string newTotalLabel = GUILayout.TextField(Settings.Data.TotalLabel, GUILayout.Width(100));
             if (newTotalLabel != Settings.Data.TotalLabel)

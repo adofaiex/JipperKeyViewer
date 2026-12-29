@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Xml;
@@ -15,10 +16,16 @@ namespace JipperKeyViewer.KeyViewer.Util
         private readonly string original;
         private readonly float[][] values;
         private readonly float[] times;
+        private readonly int[] discreteSteps;
         private readonly bool indefinite, freeze, discrete;
         private readonly int start, duration;
         internal int Start => start;
+        internal bool Indefinite => indefinite;
         internal int End { get; }
+        internal int ActiveEnd => indefinite ? int.MaxValue : End;
+        internal int Period => duration;
+        internal int[] DiscretePhases { get; }
+        internal bool DiscreteWrapChanges { get; }
 
         internal static float Number(string value)
         {
@@ -85,6 +92,58 @@ namespace JipperKeyViewer.KeyViewer.Util
             }
             float last = times[times.Length - 1];
             if (times[0] != 0f || last > 1f || (!discrete && last != 1f)) throw new InvalidDataException("Invalid SVG time range");
+            if (discrete)
+            {
+                discreteSteps = CreateDiscreteSteps(tag.GetAttribute("keyTimes"));
+                var phases = new List<int> { 0 };
+                int first = 0, previous = 0;
+                for (int i = 1; i < discreteSteps.Length; i++)
+                {
+                    int step = discreteSteps[i];
+                    // Several source keys can land on the same millisecond. Apply uses
+                    // the last such key, so only that rendered change needs a texture.
+                    while (i + 1 < discreteSteps.Length && discreteSteps[i + 1] == step) i++;
+                    if (step >= duration) break;
+                    if (step == 0) first = i;
+                    if (step != 0 && !SameDiscreteValue(previous, i)) phases.Add(step);
+                    previous = i;
+                }
+                DiscretePhases = phases.ToArray();
+                DiscreteWrapChanges = !SameDiscreteValue(previous, first);
+            }
+        }
+
+        private bool SameDiscreteValue(int a, int b)
+        {
+            for (int i = 0; i < values[a].Length; i++)
+                if (values[a][i] != values[b][i]) return false;
+            return true;
+        }
+
+        private int[] CreateDiscreteSteps(string keyTimes)
+        {
+            var steps = new int[times.Length];
+            string[] specified = keyTimes.Length == 0 ? null : keyTimes.Split(';');
+            for (int i = 1; i < times.Length; i++)
+            {
+                if (specified == null)
+                {
+                    steps[i] = (int)((i * (long)duration + times.Length - 1) / times.Length);
+                    continue;
+                }
+                // Parse the source precision and compile the switch to one integer clock.
+                // Mono can otherwise retain extra float precision in just one comparison.
+                double keyTime = double.Parse(specified[i], NumberStyles.Float, CultureInfo.InvariantCulture);
+                int left = steps[i - 1], right = duration;
+                while (left < right)
+                {
+                    int mid = (left + right) / 2;
+                    if (mid / (double)duration >= keyTime) right = mid;
+                    else left = mid + 1;
+                }
+                steps[i] = left;
+            }
+            return steps;
         }
 
         internal static void ApplyFrame(KvSvgAnimation[] tracks, int elapsed)
@@ -106,7 +165,12 @@ namespace JipperKeyViewer.KeyViewer.Util
             int time = ((frozen ? End : elapsed) - start) % duration;
             float t = frozen && time == 0 ? 1f : time / (float)duration;
             int current = 0;
-            while (current + 1 < times.Length && t >= times[current + 1]) current++;
+            if (discrete)
+            {
+                int discreteTime = frozen && time == 0 ? duration : time;
+                while (current + 1 < discreteSteps.Length && discreteTime >= discreteSteps[current + 1]) current++;
+            }
+            else while (current + 1 < times.Length && t >= times[current + 1]) current++;
             int next = discrete ? current : Math.Min(current + 1, times.Length - 1);
             float weight = next == current ? 0f : Mathf.InverseLerp(times[current], times[next], t);
             float Interpolate(int i) => Mathf.Lerp(values[current][i], values[next][i], weight);

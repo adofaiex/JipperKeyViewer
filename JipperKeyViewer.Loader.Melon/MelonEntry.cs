@@ -1,5 +1,6 @@
 // MelonLoader loader entry / MelonLoader 加载器入口
 using System;
+using System.Collections.Generic;
 using System.IO;
 using JipperKeyViewer;
 using MelonLoader;
@@ -16,6 +17,8 @@ namespace JipperKeyViewer.LoaderMelon
 
         private MelonPreferences_Entry<string> _hotkeyEntry;
         private bool _capturingHotkey;
+        private readonly Dictionary<GUIStyle, GUIStyle> _settingsTextStyles = new Dictionary<GUIStyle, GUIStyle>();
+        private readonly Dictionary<GUIStyle, GUIStyle> _settingsShadowStyles = new Dictionary<GUIStyle, GUIStyle>();
 
         /// <summary>Window visibility for the rebind-capture gate (IModLoader). / 供改键捕获门控查询的窗口可见性(IModLoader)。</summary>
         internal bool IsSettingsWindowVisible => KeyViewer.KeyViewer.instance != null && KeyViewer.KeyViewer.instance.SettingsOpen;
@@ -197,16 +200,16 @@ namespace JipperKeyViewer.LoaderMelon
         {
             GUILayout.BeginVertical("box");
             GUILayout.BeginHorizontal();
-            GUILayout.Label("Settings Hotkey / 设置界面热键", GUILayout.MinWidth(200));
+            DrawShadowLabel("Settings Hotkey / 设置界面热键", GUILayout.MinWidth(200));
             if (_capturingHotkey)
             {
-                if (GUILayout.Button("Press a key (Esc cancels) / 按键，Esc 取消", GUILayout.MinWidth(160)))
+                if (DrawShadowButton("Press a key (Esc cancels) / 按键，Esc 取消", GUILayout.MinWidth(160)))
                     _capturingHotkey = false;
             }
             else
             {
                 string cur = string.IsNullOrEmpty(_hotkeyEntry.Value) ? "None" : _hotkeyEntry.Value;
-                if (GUILayout.Button(cur, GUILayout.MinWidth(160)))
+                if (DrawShadowButton(cur, GUILayout.MinWidth(160)))
                 {
                     GUIUtility.keyboardControl = 0;
                     _capturingHotkey = true;
@@ -214,6 +217,58 @@ namespace JipperKeyViewer.LoaderMelon
             }
             GUILayout.EndHorizontal();
             GUILayout.EndVertical();
+        }
+
+        private void DrawShadowLabel(string text, params GUILayoutOption[] options)
+        {
+            var content = new GUIContent(text ?? string.Empty);
+            GUIStyle style = GUI.skin.label;
+            Rect rect = GUILayoutUtility.GetRect(content, style, options);
+            DrawShadowedText(rect, content, style, false);
+            GUI.Label(rect, content, GetTextOnlyStyle(style));
+        }
+
+        private bool DrawShadowButton(string text, params GUILayoutOption[] options)
+        {
+            var content = new GUIContent(text ?? string.Empty);
+            GUIStyle style = GUI.skin.button;
+            Rect rect = GUILayoutUtility.GetRect(content, style, options);
+            bool clicked = GUI.Button(rect, GUIContent.none, style);
+            if (Event.current.type == EventType.Repaint)
+            {
+                bool hover = GUI.enabled && rect.Contains(Event.current.mousePosition);
+                DrawShadowedText(rect, content, style, hover);
+                GetTextOnlyStyle(style).Draw(rect, content, hover, false, false, false);
+            }
+            return clicked;
+        }
+
+        private void DrawShadowedText(Rect rect, GUIContent content, GUIStyle style, bool hover)
+        {
+            if (Event.current.type != EventType.Repaint || string.IsNullOrEmpty(content.text)) return;
+            if (!_settingsShadowStyles.TryGetValue(style, out GUIStyle shadow))
+            {
+                shadow = GetTextOnlyStyle(style);
+                shadow = new GUIStyle(shadow);
+                Color shade = new Color(0f, 0f, 0f, 0.32f);
+                shadow.normal.textColor = shadow.hover.textColor = shadow.active.textColor = shadow.focused.textColor = shade;
+                shadow.onNormal.textColor = shadow.onHover.textColor = shadow.onActive.textColor = shadow.onFocused.textColor = shade;
+                _settingsShadowStyles.Add(style, shadow);
+            }
+            Rect offset = new Rect(rect.x + 1f, rect.y + 1f, rect.width, rect.height);
+            shadow.Draw(offset, content, hover, false, false, false);
+        }
+
+        private GUIStyle GetTextOnlyStyle(GUIStyle style)
+        {
+            if (!_settingsTextStyles.TryGetValue(style, out GUIStyle textOnly))
+            {
+                textOnly = new GUIStyle(style);
+                textOnly.normal.background = textOnly.hover.background = textOnly.active.background = textOnly.focused.background = null;
+                textOnly.onNormal.background = textOnly.onHover.background = textOnly.onActive.background = textOnly.onFocused.background = null;
+                _settingsTextStyles.Add(style, textOnly);
+            }
+            return textOnly;
         }
 
         public override void OnApplicationQuit()
